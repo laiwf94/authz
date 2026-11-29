@@ -651,6 +651,52 @@ take browsers. `authz check` refuses token conditions on an app without
 `bearer.audiences`, and an app accepting tokens without an OpenID Connect
 provider.
 
+**The bearer path.** On an app with `bearer.audiences`, forward-auth
+reads the `Authorization` header before the session cookie
+([internal/authn/server/bearer.go](../internal/authn/server/bearer.go)).
+A Bearer credential decides the request alone; a session sent with it is
+not read, so a cookie can neither rescue a bad token nor lend a token its
+user. Another scheme (Basic, say) is not a credential here and leaves the
+session to decide, and an app without `bearer.audiences` reads no
+`Authorization` header at all, as before. The header must be exactly one
+RFC 6750 `b64token`, or it is refused as `bearer_request_invalid`. The
+token's unverified `iss` picks the app's OpenID Connect provider with that
+issuer (the first listed when two share one; `access_token_unknown_issuer`
+when none does), whose `VerifyAccessToken` then checks everything,
+`iss` included. A token with `cnf` is refused as
+`access_token_sender_constrained` until its DPoP proof or client
+certificate can be checked: presented as a plain bearer token it may be a
+stolen one (RFC 9449 section 7.1).
+
+A verified token is decided by `decide`, the function sessions go
+through, with the token's identity and its `auth_time` and `acr` for
+step-up. It has no session, so no consistency token is kept and no step-up
+loop is tracked. The answers are the resource server's of RFC 6750
+section 3 and RFC 9470: a refused token is a 401 with
+`Bearer realm="wicket", error="invalid_token"` and the reason in
+`error_description`; a malformed header is `invalid_request`, answered
+401 rather than 400 because nginx's `auth_request` passes on only 401 and
+403; a missing scope is a 403 `insufficient_scope` naming the rule's
+scopes; a sign-in too old or too weak is a 401
+`insufficient_user_authentication` with `max_age` and `acr_values`; any
+other refusal is a plain 403. A token caller is never redirected, even with
+`?redirect=1`. A JWKS or discovery outage is a 503 without a challenge, so
+a client retries instead of discarding its token. A request with no
+credentials on such an app gets both challenges, `Cookie` and `Bearer`.
+
+On success the proxy gets the identity headers a session's user gets and
+an `X-Auth-Token` with `client_id` and `scope` instead of `sid`, valid for
+the upstream lifetime but never past the access token's `exp`, and reused
+while the same token (by its SHA-256) is presented. Refusals by the policy
+are audited as `authn.access_denied` with the token's `client_id`;
+refused tokens are logged with their reason, never the token, and counted
+in `wicket_bearer_tokens_total{result}` (`valid` or the reason). A public
+path takes any request; a valid token's identity is passed on and a bad
+one ignored. `POST /admin/explain` takes an `access_token`, verified the
+same way, or an `identity` with `"token": true` and its `client_id`,
+`scopes` and `audiences`, and returns the challenge forward-auth would
+send; `TestExplainAgreesWithForwardAuthForTokens` holds the two together.
+
 ### Key rings in the gateway
 
 Without a keys file the gateway keeps wicket's two key lists.

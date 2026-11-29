@@ -9,6 +9,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authz/check"
 	"github.com/laiwf94/authz/internal/authz/engine"
+	"github.com/laiwf94/authz/internal/platform/jose"
 )
 
 // Limits of POST /admin/explain.
@@ -39,7 +40,10 @@ type explainRequest struct {
 		Time *time.Time `json:"time"`
 		ACR  string     `json:"acr"`
 	} `json:"auth"`
-	TraceNodes int `json:"trace_nodes"`
+	// AccessToken is an access token, verified as forward-auth verifies a
+	// Bearer credential on an app with bearer.audiences (#85).
+	AccessToken string `json:"access_token"`
+	TraceNodes  int    `json:"trace_nodes"`
 }
 
 // explainResponse says what forward-auth would answer and why.
@@ -62,9 +66,12 @@ type explainResponse struct {
 	Session  string             `json:"session,omitempty"`
 	Identity *policy.Identity   `json:"identity,omitempty"`
 	// LoginURL is where the user is sent to sign in, for a 401.
-	LoginURL string         `json:"login_url,omitempty"`
-	StepUp   *explainStepUp `json:"step_up,omitempty"`
-	Check    *explainCheck  `json:"check,omitempty"`
+	LoginURL string `json:"login_url,omitempty"`
+	// Challenge is the WWW-Authenticate forward-auth sends a token
+	// caller it refuses.
+	Challenge string         `json:"challenge,omitempty"`
+	StepUp    *explainStepUp `json:"step_up,omitempty"`
+	Check     *explainCheck  `json:"check,omitempty"`
 }
 
 // explainStepUp is the deciding rule's step-up requirement and whether the
@@ -122,7 +129,7 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 	if nodes == 0 {
 		nodes = DefaultExplainTraceNodes
 	}
-	writeJSON(w, http.StatusOK, s.explain(r, orig, req.App, req.Method, q, nodes))
+	writeJSON(w, http.StatusOK, s.explain(r, orig, req.App, req.Method, q, req.AccessToken, nodes))
 }
 
 // explainInput checks an explain request and builds who it asks for.
@@ -153,9 +160,16 @@ func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string)
 	if req.TraceNodes < 0 || req.TraceNodes > MaxExplainTraceNodes {
 		return nil, q, "trace_nodes must be between 0 and 10000"
 	}
+	if len(req.AccessToken) > maxBearerCredential {
+		return nil, q, "access_token is too long"
+	}
 	switch {
 	case req.Session != "" && req.Identity != nil:
 		return nil, q, "give a session or an identity, not both"
+	case req.AccessToken != "" && (req.Session != "" || req.Identity != nil):
+		return nil, q, "give an access token or a session or identity, not both"
+	case req.AccessToken != "":
+		q.bearer = true
 	case req.Auth != nil && req.Identity == nil:
 		return nil, q, "auth describes an identity's sign-in; a session has its own"
 	case req.Session != "":
@@ -177,7 +191,10 @@ func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string)
 		if err := policy.CheckClaims(id.Claims); err != nil {
 			return nil, q, "identity.claims: " + err.Error()
 		}
-		q.id = id
+		if msg := checkTokenIdentity(id); msg != "" {
+			return nil, q, msg
+		}
+		q.id, q.bearer = id, id.Token
 		if a := req.Auth; a != nil {
 			if a.ACR != "" && !policy.ValidACR(a.ACR) {
 				return nil, q, "auth.acr is not a valid authentication context class"
@@ -191,9 +208,32 @@ func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string)
 	return orig, q, ""
 }
 
+// checkTokenIdentity checks what an explained identity says of its token:
+// nothing unless it is one, and then a client and fit scopes and audiences.
+func checkTokenIdentity(id *policy.Identity) string {
+	if !id.Token {
+		if id.ClientID != "" || id.Scopes != nil || id.Audiences != nil {
+			return "identity.client_id, scopes and audiences describe a token: set identity.token"
+		}
+		return ""
+	}
+	if id.ClientID == "" || len(id.ClientID) > 255 {
+		return "a token identity needs a client_id of at most 255 bytes"
+	}
+	if len(id.Scopes) > jose.MaxScopes || slices.ContainsFunc(id.Scopes, func(s string) bool { return !jose.IsScopeToken(s) }) {
+		return "identity.scopes must be scope tokens"
+	}
+	if len(id.Audiences) > maxExplainGroups || slices.ContainsFunc(id.Audiences, func(a string) bool { return a == "" || len(a) > 512 }) {
+		return "identity.audiences must be 1 to 512 bytes each"
+	}
+	return ""
+}
+
 // explain decides a request the way forwardAuth does and says why. Keep
-// the two in step: TestExplainAgreesWithForwardAuth compares them.
-func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q requester, nodes int) *explainResponse {
+// the two in step: TestExplainAgreesWithForwardAuth and
+// TestExplainAgreesWithForwardAuthForTokens compare them. accessToken is
+// a Bearer credential to verify ("" for none).
+func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q requester, accessToken string, nodes int) *explainResponse {
 	rt := s.rt.Load()
 	out := &explainResponse{Method: method, Session: q.session, Identity: q.id, Rules: []policy.Candidate{}}
 	a := rt.appFor(appID, orig.Host)
@@ -212,6 +252,23 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		return out
 	}
 	out.Rule = a.policy.RuleName(m.Rule)
+	if q.bearer && a.bearer == nil {
+		// Forward-auth reads no token for this app: the request is
+		// decided as one without credentials.
+		q = requester{}
+	}
+	var refused *bearerAnswer
+	if accessToken != "" && q.bearer {
+		res := s.verifyBearer(r.Context(), a, accessToken, !isB64Token(accessToken))
+		if res.token != nil {
+			q = tokenRequester(res.token)
+			out.Identity = q.id
+		} else {
+			ans := refusedBearer(res)
+			refused = &ans
+			out.Reason = res.reason
+		}
+	}
 	rd, _ := rt.redirects.Validate(orig.String())
 	su := a.policy.StepUp(&m)
 	if su != nil {
@@ -229,6 +286,9 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 	case m.Public:
 		out.Status, out.Decision, out.Reason = http.StatusOK, "public", policy.AllowedPublic
 		return out
+	case refused != nil:
+		out.Status, out.Decision, out.Challenge = refused.status, refused.decision, refused.challenge
+		return out
 	case q.id == nil:
 		stepRule := ""
 		if su != nil {
@@ -240,6 +300,14 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 	}
 	d := s.decide(r.Context(), a, &m, q, nodes)
 	out.Reason = d.Reason
+	if c := d.Check; c != nil {
+		out.Check = explainCheckOf(c)
+	}
+	if q.bearer {
+		ans := decidedBearer(a, &m, d)
+		out.Status, out.Decision, out.Challenge = ans.status, ans.decision, ans.challenge
+		return out
+	}
 	switch {
 	case d.Allowed:
 		out.Status, out.Decision = http.StatusOK, "allowed"
@@ -250,9 +318,6 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		out.Status, out.Decision = http.StatusServiceUnavailable, "unavailable"
 	default:
 		out.Status, out.Decision = http.StatusForbidden, "forbidden"
-	}
-	if c := d.Check; c != nil {
-		out.Check = explainCheckOf(c)
 	}
 	return out
 }

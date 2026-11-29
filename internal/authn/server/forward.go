@@ -147,6 +147,12 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		writeError(w, r, http.StatusForbidden, "permission_denied", "the request path is ambiguous")
 		return
 	}
+	if a.bearer != nil {
+		if raw, present, bad := bearerCredential(r); present {
+			s.forwardBearer(w, r, rt, a, &m, raw, bad)
+			return
+		}
+	}
 	sess, err := s.currentSession(r, rt)
 	if m.Public {
 		// Anyone may open a public path. A signed-in user's identity is
@@ -175,6 +181,10 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			return
 		}
 		w.Header().Set("WWW-Authenticate", `Cookie realm="wicket"`)
+		if a.bearer != nil {
+			// An API client learns it may send a token instead.
+			w.Header().Add("WWW-Authenticate", bearerChallenge("", "", ""))
+		}
 		writeError(w, r, http.StatusUnauthorized, "unauthenticated", "sign in at the URL in the X-Auth-Redirect header")
 		return
 	} else if d := s.authorize(r.Context(), a, &m, sess); !d.Allowed {
@@ -229,15 +239,20 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	if !m.Public {
 		s.decision("allowed")
 	}
+	s.writeIdentity(w, r, &sess.Identity, tok)
+}
+
+// writeIdentity answers 200 with the identity headers and upstream token.
+func (s *Server) writeIdentity(w http.ResponseWriter, r *http.Request, id *policy.Identity, tok string) {
 	h := w.Header()
-	h.Set(HeaderUser, headerValue(sess.Identity.Subject))
-	h.Set(HeaderEmail, headerValue(sess.Identity.Email))
-	groups := make([]string, len(sess.Identity.Groups))
-	for i, g := range sess.Identity.Groups {
+	h.Set(HeaderUser, headerValue(id.Subject))
+	h.Set(HeaderEmail, headerValue(id.Email))
+	groups := make([]string, len(id.Groups))
+	for i, g := range id.Groups {
 		groups[i] = headerValue(g)
 	}
 	h.Set(HeaderGroups, strings.Join(groups, ","))
-	h.Set(HeaderProvider, sess.Identity.Provider)
+	h.Set(HeaderProvider, id.Provider)
 	h.Set(HeaderToken, tok)
 	// A proxy that traces sent a traceparent; answer with one for it to copy
 	// upstream with the identity headers, carrying the same trace ID with
@@ -263,6 +278,9 @@ type requester struct {
 	// none): the snapshot a check read is kept there.
 	token   string
 	session string
+	// bearer says the identity is an access token's (tokenRequester): it
+	// is answered with Bearer challenges and never sent to sign in.
+	bearer bool
 }
 
 func sessionRequester(sess *session.Session) requester {
@@ -412,16 +430,28 @@ type upstreamClaims struct {
 	Name      string   `json:"name,omitempty"`
 	Groups    []string `json:"groups,omitempty"`
 	Provider  string   `json:"idp"`
-	SessionID string   `json:"sid"`
-	IssuedAt  int64    `json:"iat"`
-	NotBefore int64    `json:"nbf"`
-	Expiry    int64    `json:"exp"`
+	SessionID string   `json:"sid,omitempty"` // none for a token caller
+	// ClientID and Scope are an access token caller's client_id and
+	// scope (RFC 9068), so an upstream can tell a client from a session.
+	ClientID  string `json:"client_id,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	IssuedAt  int64  `json:"iat"`
+	NotBefore int64  `json:"nbf"`
+	Expiry    int64  `json:"exp"`
 }
 
 // upstreamToken returns a short-lived ES256 token for this session and app,
 // reusing one until half its lifetime has passed.
 func (s *Server) upstreamToken(rt *runtime, sess *session.Session, appID string) (string, error) {
-	key := sess.ID + "\x00" + appID
+	id := &sess.Identity
+	return s.cachedUpstream(rt, sess.ID+"\x00"+appID, sess.ExpiresAt, upstreamClaims{Audience: appID, Subject: id.Subject,
+		Email: id.Email, Name: id.Name, Groups: id.Groups, Provider: id.Provider, SessionID: sess.ID})
+}
+
+// cachedUpstream signs c, valid for the upstream token lifetime but not
+// past notAfter, or returns the token signed for key until half its
+// lifetime has passed. It sets the issuer and the time claims.
+func (s *Server) cachedUpstream(rt *runtime, key string, notAfter time.Time, c upstreamClaims) (string, error) {
 	now := s.now()
 	sg := s.upstreamKeys().signer
 	s.tokenMu.Lock()
@@ -432,13 +462,11 @@ func (s *Server) upstreamToken(rt *runtime, sess *session.Session, appID string)
 	s.tokenMu.Unlock()
 	ttl := time.Duration(rt.cfg.UpstreamTokenTTL)
 	exp := now.Add(ttl)
-	if sess.ExpiresAt.Before(exp) {
-		exp = sess.ExpiresAt
+	if notAfter.Before(exp) {
+		exp = notAfter
 	}
-	id := sess.Identity
-	tok, err := sg.Sign(upstreamClaims{Issuer: rt.cfg.PublicURL, Audience: appID, Subject: id.Subject,
-		Email: id.Email, Name: id.Name, Groups: id.Groups, Provider: id.Provider, SessionID: sess.ID,
-		IssuedAt: now.Unix(), NotBefore: now.Unix(), Expiry: exp.Unix()})
+	c.Issuer, c.IssuedAt, c.NotBefore, c.Expiry = rt.cfg.PublicURL, now.Unix(), now.Unix(), exp.Unix()
+	tok, err := sg.Sign(c)
 	if err != nil {
 		return "", err
 	}

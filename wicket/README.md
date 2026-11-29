@@ -43,6 +43,20 @@ redirect itself; Traefik and Envoy can pass wicket's own redirect straight to
 the browser while API calls still get JSON. Configurations for all three are
 in [docs/proxies.md](../docs/proxies.md).
 
+An app with `bearer.audiences` takes API clients too. A request whose
+`Authorization` header carries a Bearer token is decided for that token
+alone: it must be an RFC 9068 JWT access token from one of the app's
+OpenID Connect providers (chosen by its `iss`) for one of the audiences,
+and then the same path rules, `scopes` and `audiences` conditions, step-up
+requirements (read from the token's `auth_time` and `acr`) and
+relationship checks apply. A token caller gets the same identity headers,
+and an `X-Auth-Token` with its `client_id` and `scope` instead of a
+session, never outliving the access token. It is never redirected: a
+refused token gets a 401 `invalid_token` challenge naming the reason, a
+missing scope a 403 `insufficient_scope` naming the rule's scopes, a
+sign-in too old a 401 `insufficient_user_authentication` (RFC 9470), and
+an identity provider whose keys cannot be fetched a 503.
+
 Each app lists the identity providers it accepts and who may use it (exact
 emails, email domains, groups, or anyone from those providers). Nothing is
 allowed by default. One config can mix providers of both kinds.
@@ -161,7 +175,7 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `DELETE /admin/sessions/{id}` | Revoke one session. |
 | `POST /admin/sessions/revoke` `{"subject","provider"}` | Revoke all of a user's sessions. |
 | `POST /admin/reload` | Reload the config file; on any error the running one stays (also on `SIGHUP`). |
-| `POST /admin/explain` `{"url","method","session" or "identity"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
+| `POST /admin/explain` `{"url","method","session", "identity" or "access_token"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
 | `GET /metrics` | Prometheus metrics. |
 
 Errors are `{"error":{"code":"...","message":"...","request_id":"..."}}`.
@@ -260,6 +274,20 @@ request flows, the SAML verification order and why it defeats signature
 wrapping, the session store and its log, key rotation, failure modes, limits,
 the threat model and what would change to run many replicas. Proxy
 configurations are in [docs/proxies.md](../docs/proxies.md).
+
+An app with `bearer.audiences` takes API clients too. A request whose
+`Authorization` header carries a Bearer token is decided for that token
+alone: it must be an RFC 9068 JWT access token from one of the app's
+OpenID Connect providers (chosen by its `iss`) for one of the audiences,
+and then the same path rules, `scopes` and `audiences` conditions, step-up
+requirements (read from the token's `auth_time` and `acr`) and
+relationship checks apply. A token caller gets the same identity headers,
+and an `X-Auth-Token` with its `client_id` and `scope` instead of a
+session, never outliving the access token. It is never redirected: a
+refused token gets a 401 `invalid_token` challenge naming the reason, a
+missing scope a 403 `insufficient_scope` naming the rule's scopes, a
+sign-in too old a 401 `insufficient_user_authentication` (RFC 9470), and
+an identity provider whose keys cannot be fetched a 503.
 
 ```text
 cmd/authz/internal/gateway  authz gateway: entry point, environment configuration and check

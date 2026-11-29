@@ -113,14 +113,17 @@ type SessionEnded struct {
 }
 
 // AccessDenied is a forward-auth request refused by an application's
-// policy. Envelope: subject (the application), action "access", decision
-// deny.
+// policy. Envelope: actor (the user's or token's subject), subject (the
+// application), action "access", decision deny.
 type AccessDenied struct {
 	Reason   string `json:"reason"`
 	App      string `json:"app,omitempty"`
 	Host     string `json:"host,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Session  string `json:"session,omitempty"`
+	// ClientID is the client of an access token refused by the policy
+	// (#85); a session's request has none.
+	ClientID string `json:"client_id,omitempty"`
 }
 
 // ConfigLoaded is a configuration (re)load. Envelope: action "config.load".

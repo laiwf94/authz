@@ -46,6 +46,8 @@ type app struct {
 	providers  []string
 	policy     *policy.Policy
 	defaultURL string
+	// bearer is set when the app accepts access tokens (bearer.audiences).
+	bearer *bearerApp
 }
 
 // buildOptions carries what tests replace.
@@ -109,6 +111,17 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 	var hosts []string
 	for i, ac := range cfg.Apps {
 		a := &app{id: ac.ID, providers: ac.Providers, defaultURL: ac.DefaultURL, policy: pols[i]}
+		if ac.Bearer.Enabled() {
+			a.bearer = &bearerApp{opts: oidc.AccessOptions{Audiences: ac.Bearer.Audiences,
+				MaxLifetime: time.Duration(ac.Bearer.MaxLifetime)}, byIssuer: map[string]*provider{}}
+			for _, pid := range ac.Providers {
+				if p := rt.providers[pid]; p != nil && p.oidc != nil {
+					if _, dup := a.bearer.byIssuer[p.oidc.Issuer()]; !dup {
+						a.bearer.byIssuer[p.oidc.Issuer()] = p
+					}
+				}
+			}
+		}
 		rt.apps[a.id] = a
 		for _, h := range ac.Hosts {
 			rt.appsByHost[h] = a

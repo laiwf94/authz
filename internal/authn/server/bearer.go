@@ -1,0 +1,330 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/laiwf94/authz/internal/authn/oidc"
+	"github.com/laiwf94/authz/internal/authn/policy"
+	"github.com/laiwf94/authz/internal/platform/audit"
+	"github.com/laiwf94/authz/internal/platform/jose"
+)
+
+// The bearer path of forward-auth (#85). An app with bearer.audiences
+// takes OAuth access tokens as well as sessions: a request whose
+// Authorization header carries a Bearer credential is decided for the
+// token alone, and the session cookie, if any, is not read. A token is
+// verified by the app's OpenID Connect provider whose issuer its iss
+// names (oidc.Provider.VerifyAccessToken), then decided by the same path
+// rules, step-up requirements and relationship checks as a session. A
+// token caller is never redirected: every refusal is a challenge in the
+// Bearer scheme (RFC 6750 section 3), with a 401 rather than the 400
+// RFC 6750 suggests for a malformed request, because nginx's auth_request
+// passes only 401 and 403 on to the client.
+
+// Reasons for access tokens refused before or after the provider's
+// verification, beside those of oidc.VerifyAccessToken.
+const (
+	// ReasonBearerRequest is an Authorization header that is not one
+	// well-formed Bearer credential (RFC 6750 section 2.1).
+	ReasonBearerRequest = "bearer_request_invalid"
+	// ReasonBearerIssuer is a token whose iss names none of the app's
+	// OpenID Connect providers.
+	ReasonBearerIssuer = oidc.ReasonAccessTokenPrefix + "unknown_issuer"
+	// ReasonBearerBound is a sender-constrained token (one with cnf)
+	// presented as a plain bearer token: without the DPoP proof or the
+	// client certificate it is bound to, it could be a stolen one.
+	ReasonBearerBound = oidc.ReasonAccessTokenPrefix + "sender_constrained"
+	// ReasonBearerValid is the bearer metric's result for a verified token.
+	ReasonBearerValid = "valid"
+)
+
+// maxBearerCredential bounds the token of an Authorization header.
+const maxBearerCredential = jose.MaxTokenBytes
+
+// bearerApp is what an app with bearer.audiences needs to verify tokens.
+type bearerApp struct {
+	opts oidc.AccessOptions
+	// byIssuer are the app's OpenID Connect providers by issuer; when two
+	// share one, the first the app lists verifies.
+	byIssuer map[string]*provider
+}
+
+// bearerCredential reads the request's Bearer credential. present is false
+// when there is no Authorization header or it uses another scheme; bad is
+// set when the header is present but not exactly one well-formed Bearer
+// credential.
+func bearerCredential(r *http.Request) (token string, present, bad bool) {
+	vals := r.Header.Values("Authorization")
+	if len(vals) == 0 {
+		return "", false, false
+	}
+	isBearer := func(v string) bool {
+		scheme, _, _ := strings.Cut(v, " ")
+		return strings.EqualFold(scheme, "Bearer")
+	}
+	if len(vals) > 1 {
+		for _, v := range vals {
+			if isBearer(v) {
+				return "", true, true
+			}
+		}
+		return "", false, false
+	}
+	v := vals[0]
+	if !isBearer(v) {
+		return "", false, false
+	}
+	_, tok, _ := strings.Cut(v, " ")
+	tok = strings.TrimLeft(tok, " ")
+	if !isB64Token(tok) || len(tok) > maxBearerCredential {
+		return "", true, true
+	}
+	return tok, true, false
+}
+
+// isB64Token reports whether s is an RFC 6750 b64token:
+// 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"=".
+func isB64Token(s string) bool {
+	body := strings.TrimRight(s, "=")
+	if body == "" {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '-', c == '.', c == '_', c == '~', c == '+', c == '/':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// bearerResult is an access token checked for an app: the verified token
+// and its provider, or why it was refused.
+type bearerResult struct {
+	token    *oidc.AccessToken
+	provider string
+	reason   string // "" when the token is valid
+	outage   bool   // the provider's keys could not be fetched
+	err      error
+}
+
+// verifyBearer checks a Bearer credential for an app. It changes nothing:
+// the caller counts and logs the result.
+func (s *Server) verifyBearer(ctx context.Context, a *app, raw string, bad bool) bearerResult {
+	if bad {
+		return bearerResult{reason: ReasonBearerRequest}
+	}
+	// The issuer chooses the provider; that provider's verification then
+	// checks iss exactly, so this unverified read decides nothing else.
+	t, err := jose.Parse(raw)
+	var iss struct {
+		Iss string `json:"iss"`
+	}
+	if err != nil || json.Unmarshal(t.Payload, &iss) != nil {
+		return bearerResult{reason: oidc.ReasonAccessTokenPrefix + jose.ReasonMalformedToken, err: err}
+	}
+	p := a.bearer.byIssuer[iss.Iss]
+	if p == nil {
+		return bearerResult{reason: ReasonBearerIssuer}
+	}
+	at, err := p.oidc.VerifyAccessToken(ctx, raw, a.bearer.opts)
+	if err != nil {
+		res := bearerResult{provider: p.id, reason: oidc.ReasonAccessTokenPrefix + jose.ReasonMalformed, err: err}
+		var oe *oidc.Error
+		if errors.As(err, &oe) {
+			res.reason = oe.Reason
+		}
+		res.outage = res.reason == oidc.ReasonJWKS || res.reason == oidc.ReasonDiscovery
+		return res
+	}
+	if at.Claims.Confirmation != nil {
+		return bearerResult{provider: p.id, reason: ReasonBearerBound}
+	}
+	return bearerResult{token: at, provider: p.id}
+}
+
+// tokenRequester is who a verified token is decided for. It has no
+// session: no consistency token is kept and no step-up loop is tracked.
+func tokenRequester(at *oidc.AccessToken) requester {
+	return requester{id: &at.Identity, auth: at.Auth, bearer: true}
+}
+
+// bearerChallenge is the WWW-Authenticate value for a token caller.
+func bearerChallenge(code, desc, extra string) string {
+	c := `Bearer realm="wicket"`
+	if code != "" {
+		c += `, error="` + code + `"`
+	}
+	if desc != "" {
+		c += `, error_description="` + desc + `"`
+	}
+	if extra != "" {
+		c += ", " + extra
+	}
+	return c
+}
+
+// bearerAnswer is forward-auth's answer to a token caller: its status, the
+// decision it counts under and the challenge it sends. res is the
+// verification; d the policy's decision on a verified token.
+type bearerAnswer struct {
+	status    int
+	decision  string
+	challenge string
+}
+
+// refusedBearer answers a token that failed verification.
+func refusedBearer(res bearerResult) bearerAnswer {
+	switch {
+	case res.outage:
+		return bearerAnswer{http.StatusServiceUnavailable, "unavailable", ""}
+	case res.reason == ReasonBearerRequest:
+		return bearerAnswer{http.StatusUnauthorized, "unauthenticated",
+			bearerChallenge("invalid_request", "the Authorization header must hold one Bearer token", "")}
+	}
+	return bearerAnswer{http.StatusUnauthorized, "unauthenticated",
+		bearerChallenge("invalid_token", "the access token was refused: "+res.reason, "")}
+}
+
+// decidedBearer answers a verified token the policy decided.
+func decidedBearer(a *app, m *policy.Match, d policy.Decision) bearerAnswer {
+	switch {
+	case d.Allowed:
+		return bearerAnswer{http.StatusOK, "allowed", ""}
+	case policy.IsStepUp(d.Reason):
+		// RFC 9470: the client gets a new token from a fresher or stronger
+		// sign-in with these parameters.
+		return bearerAnswer{http.StatusUnauthorized, "step_up", bearerChallenge("insufficient_user_authentication",
+			"a more recent or stronger sign-in is required", d.StepUp.Challenge())}
+	case d.Reason == policy.CheckUnavailable:
+		return bearerAnswer{http.StatusServiceUnavailable, "unavailable", ""}
+	case d.Reason == policy.DeniedScope:
+		extra := ""
+		if sc := a.policy.RuleScopes(m); len(sc) > 0 {
+			extra = `scope="` + strings.Join(sc, " ") + `"`
+		}
+		return bearerAnswer{http.StatusForbidden, "forbidden", bearerChallenge("insufficient_scope",
+			"the access token lacks a scope this request needs", extra)}
+	}
+	return bearerAnswer{http.StatusForbidden, "forbidden", ""}
+}
+
+// forwardBearer is forwardAuth for a request with a Bearer credential on
+// an app that accepts tokens.
+func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, raw string, bad bool) {
+	ctx := r.Context()
+	res := s.verifyBearer(ctx, a, raw, bad)
+	result := res.reason
+	if result == "" {
+		result = ReasonBearerValid
+	}
+	s.m.Counter("wicket_bearer_tokens_total", `result="`+result+`"`, "Access tokens presented to forward-auth, by result.").Inc()
+	if m.Public {
+		// A public path takes anyone; a valid token's identity is passed
+		// on, as a signed-in user's is, and a refused one is ignored.
+		s.decision("public")
+		if res.token == nil {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		s.allowBearer(w, r, rt, a, raw, res.token)
+		return
+	}
+	if res.token == nil {
+		ans := refusedBearer(res)
+		s.decision(ans.decision)
+		attrs := []slog.Attr{slog.String("reason", res.reason), slog.String("app", a.id),
+			slog.String("request_id", requestIDFrom(ctx))}
+		if res.provider != "" {
+			attrs = append(attrs, slog.String("provider", res.provider))
+		}
+		if res.err != nil {
+			attrs = append(attrs, slog.String("error", res.err.Error()))
+		}
+		if ans.status == http.StatusServiceUnavailable {
+			s.log.LogAttrs(ctx, slog.LevelError, "access token keys unavailable", attrs...)
+			writeError(w, r, ans.status, "unavailable", "the access token could not be checked; try again")
+			return
+		}
+		s.log.LogAttrs(ctx, slog.LevelInfo, "access token refused", attrs...)
+		w.Header().Set("WWW-Authenticate", ans.challenge)
+		writeError(w, r, ans.status, "unauthenticated", "the access token was refused")
+		return
+	}
+	at := res.token
+	d := s.decide(ctx, a, m, tokenRequester(at), -1)
+	if d.Allowed {
+		s.decision("allowed")
+		s.allowBearer(w, r, rt, a, raw, at)
+		return
+	}
+	ans := decidedBearer(a, m, d)
+	s.decision(ans.decision)
+	id := &at.Identity
+	attrs := []slog.Attr{slog.String("reason", d.Reason), slog.String("app", a.id),
+		slog.String("provider", id.Provider), slog.String("sub", id.Subject), slog.String("client_id", id.ClientID)}
+	if m.Rule >= 0 {
+		attrs = append(attrs, slog.String("rule", a.policy.RuleName(m.Rule)))
+	}
+	if c := d.Check; c != nil {
+		attrs = append(attrs, slog.String("check", checkText(c)))
+		if c.Err != nil {
+			attrs = append(attrs, slog.String("error", c.Err.Error()))
+		}
+	}
+	if ans.challenge != "" {
+		w.Header().Set("WWW-Authenticate", ans.challenge)
+	}
+	switch ans.decision {
+	case "step_up":
+		s.m.Counter("wicket_step_ups_total", `reason="`+d.Reason+`"`, "Requests sent to sign in again for a path rule's step-up, by reason.").Inc()
+		s.log.LogAttrs(ctx, slog.LevelInfo, "step-up required", append(attrs, slog.String("request_id", requestIDFrom(ctx)))...)
+		writeError(w, r, ans.status, "step_up_required", "get a token from a more recent or stronger sign-in")
+	case "unavailable":
+		s.log.LogAttrs(ctx, slog.LevelError, "relationship check failed", append(attrs,
+			slog.String("request_id", requestIDFrom(ctx)))...)
+		writeError(w, r, ans.status, "unavailable", "the access check could not be made; try again")
+	default:
+		s.audit(ctx, audit.Envelope{Actor: id.Subject, Subject: "app:" + a.id, Action: "access", Decision: audit.Deny},
+			audit.AccessDenied{Reason: d.Reason, App: a.id, Provider: id.Provider, ClientID: id.ClientID}, attrs...)
+		msg := "this token may not be used for this request"
+		if d.Reason == policy.DeniedScope {
+			msg = "the access token lacks a scope this request needs"
+		}
+		writeError(w, r, ans.status, "permission_denied", msg)
+	}
+}
+
+// allowBearer answers 200 for a token caller: the identity headers a
+// session's user gets, and an upstream token naming the client and its
+// scopes instead of a session.
+func (s *Server) allowBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, raw string, at *oidc.AccessToken) {
+	tok, err := s.bearerUpstreamToken(rt, raw, at, a.id)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "signing upstream token", "request_id", requestIDFrom(r.Context()), "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	s.writeIdentity(w, r, &at.Identity, tok)
+}
+
+// bearerUpstreamToken is upstreamToken for a token caller. It lives no
+// longer than the access token, and is reused while that token is
+// presented, keyed by the token's hash: a token is never kept.
+func (s *Server) bearerUpstreamToken(rt *runtime, raw string, at *oidc.AccessToken, appID string) (string, error) {
+	sum := sha256.Sum256([]byte(raw))
+	id := &at.Identity
+	return s.cachedUpstream(rt, "at\x00"+hex.EncodeToString(sum[:])+"\x00"+appID, at.Expiry, upstreamClaims{
+		Audience: appID, Subject: id.Subject, Email: id.Email, Name: id.Name, Groups: id.Groups,
+		Provider: id.Provider, ClientID: id.ClientID, Scope: strings.Join(id.Scopes, " ")})
+}

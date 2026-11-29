@@ -298,12 +298,13 @@ the new session is made, so a provider that ignores the request gets a
 would be allowed or denied, without making it:
 `{"url": "https://wiki.example.com/docs/plan", "method": "PUT", "session": "<id>"}`
 (or an `identity` such as `{"provider": "corp", "sub": "alice", "groups": ["eng"], "claims": {"department": ["sec"]}}`
-with an optional `auth` sign-in time and `acr`, or neither for a signed-out
+with an optional `auth` sign-in time and `acr`, an `access_token` verified
+as forward-auth verifies a Bearer token, or none of them for a signed-out
 user) returns the status forward-auth would answer, its decision and
 reason, every rule whose pattern matches in the order they are tried with
 the one that decided and each rule's claim conditions with whether they
 hold, the step-up requirement and whether the sign-in meets
-it, and for a relationship rule the check sent with the engine's explain
+it, the `WWW-Authenticate` challenge a token caller would get, and for a relationship rule the check sent with the engine's explain
 trace (at most `trace_nodes`, default 1000). It touches no session, writes
 no audit record and counts no metric
 ([internal/authn/server](internal/authn/server/explain.go)).
