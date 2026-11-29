@@ -1,0 +1,41 @@
+# Kong Gateway in front of the MCP fake, as compose.yaml runs it, loaded
+# as declarative configuration (DB-less). The agent is the consumer
+# bench-agent, authenticated by key-auth with the benchmark's MCP key
+# (public on purpose) in the apikey header. ai-mcp-proxy, Kong's MCP
+# plugin, proxies the fake's MCP endpoint as it is (passthrough-listener)
+# and applies its tool ACL: echo and translate are allowed, and every
+# other tool is refused by the default ACL. README.md says why each
+# setting is set.
+_format_version: "3.0"
+consumers:
+- username: bench-agent
+  keyauth_credentials:
+  - key: bench-mcp-key-0123456789abcdefghij
+services:
+- name: mcpfake
+  url: http://mcpfake:9000/mcp
+  routes:
+  - name: mcp
+    paths: [/mcp]
+    strip_path: true
+    protocols: [http]
+    plugins:
+    - name: key-auth
+      config:
+        key_names: [apikey]
+        hide_credentials: true
+    - name: ai-mcp-proxy
+      config:
+        mode: passthrough-listener
+        default_acl:
+        - scope: tools
+          deny: [bench-agent]
+        tools:
+        - name: echo
+          description: Return the given text.
+          acl:
+            allow: [bench-agent]
+        - name: translate
+          description: Translate text into another language.
+          acl:
+            allow: [bench-agent]

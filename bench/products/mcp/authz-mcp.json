@@ -1,0 +1,11 @@
+{
+  "tokens": {"issuer": "authz", "audience": "authz-bench"},
+  "agents": [
+    {"id": "bench-agent", "owner": "bench", "scopes": ["bench"],
+     "token_sha256": "fbafbfc7cfef681c14b3d65fea4d8f4d6ccec348cc3e226d434a4fc674014be2"}
+  ],
+  "upstreams": [
+    {"name": "fake", "url": "http://mcpfake:9000/mcp", "timeout_ms": 10000}
+  ],
+  "limits": {"agent_rps": 100000, "agent_burst": 100000, "tool_rps": 100000, "tool_burst": 100000, "daily_quota": 1000000000}
+}

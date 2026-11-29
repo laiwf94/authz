@@ -10,7 +10,11 @@
 # oauth2-proxy and Zitadel, imports the sign-in population into both
 # providers, reads it back, checks the groups oauth2-proxy asserts for a
 # signed-in user and the roles in Zitadel's ID tokens, and runs sign-ins
-# and forward-auth decisions with no error allowed. It runs when the setups,
+# and forward-auth decisions with no error allowed.
+# bench/products/verify-mcp.sh starts the MCP fake with authz mcp,
+# agentgateway and Kong in front of it, checks each gateway's key, tool
+# listing and refusals, and runs tool calls through each in both MCP
+# revisions with no error allowed. It runs when the setups,
 # the datasets, the loader or the runner change, and on demand at a
 # larger SIZE.
 name: bench-products
@@ -63,3 +67,5 @@ jobs:
         env:
           SIZE: ${{ inputs.size || '100k' }}
         run: ./bench/products/verify-identity.sh
+      - name: Verify the MCP gateways
+        run: ./bench/products/verify-mcp.sh

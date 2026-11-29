@@ -82,6 +82,7 @@ type options struct {
 	loginUserField, loginPassField        string
 	loginDone                             string
 	mcpURL, mcpTools, mcpProtocol         string
+	mcpKeyHeader                          string
 }
 
 func parse(args []string, stderr io.Writer) (*options, error) {
@@ -136,6 +137,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.StringVar(&o.mcpURL, "mcp-url", "", "MCP endpoint, such as http://127.0.0.1:8080/mcp")
 	fs.StringVar(&o.mcpTools, "mcp-tools", "", `JSON list of tools to call, [{"name":..., "arguments":{...}}], or @FILE`)
 	fs.StringVar(&o.mcpProtocol, "mcp-protocol", ops.MCPStateless, "MCP revision: "+ops.MCPStateless+" (no session) or "+ops.MCPSession)
+	fs.StringVar(&o.mcpKeyHeader, "mcp-key-header", "", "header that carries AUTHZBENCH_MCP_KEY as it is, such as apikey (default Authorization: Bearer)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -368,7 +370,14 @@ func build(ctx context.Context, o *options, getenv func(string) string, names []
 			if o.mcpProtocol != ops.MCPStateless && o.mcpProtocol != ops.MCPSession {
 				return nil, fmt.Errorf("-mcp-protocol %q, want %s or %s", o.mcpProtocol, ops.MCPStateless, ops.MCPSession)
 			}
-			op = &ops.MCPCall{Client: client, URL: o.mcpURL, Key: getenv("AUTHZBENCH_MCP_KEY"), Tools: tools, Protocol: o.mcpProtocol}
+			m := &ops.MCPCall{Client: client, URL: o.mcpURL, Key: getenv("AUTHZBENCH_MCP_KEY"), KeyHeader: o.mcpKeyHeader,
+				Tools: tools, Protocol: o.mcpProtocol}
+			// The tools are listed before the load, as a client lists them
+			// before calling: a tool the server does not list stops the run.
+			if err := m.Prepare(ctx); err != nil {
+				return nil, fmt.Errorf("mcp_call: %w", err)
+			}
+			op = m
 		default:
 			return nil, fmt.Errorf("mix: unknown operation %q", name)
 		}

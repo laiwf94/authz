@@ -5,8 +5,9 @@
 #   docker compose -f bench/products/compose.yaml --profile spicedb up -d
 #
 # Profiles: authz, spicedb, openfga (authorization), keycloak (Keycloak
-# with oauth2-proxy in front of it, for sign-ins and forward-auth) and
-# zitadel (sign-ins). Every
+# with oauth2-proxy in front of it, for sign-ins and forward-auth),
+# zitadel (sign-ins) and mcp (authz mcp, agentgateway and Kong in front of
+# one MCP fake, for tool calls). Every
 # image is pinned by tag and digest, and an image built here is built
 # from pinned images; products_test.go fails on an image without both. Ports are bound
 # to 127.0.0.1 only. The keys below are the benchmark's own, public on
@@ -332,6 +333,103 @@ services:
     ports:
       - 127.0.0.1:18280:8080
 
+  # The MCP gateways of the tool-call benchmark, each in front of the same
+  # upstream: authz mcpfake, the agents track's MCP fake, from the authz
+  # image, serving its four tools with read_file confined to the example
+  # sandbox. Each gateway authenticates the agent with the benchmark's MCP
+  # key (bench-mcp-key-0123456789abcdefghij, public on purpose) and allows echo and
+  # translate only; mcp/ holds their configurations and README.md says why
+  # each setting is set. The fake's port is published too, so the
+  # benchmark can measure the upstream alone and each gateway's added
+  # latency.
+  mcpfake:
+    <<: *limits
+    profiles: [mcp]
+    build:
+      context: ../..
+    image: authz:bench
+    command: [mcpfake]
+    environment:
+      MCPFAKE_ADDR: ":9000"
+      MCPFAKE_SANDBOX: /sandbox
+    volumes:
+      - ../../toolgate/examples/sandbox:/sandbox:ro
+    ports:
+      - 127.0.0.1:19100:9000
+
+  # authz mcp, with its audit log and trusted tool definitions on a
+  # volume, as in production.
+  authz-mcp:
+    <<: *limits
+    profiles: [mcp]
+    build:
+      context: ../..
+    image: authz:bench
+    command: [mcp]
+    environment:
+      AUTHZ_MCP_ADDR: ":8080"
+      AUTHZ_MCP_ADMIN_ADDR: ":8081"
+      AUTHZ_MCP_ADMIN_TOKEN: ${AUTHZ_MCP_ADMIN_TOKEN:-bench-authz-mcp-admin-0123456789abcdef}
+      AUTHZ_MCP_CONFIG: /etc/authz/mcp.json
+      AUTHZ_MCP_POLICY: /etc/authz/policy.json
+      AUTHZ_MCP_AUDIT_LOG: /data/audit.log
+      AUTHZ_MCP_AUDIT_KEY: ${AUTHZ_MCP_AUDIT_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      AUTHZ_MCP_STATE_DIR: /data
+      AUTHZ_MCP_LOG_LEVEL: warn
+    volumes:
+      - ./mcp/authz-mcp.json:/etc/authz/mcp.json:ro
+      - ./mcp/authz-mcp-policy.json:/etc/authz/policy.json:ro
+      - authz-mcp-data:/data
+    depends_on: [mcpfake]
+    ports:
+      - 127.0.0.1:18380:8080
+
+  # agentgateway, from its standalone configuration file. IPV6_ENABLED
+  # off makes its listeners bind IPv4, which works on every host;
+  # mcp/agentgateway.yaml sets the rest.
+  agentgateway:
+    <<: *limits
+    profiles: [mcp]
+    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    command: [-f, /etc/agentgateway/config.yaml]
+    environment:
+      IPV6_ENABLED: "false"
+    volumes:
+      - ./mcp/agentgateway.yaml:/etc/agentgateway/config.yaml:ro
+    depends_on: [mcpfake]
+    ports:
+      - 127.0.0.1:13000:3000
+
+  # Kong Gateway with its MCP plugin, ai-mcp-proxy, DB-less from
+  # mcp/kong.yaml. ai-mcp-proxy ships only in the enterprise image, which
+  # runs without a license in its free mode; the plugin and its tool ACL
+  # work there. One nginx worker per CPU of the limit, access logs off,
+  # the admin API off and the status API on for the health check.
+  kong:
+    <<: *limits
+    profiles: [mcp]
+    image: kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /etc/kong/bench.yaml
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: "off"
+      KONG_STATUS_LISTEN: 0.0.0.0:8100
+      KONG_NGINX_WORKER_PROCESSES: ${BENCH_CPUS:-2}
+      KONG_PROXY_ACCESS_LOG: "off"
+      KONG_LOG_LEVEL: warn
+      KONG_ANONYMOUS_REPORTS: "off"
+    volumes:
+      - ./mcp/kong.yaml:/etc/kong/bench.yaml:ro
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    depends_on: [mcpfake]
+    ports:
+      - 127.0.0.1:18000:8000
+
   # The OpenFGA CLI, for verify.sh to turn the dataset's model into the
   # JSON in openfga-model.json: docker compose run --rm openfga-cli ...
   openfga-cli:
@@ -345,3 +443,4 @@ volumes:
   keycloak-pg:
   zitadel-pg:
   zitadel-bootstrap:
+  authz-mcp-data:

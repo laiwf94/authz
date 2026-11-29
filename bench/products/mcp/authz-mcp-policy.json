@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "rules": [
+    {"id": "bench-tools", "description": "The benchmark's agent may call echo and translate; every other tool is refused.",
+     "effect": "allow", "agents": ["bench-agent"], "upstreams": ["fake"], "tools": ["echo", "translate"]}
+  ]
+}

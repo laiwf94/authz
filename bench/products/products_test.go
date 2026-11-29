@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/laiwf94/authz/bench/datasets"
 	"github.com/laiwf94/authz/bench/products/productstest"
+	"github.com/laiwf94/authz/internal/agents/policy"
 )
 
 const key = "products-test-key-0123456789"
@@ -322,7 +325,8 @@ func TestComposePinned(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"authz:bench", "authzed/spicedb", "openfga/openfga", "openfga/cli", "postgres",
-		"keycloak/keycloak", "quay.io/oauth2-proxy/oauth2-proxy", "redis", "ghcr.io/zitadel/zitadel"} {
+		"keycloak/keycloak", "quay.io/oauth2-proxy/oauth2-proxy", "redis", "ghcr.io/zitadel/zitadel",
+		"ghcr.io/agentgateway/agentgateway", "kong/kong-gateway"} {
 		if !images[want] {
 			t.Errorf("compose.yaml runs no %s image", want)
 		}
@@ -453,5 +457,115 @@ func TestOpenFGAFind(t *testing.T) {
 	bad := NewOpenFGA(nil, "http://127.0.0.1:1", key, "bench")
 	if err := bad.Find(ctx); err == nil {
 		t.Fatal("find with no server succeeded")
+	}
+}
+
+// The MCP gateways hold the same agent key, verify-mcp.sh sends it, and
+// each allows echo and translate and nothing else: authz mcp's policy is
+// run through its own case checker, and the other two configurations are
+// read for the rule they must state.
+func TestMCPGatewayConfigs(t *testing.T) {
+	const mcpKey = "bench-mcp-key-0123456789abcdefghij"
+	sum := sha256.Sum256([]byte(mcpKey))
+	hash := hex.EncodeToString(sum[:])
+	read := func(name string) string {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	var cfg struct {
+		Agents []struct {
+			ID          string `json:"id"`
+			TokenSHA256 string `json:"token_sha256"`
+		} `json:"agents"`
+		Upstreams []struct {
+			Name, URL string
+		} `json:"upstreams"`
+	}
+	if err := json.Unmarshal([]byte(read("mcp/authz-mcp.json")), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Agents) != 1 || cfg.Agents[0].ID != "bench-agent" || cfg.Agents[0].TokenSHA256 != hash {
+		t.Errorf("authz-mcp.json agents %+v, want bench-agent with the key's SHA-256 %s", cfg.Agents, hash)
+	}
+	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].Name != "fake" || cfg.Upstreams[0].URL != "http://mcpfake:9000/mcp" {
+		t.Errorf("authz-mcp.json upstreams %+v, want fake at http://mcpfake:9000/mcp", cfg.Upstreams)
+	}
+	pol, err := policy.Parse([]byte(read("mcp/authz-mcp-policy.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []string
+	for _, tool := range []string{"echo", "translate", "http_get", "read_file"} {
+		want := "deny"
+		if tool == "echo" || tool == "translate" {
+			want = "allow"
+		}
+		for _, agent := range []string{"bench-agent", "other-agent"} {
+			w := want
+			if agent != "bench-agent" {
+				w = "deny"
+			}
+			cases = append(cases, fmt.Sprintf(`{"name":"%s calls %s","subject":{"agent":%q},"call":{"tool":"fake.%s","arguments":{}},"expect":{"decision":%q}}`,
+				agent, tool, agent, tool, w))
+		}
+	}
+	cases = append(cases, `{"name":"bench-agent lists","subject":{"agent":"bench-agent"},
+		"list":["fake.echo","fake.http_get","fake.read_file","fake.translate"],"expect":{"visible":["fake.echo","fake.translate"]}}`)
+	cs, err := policy.ParseCases([]byte(`{"version":1,"cases":[` + strings.Join(cases, ",") + `]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep := policy.RunCases(pol, cs); rep.Failed != 0 {
+		for _, r := range rep.Results {
+			t.Logf("%+v", r)
+		}
+		t.Errorf("authz-mcp-policy.json: %d of %d cases failed", rep.Failed, rep.Failed+rep.Passed)
+	}
+
+	ag := read("mcp/agentgateway.yaml")
+	for _, want := range []string{
+		`keyHash: "sha256:` + hash + `"`,
+		`mode: strict`,
+		`allow: 'apiKey.agent == "bench-agent" && mcp.tool.name in ["echo", "translate"]'`,
+		`host: http://mcpfake:9000/mcp`,
+	} {
+		if !strings.Contains(ag, want) {
+			t.Errorf("agentgateway.yaml does not hold %s", want)
+		}
+	}
+	if n := strings.Count(ag, "- allow:") + strings.Count(ag, "- deny:") + strings.Count(ag, "- require:"); n != 1 {
+		t.Errorf("agentgateway.yaml has %d authorization rules, want the one", n)
+	}
+
+	kong := read("mcp/kong.yaml")
+	for _, want := range []string{
+		"- key: " + mcpKey,
+		"key_names: [apikey]",
+		"mode: passthrough-listener",
+		"deny: [bench-agent]",
+		"url: http://mcpfake:9000/mcp",
+	} {
+		if !strings.Contains(kong, want) {
+			t.Errorf("kong.yaml does not hold %s", want)
+		}
+	}
+	tools := regexp.MustCompile(`(?m)^        - name: (\S+)\n(?:          .*\n)*?          acl:\n            allow: \[bench-agent\]$`).FindAllStringSubmatch(kong, -1)
+	var allowed []string
+	for _, m := range tools {
+		allowed = append(allowed, m[1])
+	}
+	if !slices.Equal(allowed, []string{"echo", "translate"}) {
+		t.Errorf("kong.yaml allows %v, want [echo translate]", allowed)
+	}
+	if strings.Count(kong, "allow:") != 2 {
+		t.Errorf("kong.yaml has %d allow lists, want the two tools'", strings.Count(kong, "allow:"))
+	}
+
+	if !strings.Contains(read("verify-mcp.sh"), "KEY="+mcpKey+"\n") {
+		t.Error("verify-mcp.sh does not send the gateways' key")
 	}
 }

@@ -1,0 +1,44 @@
+# agentgateway in front of the MCP fake, as compose.yaml runs it. The
+# agent authenticates with the benchmark's MCP key (stored as its SHA-256,
+# bench-mcp-key-0123456789abcdefghij, public on purpose) and may call echo and
+# translate; every other tool is refused. README.md says why each setting
+# is set.
+config:
+  # This container's CPU limit, so the runtime runs no more threads than
+  # it has CPUs (the default is the host's CPU count).
+  workerThreads: "2"
+  # The probe and metrics listeners on IPv4: the default [::] fails on a
+  # host without IPv6. The admin UI is off, as in production.
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  adminAddr: "off"
+  # A fixed key encrypts MCP session IDs. Without one, agentgateway tries
+  # to write a generated key into this read-only file and leaves session
+  # IDs unencrypted.
+  session:
+    key: 6d63702d62656e63682d73657373696f6e2d6b65792d30313233343536373839
+  logging:
+    level: warn
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - matches:
+      - path: {exact: /mcp}
+      policies:
+        apiKey:
+          mode: strict
+          keys:
+          - keyHash: "sha256:fbafbfc7cfef681c14b3d65fea4d8f4d6ccec348cc3e226d434a4fc674014be2"
+            metadata: {agent: bench-agent}
+        mcpAuthorization:
+          rules:
+          - allow: 'apiKey.agent == "bench-agent" && mcp.tool.name in ["echo", "translate"]'
+      backends:
+      - mcp:
+          statefulMode: stateful
+          prefixMode: conditional
+          targets:
+          - name: fake
+            mcp:
+              host: http://mcpfake:9000/mcp

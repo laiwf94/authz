@@ -115,7 +115,13 @@ Forward-auth sessions come from `-sessions-file` (one `NAME=VALUE` per line),
 from `-sessions N` sign-ins run before the load starts, or both. MCP calls
 speak the 2026-07-28 revision with no session by default; `-mcp-protocol
 2025-06-18` opens a session per worker with `initialize`, for gateways that
-do not speak the newer revision. Keys come from the environment only
+do not speak the newer revision. Before the load starts, `mcp_call` lists
+the server's tools, as a client does: a tool in `-mcp-tools` that is not
+listed stops the run, and in the 2026-07-28 revision every argument a
+tool's schema marks with `x-mcp-header` is also sent in its `Mcp-Param-*`
+header, as that revision requires. The MCP key goes as `Authorization:
+Bearer`, or as it is in the header `-mcp-key-header` names (`apikey` for
+Kong's key-auth). Keys come from the environment only
 (`AUTHZBENCH_API_KEY`, `AUTHZBENCH_MCP_KEY`), so they never appear in a
 process list or in the result file, which records the arguments.
 

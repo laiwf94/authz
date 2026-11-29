@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/laiwf94/authz/internal/agents/jsonrpc"
+	"github.com/laiwf94/authz/internal/agents/mcp"
 )
 
 // ForwardAuth is the decision a reverse proxy asks for before passing a
@@ -372,19 +375,27 @@ const (
 )
 
 // MCPCall is POST URL of a JSON-RPC tools/call naming a drawn tool, with
-// Authorization: Bearer Key. The answer, JSON or a server-sent event
-// stream, must be a result for the request's id without isError.
+// Authorization: Bearer Key, or Key alone in KeyHeader. The answer, JSON
+// or a server-sent event stream, must be a result for the request's id
+// without isError.
 type MCPCall struct {
 	Client *http.Client
 	URL    string
 	Key    string
-	Tools  []Tool
+	// KeyHeader, when set, carries Key as it is instead of Authorization:
+	// Bearer, for gateways that read an API key from a header of their own
+	// (Kong's key-auth reads apikey).
+	KeyHeader string
+	Tools     []Tool
 	// Protocol is MCPStateless (the default) or MCPSession.
 	Protocol string
 
 	ids      atomic.Int64
 	mu       sync.Mutex
 	sessions map[int]string // worker -> Mcp-Session-Id
+	prepMu   sync.Mutex     // held through a Prepare, so the tools are listed once
+	prepared bool
+	headers  []http.Header // Tools[i]'s Mcp-Param-* headers, written once
 }
 
 // Name implements load.Op.
@@ -392,18 +403,17 @@ func (*MCPCall) Name() string { return "mcp_call" }
 
 type rpcAnswer struct {
 	ID     json.RawMessage `json:"id"`
-	Result *struct {
-		IsError bool `json:"isError"`
-	} `json:"result"`
-	Error *struct {
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
-// rpc sends one JSON-RPC message and returns the answer and its headers; a
-// notification (id 0) expects 202 and no answer.
-func (m *MCPCall) rpc(ctx context.Context, session string, id int64, method string, params map[string]any) (*rpcAnswer, http.Header, error) {
+// rpc sends one JSON-RPC message, with extra headers if any, and returns
+// the answer and its headers; a notification (id 0) expects 202 and no
+// answer.
+func (m *MCPCall) rpc(ctx context.Context, session string, id int64, method string, params map[string]any, extra http.Header) (*rpcAnswer, http.Header, error) {
 	msg := map[string]any{"jsonrpc": "2.0", "method": method}
 	if params != nil {
 		msg["params"] = params
@@ -421,7 +431,11 @@ func (m *MCPCall) rpc(ctx context.Context, session string, id int64, method stri
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if m.Key != "" {
+	switch {
+	case m.Key == "":
+	case m.KeyHeader != "":
+		req.Header.Set(m.KeyHeader, m.Key)
+	default:
 		req.Header.Set("Authorization", "Bearer "+m.Key)
 	}
 	proto := m.protocol()
@@ -436,6 +450,9 @@ func (m *MCPCall) rpc(ctx context.Context, session string, id int64, method stri
 	}
 	if session != "" {
 		req.Header.Set("Mcp-Session-Id", session)
+	}
+	for k, v := range extra {
+		req.Header[k] = v
 	}
 	resp, err := m.Client.Do(req)
 	if err != nil {
@@ -466,7 +483,7 @@ func (m *MCPCall) rpc(ctx context.Context, session string, id int64, method stri
 	if a.Error != nil {
 		return nil, nil, fmt.Errorf("%s: error %d: %s", method, a.Error.Code, a.Error.Message)
 	}
-	if a.Result == nil {
+	if len(a.Result) == 0 || string(a.Result) == "null" {
 		return nil, nil, fmt.Errorf("%s: answer has no result", method)
 	}
 	return &a, resp.Header, nil
@@ -517,14 +534,9 @@ func (m *MCPCall) session(ctx context.Context, worker int) (string, error) {
 	if ok {
 		return s, nil
 	}
-	_, hdr, err := m.rpc(ctx, "", m.ids.Add(1), "initialize", map[string]any{
-		"protocolVersion": MCPSession, "capabilities": map[string]any{}, "clientInfo": clientInfo})
+	s, err := m.open(ctx)
 	if err != nil {
-		return "", fmt.Errorf("initialize: %w", err)
-	}
-	s = hdr.Get("Mcp-Session-Id")
-	if _, _, err := m.rpc(ctx, s, 0, "notifications/initialized", nil); err != nil {
-		return "", fmt.Errorf("notifications/initialized: %w", err)
+		return "", err
 	}
 	m.mu.Lock()
 	if m.sessions == nil {
@@ -535,13 +547,28 @@ func (m *MCPCall) session(ctx context.Context, worker int) (string, error) {
 	return s, nil
 }
 
+// open opens a session: initialize, then notifications/initialized.
+func (m *MCPCall) open(ctx context.Context) (string, error) {
+	_, hdr, err := m.rpc(ctx, "", m.ids.Add(1), "initialize", map[string]any{
+		"protocolVersion": MCPSession, "capabilities": map[string]any{}, "clientInfo": clientInfo}, nil)
+	if err != nil {
+		return "", fmt.Errorf("initialize: %w", err)
+	}
+	s := hdr.Get("Mcp-Session-Id")
+	if _, _, err := m.rpc(ctx, s, 0, "notifications/initialized", nil, nil); err != nil {
+		return "", fmt.Errorf("notifications/initialized: %w", err)
+	}
+	return s, nil
+}
+
 // Do implements load.Op. In the session revision a worker's first call
 // opens its session, and that call's time includes the handshake.
 func (m *MCPCall) Do(ctx context.Context, worker int, rng *rand.Rand) error {
-	if len(m.Tools) == 0 {
-		return errors.New("mcp: no tools")
+	if err := m.Prepare(ctx); err != nil {
+		return err
 	}
-	t := m.Tools[rng.IntN(len(m.Tools))]
+	i := rng.IntN(len(m.Tools))
+	t := m.Tools[i]
 	args := t.Arguments
 	if args == nil {
 		args = map[string]any{}
@@ -555,13 +582,13 @@ func (m *MCPCall) Do(ctx context.Context, worker int, rng *rand.Rand) error {
 		}
 		session = s
 	} else {
-		params["_meta"] = map[string]any{
-			"io.modelcontextprotocol/protocolVersion":    MCPStateless,
-			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
-			"io.modelcontextprotocol/clientInfo":         clientInfo,
-		}
+		params["_meta"] = statelessMeta()
 	}
-	a, _, err := m.rpc(ctx, session, m.ids.Add(1), "tools/call", params)
+	var extra http.Header
+	if session == "" {
+		extra = m.headers[i]
+	}
+	a, _, err := m.rpc(ctx, session, m.ids.Add(1), "tools/call", params, extra)
 	if err != nil {
 		var se *StatusError
 		if session != "" && errors.As(err, &se) && se.Status == http.StatusNotFound {
@@ -572,8 +599,137 @@ func (m *MCPCall) Do(ctx context.Context, worker int, rng *rand.Rand) error {
 		}
 		return err
 	}
-	if a.Result.IsError {
+	var result struct {
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(a.Result, &result); err != nil {
+		return fmt.Errorf("tools/call %s: result is not an object: %w", t.Name, err)
+	}
+	if result.IsError {
 		return fmt.Errorf("tools/call %s: the tool reported an error", t.Name)
 	}
 	return nil
+}
+
+// maxListPages bounds the tools/list pages Prepare reads.
+const maxListPages = 1000
+
+// Prepare lists the server's tools once, as a client does before calling
+// any, and fails unless every one of Tools is listed. In the stateless
+// revision a call must also mirror each argument its tool's input schema
+// marks with x-mcp-header into an Mcp-Param-* header; Prepare works those
+// headers out from the listed schemas. Do prepares on its first call if
+// Prepare was not called, but a runner calls it before the load starts so
+// the listing is not measured. A failed Prepare is tried again next time.
+func (m *MCPCall) Prepare(ctx context.Context) error {
+	m.mu.Lock()
+	done := m.prepared
+	m.mu.Unlock()
+	if done {
+		return nil
+	}
+	m.prepMu.Lock()
+	defer m.prepMu.Unlock()
+	m.mu.Lock()
+	done = m.prepared
+	m.mu.Unlock()
+	if done {
+		return nil // another worker prepared while this one waited
+	}
+	if len(m.Tools) == 0 {
+		return errors.New("mcp: no tools")
+	}
+	// The session revision lists in a session of its own, which no worker
+	// uses afterwards.
+	session := ""
+	if m.protocol() == MCPSession {
+		s, err := m.open(ctx)
+		if err != nil {
+			return err
+		}
+		session = s
+	}
+	schemas := map[string]json.RawMessage{}
+	cursor := ""
+	for page := 0; ; page++ {
+		if page == maxListPages {
+			return fmt.Errorf("tools/list: more than %d pages", maxListPages)
+		}
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		if m.protocol() == MCPStateless {
+			params["_meta"] = statelessMeta()
+		}
+		a, _, err := m.rpc(ctx, session, m.ids.Add(1), "tools/list", params, nil)
+		if err != nil {
+			return err
+		}
+		var list struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				InputSchema json.RawMessage `json:"inputSchema"`
+			} `json:"tools"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(a.Result, &list); err != nil {
+			return fmt.Errorf("tools/list: %w", err)
+		}
+		for _, t := range list.Tools {
+			schemas[t.Name] = t.InputSchema
+		}
+		if list.NextCursor == "" {
+			break
+		}
+		cursor = list.NextCursor
+	}
+	headers := make([]http.Header, len(m.Tools))
+	for i, t := range m.Tools {
+		schema, ok := schemas[t.Name]
+		if !ok {
+			return fmt.Errorf("tools/list does not list %s", t.Name)
+		}
+		h, err := paramHeaders(schema, t.Arguments)
+		if err != nil {
+			return fmt.Errorf("tool %s: %w", t.Name, err)
+		}
+		headers[i] = h
+	}
+	m.mu.Lock()
+	m.headers, m.prepared = headers, true
+	m.mu.Unlock()
+	return nil
+}
+
+func statelessMeta() map[string]any {
+	return map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    MCPStateless,
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		"io.modelcontextprotocol/clientInfo":         clientInfo,
+	}
+}
+
+// paramHeaders returns the Mcp-Param-* headers of a call with args to a
+// tool with this input schema, nil when it marks no argument.
+func paramHeaders(schema json.RawMessage, args map[string]any) (http.Header, error) {
+	if len(schema) == 0 {
+		return nil, nil
+	}
+	params, err := mcp.HeaderParams(schema)
+	if err != nil || len(params) == 0 {
+		return nil, err
+	}
+	// The arguments again as the server reads them, numbers as
+	// json.Number, which ParamHeaders expects.
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	v, err := jsonrpc.DecodeValue(raw)
+	if err != nil {
+		return nil, err
+	}
+	decoded, _ := v.(map[string]any)
+	return mcp.ParamHeaders(params, decoded)
 }

@@ -265,6 +265,19 @@ func TestRunMCPSessionAndCancel(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s%s", code, stdout, stderr)
 	}
+	// A tool the server does not list stops the run before it starts.
+	code, stdout, stderr = runBench(t, keys, "-mix", "mcp_call=1", "-mcp-url", mcpURL, "-mcp-tools", `[{"name":"nope"}]`,
+		"-rate", "50", "-warmup", "0s", "-duration", "100ms")
+	if code != 2 || !strings.Contains(stderr, "tools/list does not list nope") {
+		t.Fatalf("unlisted tool: exit %d\n%s%s", code, stdout, stderr)
+	}
+	// -mcp-key-header moves the key out of Authorization, where this
+	// server reads it, so the listing before the load is refused.
+	code, stdout, stderr = runBench(t, keys, "-mix", "mcp_call=1", "-mcp-url", mcpURL, "-mcp-tools", "@"+tools,
+		"-mcp-key-header", "apikey", "-rate", "50", "-warmup", "0s", "-duration", "100ms", "-workers", "2")
+	if code != 2 || !strings.Contains(stderr, "mcp_call: status 401") {
+		t.Fatalf("key in apikey: exit %d\n%s%s", code, stdout, stderr)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var out, errb strings.Builder

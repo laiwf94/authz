@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/laiwf94/authz/internal/agents/fakeserver"
+	"github.com/laiwf94/authz/internal/agents/mcp"
 )
 
 func TestForwardAuth(t *testing.T) {
@@ -340,11 +341,48 @@ func TestMCPCallFailures(t *testing.T) {
 	if err := call(m); err == nil || !strings.Contains(err.Error(), "initialize") {
 		t.Fatalf("session with a wrong key: %v", err)
 	}
+	// The right key in a header the server does not read is no key at all.
+	m.Key, m.KeyHeader, m.Protocol = "agent-key-0123456789", "apikey", ""
+	if err := call(m); !errors.As(err, &se) || se.Status != 401 {
+		t.Fatalf("key in another header: %v", err)
+	}
 	m = base()
 	m.URL = "::"
 	m.Tools = []Tool{{Name: "echo", Arguments: map[string]any{"text": "x"}}}
 	if err := call(m); err == nil {
 		t.Fatal("bad URL")
+	}
+}
+
+// With KeyHeader the key goes as it is in that header, on every message
+// of a session, and no Authorization header is sent.
+func TestMCPCallKeyHeader(t *testing.T) {
+	fs, err := fakeserver.New(fakeserver.Config{Sandbox: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	var bad atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Apikey") != "agent-key-0123456789" || r.Header.Get("Authorization") != "" {
+			bad.Add(1)
+			http.Error(w, "no key", http.StatusUnauthorized)
+			return
+		}
+		fs.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	for _, proto := range []string{MCPStateless, MCPSession} {
+		m := &MCPCall{Client: srv.Client(), URL: srv.URL + "/mcp", Key: "agent-key-0123456789", KeyHeader: "apikey",
+			Protocol: proto, Tools: []Tool{{Name: "echo", Arguments: map[string]any{"text": "hi"}}}}
+		for range 3 {
+			if err := m.Do(context.Background(), 0, rng()); err != nil {
+				t.Fatalf("%s: %v", proto, err)
+			}
+		}
+	}
+	if bad.Load() != 0 {
+		t.Fatalf("%d requests without the key in apikey", bad.Load())
 	}
 }
 
@@ -368,6 +406,8 @@ func TestMCPCallAnswers(t *testing.T) {
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{}}`, body.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}`, body.ID)
 		default:
 			answer(w, r, fmt.Sprint(body.ID))
 		}
@@ -442,7 +482,7 @@ func TestMCPCallAnswers(t *testing.T) {
 	if err := m.Do(ctx, 0, rng()); err == nil || !strings.Contains(err.Error(), "notifications/initialized") {
 		t.Fatalf("notification refused: %v", err)
 	}
-	if _, _, err := m.rpc(ctx, "", 1, "x", map[string]any{"f": func() {}}); err == nil {
+	if _, _, err := m.rpc(ctx, "", 1, "x", map[string]any{"f": func() {}}, nil); err == nil {
 		t.Fatal("marshalled a function")
 	}
 }
@@ -571,5 +611,208 @@ func TestLoginTwoPages(t *testing.T) {
 	l.Start = bad.URL
 	if err := l.Do(ctx, 0, r); err == nil || !strings.Contains(err.Error(), "bad form action") {
 		t.Errorf("bad action: %v", err)
+	}
+}
+
+// A server that lists tools on pages and, in the stateless revision,
+// refuses a tools/call whose Mcp-Param-* headers do not mirror the
+// arguments its schema marks, as the 2026-07-28 revision requires.
+func listingServer(t *testing.T, pages [][]string, lists *atomic.Int64) *httptest.Server {
+	t.Helper()
+	schemas := map[string]string{
+		"plain":     `{"type":"object"}`,
+		"translate": `{"type":"object","properties":{"language":{"type":"string","x-mcp-header":"Language"},"n":{"type":"integer","x-mcp-header":"N"}}}`,
+		"badschema": `{"type":"object","properties":{"o":{"type":"object","x-mcp-header":"O"}}}`,
+		"count":     `{"type":"object","properties":{"n":{"type":"integer","x-mcp-header":"N"}}}`,
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := jsonDecode(r, &body); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		switch body.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "s")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{}}`, body.ID)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			lists.Add(1)
+			page := 0
+			if c, ok := body.Params["cursor"].(string); ok {
+				fmt.Sscan(c, &page)
+			}
+			var tools []string
+			for _, name := range pages[page] {
+				tools = append(tools, fmt.Sprintf(`{"name":%q,"inputSchema":%s}`, name, schemas[name]))
+			}
+			next := ""
+			if page+1 < len(pages) {
+				next = fmt.Sprint(page + 1)
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[%s],"nextCursor":%q}}`, body.ID, strings.Join(tools, ","), next)
+		case "tools/call":
+			args, _ := body.Params["arguments"].(map[string]any)
+			if r.Header.Get("MCP-Protocol-Version") == MCPStateless && body.Params["name"] == "translate" {
+				got, err := mcp.DecodeHeaderValue(r.Header.Get("Mcp-Param-Language"))
+				if want := fmt.Sprint(args["language"]); err != nil || got != want {
+					http.Error(w, "Mcp-Param-Language "+got+", want "+want, 400)
+					return
+				}
+				if got, want := r.Header.Get("Mcp-Param-N"), fmt.Sprint(args["n"]); got != want {
+					http.Error(w, "Mcp-Param-N "+got+", want "+want, 400)
+					return
+				}
+			} else if r.Header.Get("Mcp-Param-Language") != "" {
+				http.Error(w, "unexpected Mcp-Param-Language", 400)
+				return
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"content":[]}}`, body.ID)
+		}
+	}))
+}
+
+func TestMCPCallPrepare(t *testing.T) {
+	ctx := context.Background()
+	var lists atomic.Int64
+	srv := listingServer(t, [][]string{{"plain"}, {"translate", "badschema", "count"}}, &lists)
+	defer srv.Close()
+	translate := Tool{Name: "translate", Arguments: map[string]any{"language": "Deutsch für Ärzte", "n": float64(7)}}
+	for _, proto := range []string{MCPStateless, MCPSession} {
+		lists.Store(0)
+		m := &MCPCall{Client: srv.Client(), URL: srv.URL, Protocol: proto, Tools: []Tool{{Name: "plain"}, translate}}
+		if err := m.Prepare(ctx); err != nil {
+			t.Fatalf("%s: %v", proto, err)
+		}
+		if lists.Load() != 2 {
+			t.Fatalf("%s: %d tools/list pages read, want 2", proto, lists.Load())
+		}
+		r := rng()
+		for range 20 {
+			if err := m.Do(ctx, 0, r); err != nil {
+				t.Fatalf("%s: %v", proto, err)
+			}
+		}
+		if lists.Load() != 2 {
+			t.Fatalf("%s: listed again after Prepare", proto)
+		}
+		if proto == MCPSession && len(m.sessions) != 1 {
+			t.Fatalf("the listing session was given to a worker: %v", m.sessions)
+		}
+	}
+	// Workers that call Do at once, with no Prepare first, list once.
+	lists.Store(0)
+	m := &MCPCall{Client: srv.Client(), URL: srv.URL, Tools: []Tool{{Name: "plain"}, translate}}
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := m.Do(ctx, w, rng()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if lists.Load() != 2 {
+		t.Fatalf("8 workers read %d tools/list pages, want the 2 of one listing", lists.Load())
+	}
+	// A non-ASCII value goes in the base64 form the revision defines.
+	h, err := paramHeaders(json.RawMessage(`{"type":"object","properties":{"language":{"type":"string","x-mcp-header":"Language"}}}`), translate.Arguments)
+	if err != nil || h.Get("Mcp-Param-Language") != "=?base64?RGV1dHNjaCBmw7xyIMOEcnp0ZQ==?=" {
+		t.Fatalf("encoded header %v %v", h, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		pages [][]string
+		tools []Tool
+		want  string
+	}{
+		{"unlisted tool", [][]string{{"plain"}}, []Tool{{Name: "nope"}}, "does not list nope"},
+		{"bad schema", [][]string{{"badschema"}}, []Tool{{Name: "badschema"}}, "tool badschema: x-mcp-header"},
+		{"not an integer", [][]string{{"count"}}, []Tool{{Name: "count", Arguments: map[string]any{"n": 1.5}}}, "must be an integer"},
+		{"no tools", [][]string{{"plain"}}, nil, "no tools"},
+	} {
+		srv := listingServer(t, tc.pages, new(atomic.Int64))
+		m := &MCPCall{Client: srv.Client(), URL: srv.URL, Tools: tc.tools}
+		if err := m.Prepare(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+		if err := m.Do(ctx, 0, rng()); err == nil {
+			t.Errorf("%s: Do ran after a failed Prepare", tc.name)
+		}
+		srv.Close()
+	}
+}
+
+// A listing that fails is tried again; one that never ends is cut off;
+// an answer that is not a list, and arguments that cannot be sent, fail.
+func TestMCPCallPrepareFailures(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	var calls atomic.Int64
+	answer := func(w http.ResponseWriter, id any) {
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[{"name":"t"}],"nextCursor":"again"}}`, id)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		jsonDecode(r, &body)
+		calls.Add(1)
+		switch {
+		case fail.Load():
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		case body.Method == "tools/list":
+			answer(w, body.ID)
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":"not an object"}`, body.ID)
+		}
+	}))
+	defer srv.Close()
+	m := &MCPCall{Client: srv.Client(), URL: srv.URL, Tools: []Tool{{Name: "t"}}}
+	fail.Store(true)
+	if err := m.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("listing down: %v", err)
+	}
+	fail.Store(false)
+	calls.Store(0)
+	if err := m.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "more than 1000 pages") {
+		t.Fatalf("endless listing: %v", err)
+	}
+	if calls.Load() != maxListPages {
+		t.Fatalf("%d pages read, want %d", calls.Load(), maxListPages)
+	}
+	answer = func(w http.ResponseWriter, id any) {
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[{"name":"t"}]}}`, id)
+	}
+	if err := m.Do(ctx, 0, rng()); err == nil || !strings.Contains(err.Error(), "result is not an object") {
+		t.Fatalf("result not an object: %v", err)
+	}
+	answer = func(w http.ResponseWriter, id any) {
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":"none"}}`, id)
+	}
+	m = &MCPCall{Client: srv.Client(), URL: srv.URL, Tools: []Tool{{Name: "t"}}}
+	if err := m.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "tools/list") {
+		t.Fatalf("tools not a list: %v", err)
+	}
+	m.Protocol = MCPSession
+	fail.Store(true)
+	if err := m.Prepare(ctx); err == nil || !strings.Contains(err.Error(), "initialize") {
+		t.Fatalf("session listing: %v", err)
+	}
+	if _, err := paramHeaders(json.RawMessage(`{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"A"}}}`),
+		map[string]any{"a": func() {}}); err == nil {
+		t.Fatal("marshalled a function")
+	}
+	if _, err := paramHeaders(json.RawMessage(`{`), nil); err == nil {
+		t.Fatal("read a broken schema")
 	}
 }

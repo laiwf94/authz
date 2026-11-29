@@ -5,16 +5,19 @@ version with its recommended production settings, all taking the same
 seeded dataset (`bench/datasets`) and answering the same checks.
 
 This directory holds the authorization products (authz, SpiceDB and
-OpenFGA) and the identity products: Keycloak, oauth2-proxy signing in
-through it, and Zitadel, which the gateway's sign-ins and forward-auth
-decisions are compared with. The MCP gateways (agentgateway, Kong) are the
-next task of week 5.
+OpenFGA), the identity products (Keycloak, oauth2-proxy signing in
+through it, and Zitadel), which the gateway's sign-ins and forward-auth
+decisions are compared with, and the MCP gateways (authz mcp,
+agentgateway and Kong), each in front of the same MCP fake, which tool
+calls are compared on.
 
 | Path | What it is |
 | --- | --- |
 | `compose.yaml` | Every product and its database, pinned by version and digest, on the same limits |
 | `verify.sh` | Brings the authorization products up, loads one dataset into each and fails on any differing answer |
 | `verify-identity.sh` | Brings Keycloak, oauth2-proxy and Zitadel up, imports the sign-in population and proves sign-ins and forward-auth on them |
+| `verify-mcp.sh` | Brings the MCP fake and the three MCP gateways up, checks each one's key, tool listing and refusals, and runs tool calls through each |
+| `mcp/` | The MCP gateways' configurations: `authz-mcp.json` and `authz-mcp-policy.json`, `agentgateway.yaml`, `kong.yaml` |
 | `keycloak/Dockerfile` | Keycloak's optimized production image, built from the pinned release |
 | `keycloak.go` | The realm, client and user import through Keycloak's admin API |
 | `zitadel.go` | The project, application, roles and user import through Zitadel's APIs, and a sign-in that reads the ID token |
@@ -35,10 +38,15 @@ next task of week 5.
 | oauth2-proxy | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` | Redis, for sessions | sign-in through Keycloak, forward-auth |
 | Redis | `redis:8.12.0-alpine` | | oauth2-proxy's session store |
 | Zitadel | `ghcr.io/zitadel/zitadel:v4.20.6` | PostgreSQL | sign-in |
+| MCP fake | `authz:bench`, running `authz mcpfake` | | the upstream of every MCP gateway, and the baseline |
+| authz mcp | `authz:bench`, running `authz mcp` | its audit log and tool pins on a volume | tool calls |
+| agentgateway | `ghcr.io/agentgateway/agentgateway:v1.7.0` | | tool calls |
+| Kong Gateway | `kong/kong-gateway:3.15.0.9` | none (DB-less) | tool calls |
 
 Each image is pinned by tag and digest in `compose.yaml` (the digest of the
 multi-platform index, read from the registry on 2026-11-22, and on
-2026-11-28 for Keycloak, oauth2-proxy, Redis and Zitadel). Keycloak is run from an
+2026-11-28 for Keycloak, oauth2-proxy, Redis and Zitadel, and on 2026-11-29
+for agentgateway and Kong). Keycloak is run from an
 image built by `keycloak/Dockerfile`, whose every `FROM` is pinned the same
 way. A test fails when an image there is not pinned that way or this table
 does not name its version. The versions were each product's newest release
@@ -54,10 +62,12 @@ its one container holds what SpiceDB and OpenFGA split between their server
 and a PostgreSQL container: the comparison gives the competitors twice the
 resources, and the report says so next to each number. The same holds for
 sign-ins: Keycloak and Zitadel each run with their own PostgreSQL, and
-oauth2-proxy with its own Redis. Ports are bound to 127.0.0.1 only: 18080
+oauth2-proxy with its own Redis. Each MCP gateway and the MCP fake behind
+them get the same limits too. Ports are bound to 127.0.0.1 only: 18080
 authz, 18443 SpiceDB's HTTP gateway, 18081 OpenFGA's HTTP API, 18180
 Keycloak (19000 its management port, with health and metrics), 14180
-oauth2-proxy, 18280 Zitadel.
+oauth2-proxy, 18280 Zitadel, 19100 the MCP fake, 18380 authz mcp, 13000
+agentgateway and 18000 Kong.
 
 ## Production settings
 
@@ -235,6 +245,71 @@ token, so `urn:zitadel:iam:org:project:roles` there is keyed by the user's
 groups in the graph. The application is a web application with PKCE and no
 secret (auth method none), the authorization code flow only, in
 development mode, which allows the benchmark's `http://` redirect URI.
+
+**The MCP gateways.** Each one stands in front of the same upstream, `authz
+mcpfake` (the agents track's MCP fake, serving `echo`, `translate`,
+`http_get` and `read_file`, with `read_file` confined to
+`toolgate/examples/sandbox`), and each is given the same job: authenticate
+the agent by the benchmark's MCP key, `bench-mcp-key-0123456789abcdefghij`
+(public on purpose, like the other keys here; the configurations hold it
+or its SHA-256), let it call `echo` and `translate`, refuse every other
+tool, and list only the tools it may call. That is the least a production
+MCP gateway does, and it is what authz mcp's policies do for every call, so
+no gateway is measured doing less than another. The fake's own port is
+published, so the benchmark measures the fake alone too, and each
+gateway's added latency is its latency less the fake's.
+
+**authz mcp**, from `mcp/authz-mcp.json` and `mcp/authz-mcp-policy.json`:
+
+- The agent `bench-agent` holds a static key (`token_sha256`); the policy
+  has one rule allowing `fake.echo` and `fake.translate`. authz mcp names
+  each tool after its upstream, so the benchmark calls `fake.echo`.
+- The audit log (`AUTHZ_MCP_AUDIT_LOG`) and the trusted tool definitions
+  (`AUTHZ_MCP_STATE_DIR`) are on a volume, as in production; every call is
+  audited.
+- The agent and tool rate limits and the daily quota are set far above
+  any rate the benchmark offers, so a run measures the call path, not a
+  refusal.
+- `AUTHZ_MCP_LOG_LEVEL=warn`: no log line for each request.
+
+**agentgateway**, from `mcp/agentgateway.yaml` (standalone mode, the file
+its documentation starts from):
+
+- An `apiKey` policy in strict mode with the key's SHA-256 (`keyHash`) and
+  the metadata `agent: bench-agent`, and an `mcpAuthorization` rule
+  allowing `echo` and `translate` for that agent. agentgateway drops the
+  tools a rule refuses from `tools/list` and refuses calls to them.
+- One MCP target, `stateful` sessions and conditional prefixes, so with
+  one target the tools keep their names.
+- `workerThreads: "2"`, the default `BENCH_CPUS`; the default is the host's
+  CPU count, which would oversubscribe the container's limit. It is a
+  setting of the file, so a run at another `BENCH_CPUS` changes it too.
+- A fixed `session.key`: without one agentgateway tries to write a
+  generated key into its configuration file, which is read-only here, and
+  leaves session IDs unencrypted.
+- The admin UI off, probes and metrics on IPv4 (`readinessAddr`,
+  `statsAddr`), `IPV6_ENABLED=false` (its listeners otherwise bind `[::]`,
+  which fails on a host without IPv6), and logging at `warn`.
+
+**Kong Gateway**, DB-less from `mcp/kong.yaml`, Kong's recommended mode for
+a gateway whose configuration comes from a file:
+
+- `ai-mcp-proxy` in `passthrough-listener` mode: Kong's MCP plugin passes
+  the fake's MCP endpoint through and applies its tool ACL. The default ACL
+  denies the consumer `bench-agent` every tool, and `echo` and `translate`
+  each allow it, so Kong lists and calls only those two. The plugin ships
+  only in the enterprise image, `kong/kong-gateway`, which without a
+  license runs in its free mode; the plugin and its ACL work there, and
+  Kong logs that it is unlicensed.
+- `key-auth` with the key as the consumer's credential, read from the
+  `apikey` header (Kong's default; `key-auth` takes no `Bearer` prefix, so
+  `authzbench -mcp-key-header apikey` sends it there), and
+  `hide_credentials`, so the key does not reach the fake.
+- `KONG_NGINX_WORKER_PROCESSES=${BENCH_CPUS}`, one nginx worker per CPU of
+  the limit (a whole number), instead of one per host CPU.
+- The admin API off (`KONG_ADMIN_LISTEN=off`), the status API on for the
+  health check, proxy access logs off and logging at `warn`, anonymous
+  reports off.
 
 **Redis**, oauth2-proxy's session store: no persistence (`--save ""
 --appendonly no`), as for a cache, and `noeviction`, so that a full store
@@ -419,3 +494,39 @@ and Redis 6 MB. Zitadel's image cannot be pulled where that run was made,
 so its part of the script is proved by the bench-products workflow, which
 runs the whole script on every change to these setups. As for the authorization products, these runs prove the
 setups; the measured numbers come from the collection and report tasks.
+
+## verify-mcp.sh
+
+```
+bench/products/verify-mcp.sh
+BENCH_DURATION=30s MCP_RATE=500 bench/products/verify-mcp.sh
+```
+
+It starts the MCP fake, authz mcp, agentgateway and Kong on fresh volumes
+and checks, for each gateway with curl, that a request without the key is
+refused with 401, that `tools/list` lists exactly the two allowed tools,
+and that a call to `read_file`, which the fake serves, gets no result.
+Then it runs `authzbench` `mcp_call` with no error allowed, straight at
+the fake and through each gateway, calling `echo` and `translate` at
+`MCP_RATE` (200 a second) for `BENCH_DURATION` (10 s), in both revisions
+`authzbench` speaks: 2025-06-18, with a session per worker, and
+2026-07-28, with none. Before the load, `authzbench` lists the tools
+(`ops.MCPCall.Prepare`): a tool the gateway does not list stops the run,
+and in the 2026-07-28 revision each `x-mcp-header` argument, such as
+`translate`'s `language`, is sent in its `Mcp-Param-*` header, as that
+revision requires and authz mcp checks. A run on the 4 vCPU container,
+everything in Docker at 2 CPUs a container, 1,000 calls each (5 s):
+
+| Through | 2025-06-18 p50 / p99 ms | 2026-07-28 p50 / p99 ms | Errors |
+| --- | ---: | ---: | ---: |
+| the fake alone | 1.15 / 1.75 | 1.16 / 1.78 | 0 |
+| authz mcp | 2.52 / 3.95 | 2.53 / 4.11 | 0 |
+| agentgateway | 1.63 / 2.34 | 1.68 / 2.32 | 0 |
+| Kong | 1.56 / 3.01 | 1.60 / 2.43 | 0 |
+
+So at p50 authz mcp adds about 1.4 ms to a call and agentgateway and Kong
+about 0.45 ms, against the target of under 1 ms. These are too few calls
+for the p99s to mean much. Afterwards authz mcp held 9 MB, agentgateway
+11 MB, Kong 509 MB and the fake 8 MB. As for the other products, these
+runs prove the setups; the measured numbers come from the collection and
+report tasks.
