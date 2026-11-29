@@ -92,6 +92,7 @@ type fileRule struct {
 	Tools            []string        `json:"tools"`
 	Arguments        json.RawMessage `json:"arguments"`
 	RequiresApproval bool            `json:"requires_approval"`
+	Approvers        *fileApprovers  `json:"approvers"`
 	Output           *fileOutput     `json:"output"`
 	Check            *fileCheck      `json:"check"`
 	Windows          []fileWindow    `json:"windows"`
@@ -124,6 +125,7 @@ type Rule struct {
 	tools            []toolPattern
 	args             *schema.Schema
 	RequiresApproval bool
+	Approvers        *Approvers // who may approve; nil is any approver
 	Output           *guard.Guard
 	check            *compiledCheck
 	windows          []window
@@ -170,7 +172,10 @@ type Decision struct {
 	RuleID           string
 	Reason           string
 	RequiresApproval bool
-	Output           *guard.Guard
+	// Approvers are who may approve the call, when it requires approval;
+	// nil is anyone with the approver role.
+	Approvers *Approvers
+	Output    *guard.Guard
 	// ConstraintRuleID is set on a default deny when an allow rule matched
 	// everything except its argument schema or its relationship check.
 	ConstraintRuleID string
@@ -335,6 +340,14 @@ func compileRule(fr fileRule) (*Rule, error) {
 	}
 	if fr.Limits != nil {
 		if r.limits, err = compileLimits(r.ID, fr.Limits); err != nil {
+			return nil, err
+		}
+	}
+	if fr.Approvers != nil {
+		if !fr.RequiresApproval {
+			return nil, errors.New("approvers apply only to rules with requires_approval")
+		}
+		if r.Approvers, err = compileApprovers(fr.Approvers); err != nil {
 			return nil, err
 		}
 	}
@@ -569,7 +582,7 @@ func (p *Policy) decide(k *checker, in *condInput, s Subject, upstream, tool str
 			k.tr.note(i, ResultMatched, "")
 		}
 		return Decision{Allowed: true, RuleID: r.ID, Reason: "allowed by rule " + r.ID,
-			RequiresApproval: r.RequiresApproval, Output: r.Output, Limits: r.limits}
+			RequiresApproval: r.RequiresApproval, Approvers: r.Approvers, Output: r.Output, Limits: r.limits}
 	}
 	if unavailable != nil {
 		// The rule that could not ask might have allowed the call.

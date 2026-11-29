@@ -64,6 +64,44 @@ type Binding struct {
 	ArgsHash  string          // hex SHA-256 of the canonical arguments
 	Arguments json.RawMessage // canonical arguments, shown to the approver
 	RuleID    string          // the policy rule that required approval
+	// Approvers names who may decide the request; nil lets anyone the
+	// admin API gives the approver role.
+	Approvers *Approvers
+}
+
+// Approvers are the people who may decide one request, fixed when it is
+// opened: the named Users, and everyone who holds Relationship. A request
+// with Approvers may be decided only by one of them.
+type Approvers struct {
+	Users        []string      `json:"users,omitempty"`
+	Relationship *Relationship `json:"relationship,omitempty"`
+}
+
+// Relationship is a permission on one object in the authorization engine:
+// an approver whose ID, as a SubjectType subject, holds Permission on
+// ResourceType:ResourceID may decide the request. The owner of a
+// repository is {repository, acme/api, owner, user}; the members of the
+// on-call group are {group, oncall, member, user}.
+type Relationship struct {
+	ResourceType string `json:"resource_type"`
+	ResourceID   string `json:"resource_id"`
+	Permission   string `json:"permission"`
+	SubjectType  string `json:"subject_type"`
+}
+
+// String is the relationship as "type:id#permission@subject_type".
+func (r Relationship) String() string {
+	return r.ResourceType + ":" + r.ResourceID + "#" + r.Permission + "@" + r.SubjectType
+}
+
+// Named reports whether id is one of the named users.
+func (a *Approvers) Named(id string) bool {
+	for _, u := range a.Users {
+		if u == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (b Binding) key() string { return b.AgentID + "\x00" + b.Tool + "\x00" + b.ArgsHash }
@@ -78,11 +116,13 @@ type Request struct {
 	ArgsHash  string          `json:"arguments_sha256"`
 	Arguments json.RawMessage `json:"arguments"`
 	RuleID    string          `json:"rule_id"`
+	Approvers *Approvers      `json:"approvers,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
 	// ExpiresAt is when a pending request lapses, when an approval stops
 	// being usable, or when a denial is forgotten.
 	ExpiresAt time.Time `json:"expires_at"`
 	DecidedAt time.Time `json:"decided_at,omitzero"`
+	DecidedBy string    `json:"decided_by,omitempty"` // the administrator who decided
 	Note      string    `json:"note,omitempty"`
 }
 
@@ -327,7 +367,7 @@ func (s *Store) Begin(b Binding) (Request, Outcome, error) {
 	}
 	e := &entry{key: b.key(), done: make(chan struct{}), Request: Request{
 		ID: "apr_" + rand.Text(), Status: Pending, AgentID: b.AgentID, Owner: b.Owner, Tool: b.Tool,
-		ArgsHash: b.ArgsHash, Arguments: b.Arguments, RuleID: b.RuleID,
+		ArgsHash: b.ArgsHash, Arguments: b.Arguments, RuleID: b.RuleID, Approvers: b.Approvers,
 		CreatedAt: now, ExpiresAt: now.Add(s.cfg.PendingTTL)}}
 	s.byID[e.ID] = e
 	s.byBinding[e.key] = e
@@ -383,10 +423,18 @@ func (s *Store) Consume(id string) bool {
 	return s.writeLocked(record{Op: opUsed, ID: id}, true) == nil
 }
 
-// Decide approves or denies a pending request. An approval stays usable for
-// ttl (capped at MaxGrantTTL); a denial is remembered for the pending TTL so
-// that retries of the same call are refused without asking again.
+// Decide approves or denies a pending request; DecideAs with no
+// administrator named.
 func (s *Store) Decide(id string, approve bool, ttl time.Duration, note string) (Request, error) {
+	return s.DecideAs(id, "", approve, ttl, note)
+}
+
+// DecideAs approves or denies a pending request on behalf of administrator
+// by. An approval stays usable for ttl (capped at MaxGrantTTL); a denial is
+// remembered for the pending TTL so that retries of the same call are
+// refused without asking again. Whether by may decide it is the caller's
+// to check, against the request's Approvers.
+func (s *Store) DecideAs(id, by string, approve bool, ttl time.Duration, note string) (Request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.cfg.Now()
@@ -399,7 +447,7 @@ func (s *Store) Decide(id string, approve bool, ttl time.Duration, note string) 
 		return e.Request, ErrNotPending
 	}
 	old := e.Request
-	e.DecidedAt, e.Note = now, note
+	e.DecidedAt, e.DecidedBy, e.Note = now, by, note
 	if approve {
 		ttl = min(max(ttl, time.Second), s.cfg.MaxGrantTTL)
 		e.Status, e.ExpiresAt = Approved, now.Add(ttl)

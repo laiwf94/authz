@@ -260,13 +260,15 @@ type agentSet struct {
 	limits     map[string]Limits
 	defaults   Limits
 	configKeys []keys.ConfigKey
+	admins     adminSet
 }
 
 // newAgentSet is the agent set of c. Its authenticator also checks static
 // keys against the gateway's static key set, so keys issued and revoked
 // on the admin API apply under every configuration.
 func (g *Gateway) newAgentSet(c *Config, auth *identity.Authenticator) *agentSet {
-	s := &agentSet{auth: auth.WithStatic(staticAt{g.static, g.now}), limits: map[string]Limits{}, defaults: c.Limits, configKeys: configKeys(c)}
+	s := &agentSet{auth: auth.WithStatic(staticAt{g.static, g.now}), limits: map[string]Limits{}, defaults: c.Limits, configKeys: configKeys(c),
+		admins: newAdminSet(c)}
 	for _, a := range c.Agents {
 		if a.Limits != nil {
 			s.limits[a.ID] = *a.Limits
@@ -282,8 +284,8 @@ func (s *agentSet) limitsFor(agent string) Limits {
 	return s.defaults
 }
 
-// SetAgents puts the agents, the token settings and the limits of c in
-// force, with auth the authenticator built from c (and the signing keys).
+// SetAgents puts the agents, the token settings, the limits and the
+// administrators of c in force, with auth the authenticator built from c (and the signing keys).
 // Requests that have already authenticated finish under the set they
 // started with; rate-limit buckets and daily quotas are kept per agent, so
 // an agent that stays keeps what it has used. The upstreams and approval
@@ -657,8 +659,13 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 
 	approvalID := ""
 	if d.RequiresApproval {
+		approvers, err := d.Approvers.Resolve(subj, args)
+		if err != nil {
+			return refuse("invalid_arguments", rpcErr(http.StatusBadRequest, jsonrpc.CodeInvalidParams,
+				map[string]any{"rule_id": d.RuleID}, "rule %s cannot name the approvers of this call: %v", d.RuleID, err))
+		}
 		var e *mcp.Error
-		if approvalID, e = g.approve(ctx, id, name, d.RuleID, canonArgs, hex.EncodeToString(argsSum[:]), rec); e != nil {
+		if approvalID, e = g.approve(ctx, id, name, d.RuleID, approvers, canonArgs, hex.EncodeToString(argsSum[:]), rec); e != nil {
 			return refuse(rec["outcome"].(string), e)
 		}
 	}
@@ -792,9 +799,10 @@ func (g *Gateway) upstreamFailure(up, ruleID string, err error, out *guard.Guard
 
 // approve runs the approval step. It returns the approval to consume when
 // the call may proceed, and sets rec["outcome"] otherwise.
-func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, ruleID string, canonArgs []byte, argsHash string, rec callRecord) (string, *mcp.Error) {
+func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, ruleID string, approvers *approval.Approvers,
+	canonArgs []byte, argsHash string, rec callRecord) (string, *mcp.Error) {
 	b := approval.Binding{AgentID: id.AgentID, Owner: id.Owner, Tool: tool, ArgsHash: argsHash,
-		Arguments: json.RawMessage(canonArgs), RuleID: ruleID}
+		Arguments: json.RawMessage(canonArgs), RuleID: ruleID, Approvers: approvers}
 	req, out, err := g.approvals.Begin(b)
 	if err != nil && !errors.Is(err, approval.ErrTooMany) {
 		g.log.Error("opening an approval request failed", "agent", id.AgentID, "tool", tool, "error", err.Error())

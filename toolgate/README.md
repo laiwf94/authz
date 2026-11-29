@@ -238,6 +238,28 @@ and the SHA-256 of the exact arguments, works once and expires. The agent's
 request either waits for a configured time or gets a "pending" error and
 retries the same call.
 
+A rule can say who may approve it with `approvers`: administrator IDs in
+`users`, a `relationship` in the authorization engine, or both, and an
+administrator who matches either may decide:
+
+```json
+{"id": "deploy", "effect": "allow", "agents": ["*"], "upstreams": ["ops"], "tools": ["deploy"],
+ "requires_approval": true,
+ "approvers": {"users": ["carol"],
+               "relationship": {"resource": "repository:{args.repo}", "permission": "owner"}}}
+```
+
+The relationship's resource takes the `{owner}`, `{agent}` and `{args...}`
+variables of a check, so this asks whether the deciding administrator, as
+`user:<id>` (`subject_type` changes the type), owns the repository the call
+deploys; `{"resource": "group:oncall", "permission": "member"}` is the
+on-call group. Approvers are filled in when the call opens its request and
+kept with it (`GET /admin/approvals/{id}` shows them, and `decided_by` who
+decided). Anyone else, the break-glass admin token included, is refused with
+403; an engine that cannot answer is a 503 and the request stays open. A
+call whose arguments do not make a valid resource opens no request (400).
+Without `approvers`, any administrator with the approver role decides.
+
 Calls are rate limited with token buckets (GCRA) per agent and per agent and
 tool, a daily quota per agent, and a concurrency limit per upstream. Refusals
 are HTTP 429 with `Retry-After` (200 with `Retry-After` for clients in a 2025
@@ -537,27 +559,44 @@ Agents (`TOOLGATE_ADDR`, default `127.0.0.1:8080`), `Authorization: Bearer <agen
 | `DELETE /mcp` | End a 2025-x session (`Mcp-Session-Id`). |
 | `GET /healthz` | 200, or 503 when the audit log cannot be written. No auth. |
 
-Administrators (`TOOLGATE_ADMIN_ADDR`, default `127.0.0.1:8081`), `Authorization: Bearer $TOOLGATE_ADMIN_TOKEN`:
+Administrators (`TOOLGATE_ADMIN_ADDR`, default `127.0.0.1:8081`), `Authorization: Bearer <admin token>`.
+`$TOOLGATE_ADMIN_TOKEN` is the break-glass administrator `admin` with every
+role. The config's `admins` give each person or bot a credential and roles
+of its own, put in force on reload like the agents:
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /admin/approvals`, `GET /admin/approvals/{id}` | Open approval requests with their exact arguments. |
-| `POST /admin/approvals/{id}/approve` | `{"ttl_seconds":300,"note":"..."}` grants one use. |
-| `POST /admin/approvals/{id}/deny` | `{"note":"..."}` refuses; retries of the same call are refused too. |
-| `GET /admin/tools` | Pinned tool definitions; quarantined ones show the pending definition and hash. |
-| `POST /admin/tools/{name}/approve` | `{"hash":"<pending_hash>"}` trusts the reviewed definition (compare-and-set). |
-| `GET /admin/policy`, `POST /admin/policy/reload` | Policy hash; reload now (also on SIGHUP and when the file changes). |
-| `POST /admin/explain` | A call file (`subject`, `call`, optional `now` and `trace_nodes`) decided against the live policy without being made: every rule considered and what it found, the decision, and the `outcome`, `code` and `status` the agent would get. 400 for an invalid call, 415 without `application/json`. |
-| `GET /admin/limits` | Each rule with `limits`: the limits, how many agents hold state under them and how many are refused now, and per agent the tokens left, `full_in_ms`, calls `used` and `remaining` today and `resets_at`, nearest to being refused first. `?rule=ID`, `?agent=ID`, `?agents=N` (0 to 1000, default 100). 400 for bad parameters, 404 for a rule the policy lacks. |
-| `GET /admin/audit/head` | Record count and head hash, to anchor the log elsewhere. |
-| `GET /admin/audit/checkpoint` | The newest signed checkpoint of the audit log (`text/plain`, a signed note), with `AUTHZ_AUDIT_SIGNING_KEY` set; 404 without it. Check a log against it with `authz audit verify -key`. |
-| `POST /admin/audit/export` | The newest signed checkpoint, as `GET /admin/audit/checkpoint` serves it, recorded as exported beside the log: with `AUTHZ_AUDIT_RETAIN_BYTES` or `AUTHZ_AUDIT_RETAIN_AGE`, retention may then remove the rotated-out segments it covers. 404 without a signing key. |
-| `GET /admin/audit/proof` | An RFC 6962 proof over the audit log as JSON, with `AUTHZ_AUDIT_SIGNING_KEY` set: `?record=N` that record N is in the log, `?from=M` that the log extends its first M records; against the newest checkpoint, which it carries, or the first `size=S` records. 400 for bad parameters, 404 without a key or out of range. Check it with `authz audit prove -check`. |
-| `GET /admin/keys` | The static key set and its `version` (also the `ETag`): every configured agent key that still verifies and every key the API issued, by `id` (the first 16 hex characters of its SHA-256), with `agent`, `source` (`config` or `issued`), `created` and, inside a rotation overlap, `until`. |
-| `POST /admin/keys` | `{"agent":"alice-bot","version":N}` issues another static key for a configured agent and answers 201 with its `secret`, shown only here. |
-| `POST /admin/keys/{id}/rotate` | `{"version":N,"overlap_seconds":3600}` issues a replacement; the old key verifies for the overlap (0 to 604800 seconds; 0 ends it at once). |
-| `POST /admin/keys/{id}/revoke` | `{"version":N}` stops a configured or issued key at once. A revoked configured key stays revoked across restarts and reloads until the config lists another digest. |
-| `GET /metrics` | Prometheus metrics. |
+```json
+"admins": [
+  {"id": "carol", "token_sha256": "<hex SHA-256 of carol's token>", "roles": ["approver"]},
+  {"id": "ops-bot", "token_sha256": "...", "roles": ["operator"]},
+  {"id": "audit", "token_sha256": "...", "roles": ["auditor"]}
+]
+```
+
+An ID is 1 to 128 of `A-Z a-z 0-9 _ - = . + / |` (it is the subject the
+engine is asked about for approvers), not `admin`; a digest may not be an
+agent's or another administrator's. Each endpoint lists the roles it takes
+(`admin` takes all) and refuses any other with 403 `permission_denied`,
+counted in `toolgate_admin_refusals_total{route}`:
+
+| Endpoint | Roles | Purpose |
+|---|---|---|
+| `GET /admin/approvals`, `GET /admin/approvals/{id}` | approver, operator, auditor | Open approval requests with their exact arguments and approvers. |
+| `POST /admin/approvals/{id}/approve` | approver | `{"ttl_seconds":300,"note":"..."}` grants one use. Only the request's approvers, when its rule names them. |
+| `POST /admin/approvals/{id}/deny` | approver | `{"note":"..."}` refuses; retries of the same call are refused too. |
+| `GET /admin/tools` | approver, operator, auditor | Pinned tool definitions; quarantined ones show the pending definition and hash. |
+| `POST /admin/tools/{name}/approve` | operator | `{"hash":"<pending_hash>"}` trusts the reviewed definition (compare-and-set). |
+| `GET /admin/policy`, `POST /admin/policy/reload` | operator, auditor; operator | Policy hash; reload now (also on SIGHUP and when the file changes). |
+| `POST /admin/explain` | operator, auditor | A call file (`subject`, `call`, optional `now` and `trace_nodes`) decided against the live policy without being made: every rule considered and what it found, the decision, and the `outcome`, `code` and `status` the agent would get. 400 for an invalid call, 415 without `application/json`. |
+| `GET /admin/limits` | operator, auditor | Each rule with `limits`: the limits, how many agents hold state under them and how many are refused now, and per agent the tokens left, `full_in_ms`, calls `used` and `remaining` today and `resets_at`, nearest to being refused first. `?rule=ID`, `?agent=ID`, `?agents=N` (0 to 1000, default 100). 400 for bad parameters, 404 for a rule the policy lacks. |
+| `GET /admin/audit/head` | auditor | Record count and head hash, to anchor the log elsewhere. |
+| `GET /admin/audit/checkpoint` | auditor | The newest signed checkpoint of the audit log (`text/plain`, a signed note), with `AUTHZ_AUDIT_SIGNING_KEY` set; 404 without it. Check a log against it with `authz audit verify -key`. |
+| `POST /admin/audit/export` | auditor | The newest signed checkpoint, as `GET /admin/audit/checkpoint` serves it, recorded as exported beside the log: with `AUTHZ_AUDIT_RETAIN_BYTES` or `AUTHZ_AUDIT_RETAIN_AGE`, retention may then remove the rotated-out segments it covers. 404 without a signing key. |
+| `GET /admin/audit/proof` | auditor | An RFC 6962 proof over the audit log as JSON, with `AUTHZ_AUDIT_SIGNING_KEY` set: `?record=N` that record N is in the log, `?from=M` that the log extends its first M records; against the newest checkpoint, which it carries, or the first `size=S` records. 400 for bad parameters, 404 without a key or out of range. Check it with `authz audit prove -check`. |
+| `GET /admin/keys` | operator, auditor | The static key set and its `version` (also the `ETag`): every configured agent key that still verifies and every key the API issued, by `id` (the first 16 hex characters of its SHA-256), with `agent`, `source` (`config` or `issued`), `created` and, inside a rotation overlap, `until`. |
+| `POST /admin/keys` | operator | `{"agent":"alice-bot","version":N}` issues another static key for a configured agent and answers 201 with its `secret`, shown only here. |
+| `POST /admin/keys/{id}/rotate` | operator | `{"version":N,"overlap_seconds":3600}` issues a replacement; the old key verifies for the overlap (0 to 604800 seconds; 0 ends it at once). |
+| `POST /admin/keys/{id}/revoke` | operator | `{"version":N}` stops a configured or issued key at once. A revoked configured key stays revoked across restarts and reloads until the config lists another digest. |
+| `GET /metrics` | operator, auditor | Prometheus metrics. |
 
 JSON-RPC errors from the gateway use codes outside the range JSON-RPC and MCP
 reserve: `-31000` unauthenticated (401), `-31001` denied by policy, `-31002`

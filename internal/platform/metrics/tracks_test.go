@@ -82,6 +82,7 @@ func registerTracks(r *Registry) {
 		r.Counter("toolgate_relationship_checks_total", `result="`+res+`"`, "Relationship checks made by tool rules, by result.").Inc()
 	}
 	r.Counter("toolgate_rule_limit_refusals_total", `rule_id="search-cap",limit="rate"`, "Calls refused by a tool rule's own rate limit or daily quota, by rule.").Inc()
+	r.Counter("toolgate_admin_refusals_total", `route="/admin/approvals/{id}/approve"`, "Admin API requests refused for a missing role.").Inc()
 	r.Collect([]GaugeFamily{
 		{Name: "toolgate_rule_limit_agents", Help: "Agents holding state under a tool rule's limit: a rate bucket that is not full, or calls counted today."},
 		{Name: "toolgate_rule_limit_exhausted", Help: "Agents that a tool rule's limit refuses now: less than one token in the rate bucket, or the daily quota used up."},

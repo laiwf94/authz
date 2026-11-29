@@ -188,7 +188,8 @@ type ApprovalRequested struct {
 // ApprovalDecided is a human's answer to an approval request.
 type ApprovalDecided struct {
 	ApprovalID string `json:"approval_id"`
-	Decision   string `json:"decision"` // approved or denied
+	Decision   string `json:"decision"`     // approved or denied
+	By         string `json:"by,omitempty"` // the administrator who decided
 	Agent      string `json:"agent"`
 	Tool       string `json:"tool"`
 	ArgsSHA256 string `json:"args_sha256"`

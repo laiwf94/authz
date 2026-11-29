@@ -291,7 +291,7 @@ func (r *reloader) refused(err error) {
 // sameAgents reports whether two agents configs agree on everything
 // SetAgents puts in force.
 func sameAgents(a, b *gateway.Config) bool {
-	return reflect.DeepEqual(a.Agents, b.Agents) && reflect.DeepEqual(a.Tokens, b.Tokens) && a.Limits == b.Limits &&
+	return reflect.DeepEqual(a.Agents, b.Agents) && reflect.DeepEqual(a.Admins, b.Admins) && reflect.DeepEqual(a.Tokens, b.Tokens) && a.Limits == b.Limits &&
 		reflect.DeepEqual(a.Resource, b.Resource) && slices.EqualFunc(a.Issuers, b.Issuers, sameIssuer)
 }
 

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
@@ -545,5 +546,22 @@ func TestRestartOnly(t *testing.T) {
 		return ""
 	}); !reflect.DeepEqual(v, []string{"TOOLGATE_ADDR", "TOOLGATE_POLICY"}) {
 		t.Fatalf("toolgateVars: %v", v)
+	}
+}
+
+// A change to the administrators is put in force by SetAgents, like a
+// change to the agents, and is not left for a restart.
+func TestSameAgentsSeesAdmins(t *testing.T) {
+	a := &gateway.Config{Admins: []gateway.AdminConfig{{ID: "carol", TokenSHA256: strings.Repeat("a", 64), Roles: []string{"approver"}}}}
+	b := *a
+	if !sameAgents(a, &b) {
+		t.Fatal("equal configs differ")
+	}
+	b.Admins = []gateway.AdminConfig{{ID: "carol", TokenSHA256: strings.Repeat("a", 64), Roles: []string{"auditor"}}}
+	if sameAgents(a, &b) {
+		t.Fatal("a role change went unseen")
+	}
+	if got := restartOnly(config{}, config{}, a, &b); len(got) != 0 {
+		t.Fatalf("admins listed as restart-only: %v", got)
 	}
 }

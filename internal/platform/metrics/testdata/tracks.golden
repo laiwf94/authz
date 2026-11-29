@@ -25,6 +25,9 @@ grantd_rate_limited_total 1
 # HELP mcpfake_http_requests_total HTTP requests.
 # TYPE mcpfake_http_requests_total counter
 mcpfake_http_requests_total{server="mcpfake",route="/mcp",code="200"} 1
+# HELP toolgate_admin_refusals_total Admin API requests refused for a missing role.
+# TYPE toolgate_admin_refusals_total counter
+toolgate_admin_refusals_total{route="/admin/approvals/{id}/approve"} 1
 # HELP toolgate_audit_failures_total Audit records that could not be written.
 # TYPE toolgate_audit_failures_total counter
 toolgate_audit_failures_total 0

@@ -16,48 +16,92 @@ import (
 )
 
 // AdminHandler returns the administrator API. Every route except /healthz
-// needs "Authorization: Bearer <admin token>"; the token is a separate
-// credential from any agent's, so an agent cannot approve its own calls.
+// needs "Authorization: Bearer <token>": adminToken, the break-glass
+// administrator "admin" with every role, or a configured administrator's
+// token (admins.go). Each route names the roles that may use it, and a
+// credential without one of them is refused with 403. Administrator
+// credentials are separate from any agent's, so an agent cannot approve
+// its own calls.
 func (g *Gateway) AdminHandler(adminToken string) http.Handler {
 	hs := &httpx.Server{Name: "admin", Prefix: "toolgate", Log: g.log, Metrics: g.m}
 	mux := http.NewServeMux()
-	route := func(pattern string, h func(http.ResponseWriter, *http.Request) error) {
-		path := pattern[strings.IndexByte(pattern, ' ')+1:]
-		mux.Handle(pattern, hs.Wrap(path, func(w http.ResponseWriter, r *http.Request) {
-			if !httpx.TokenMatches(httpx.Bearer(r), adminToken) {
+	for _, rt := range g.adminRoutes() {
+		path := rt.pattern[strings.IndexByte(rt.pattern, ' ')+1:]
+		mux.Handle(rt.pattern, hs.Wrap(path, func(w http.ResponseWriter, r *http.Request) {
+			p := g.authenticateAdmin(r, adminToken)
+			if p == nil {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="toolgate-admin"`)
 				httpx.WriteError(w, r, http.StatusUnauthorized, "unauthenticated", "missing or invalid admin token")
 				return
 			}
-			if err := h(w, r); err != nil {
+			if !p.has(rt.roles) {
+				g.count("toolgate_admin_refusals_total", metrics.Labels("route", path), "Admin API requests refused for a missing role.")
+				g.log.Warn("admin request refused for a missing role", "admin", p.id, "route", rt.pattern)
+				httpx.WriteError(w, r, http.StatusForbidden, "permission_denied",
+					"this endpoint needs the role "+roleList(rt.roles)+" or admin")
+				return
+			}
+			if err := rt.h(w, r.WithContext(withPrincipal(r.Context(), p))); err != nil {
 				httpx.Fail(w, r, g.log, err)
 			}
 		}))
 	}
 	mux.Handle("GET /healthz", hs.Wrap("/healthz", g.healthz))
-	route("GET /metrics", g.metrics)
-	route("GET /admin/approvals", g.listApprovals)
-	route("GET /admin/approvals/{id}", g.getApproval)
-	route("POST /admin/approvals/{id}/approve", g.decide(true))
-	route("POST /admin/approvals/{id}/deny", g.decide(false))
-	route("GET /admin/tools", g.listTools)
-	route("POST /admin/tools/{name}/approve", g.approveTool)
-	route("GET /admin/policy", g.getPolicy)
-	route("POST /admin/policy/reload", g.reloadPolicy)
-	route("POST /admin/explain", g.explainCall)
-	route("GET /admin/limits", g.listLimits)
-	route("GET /admin/audit/head", g.auditHead)
-	route("GET /admin/audit/checkpoint", g.auditCheckpoint)
-	route("POST /admin/audit/export", g.auditExport)
-	route("GET /admin/audit/proof", g.auditProof)
-	route("GET /admin/keys", g.listStaticKeys)
-	route("POST /admin/keys", g.createStaticKey)
-	route("POST /admin/keys/{id}/rotate", g.rotateStaticKey)
-	route("POST /admin/keys/{id}/revoke", g.revokeStaticKey)
 	mux.Handle("/", hs.Wrap("other", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, http.StatusNotFound, "not_found", "no such endpoint")
 	}))
 	return mux
+}
+
+// adminRoute is one admin endpoint and the roles, besides admin, that may
+// use it.
+type adminRoute struct {
+	pattern string
+	roles   []Role
+	h       func(http.ResponseWriter, *http.Request) error
+}
+
+// adminRoutes is every authenticated admin endpoint with its roles.
+// Reading approvals is for approvers and those who watch them; deciding is
+// for approvers alone; changing what the gateway trusts or runs is for
+// operators; the audit log is for auditors.
+func (g *Gateway) adminRoutes() []adminRoute {
+	var (
+		watch    = []Role{RoleApprover, RoleOperator, RoleAuditor}
+		approve  = []Role{RoleApprover}
+		operate  = []Role{RoleOperator}
+		read     = []Role{RoleOperator, RoleAuditor}
+		auditors = []Role{RoleAuditor}
+	)
+	return []adminRoute{
+		{"GET /metrics", read, g.metrics},
+		{"GET /admin/approvals", watch, g.listApprovals},
+		{"GET /admin/approvals/{id}", watch, g.getApproval},
+		{"POST /admin/approvals/{id}/approve", approve, g.decide(true)},
+		{"POST /admin/approvals/{id}/deny", approve, g.decide(false)},
+		{"GET /admin/tools", watch, g.listTools},
+		{"POST /admin/tools/{name}/approve", operate, g.approveTool},
+		{"GET /admin/policy", read, g.getPolicy},
+		{"POST /admin/policy/reload", operate, g.reloadPolicy},
+		{"POST /admin/explain", read, g.explainCall},
+		{"GET /admin/limits", read, g.listLimits},
+		{"GET /admin/audit/head", auditors, g.auditHead},
+		{"GET /admin/audit/checkpoint", auditors, g.auditCheckpoint},
+		{"POST /admin/audit/export", auditors, g.auditExport},
+		{"GET /admin/audit/proof", auditors, g.auditProof},
+		{"GET /admin/keys", read, g.listStaticKeys},
+		{"POST /admin/keys", operate, g.createStaticKey},
+		{"POST /admin/keys/{id}/rotate", operate, g.rotateStaticKey},
+		{"POST /admin/keys/{id}/revoke", operate, g.revokeStaticKey},
+	}
+}
+
+func roleList(roles []Role) string {
+	s := make([]string, len(roles))
+	for i, r := range roles {
+		s[i] = string(r)
+	}
+	return strings.Join(s, ", ")
 }
 
 const adminBodyLimit = 64 << 10
@@ -104,7 +148,22 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 		if ttl == 0 {
 			ttl = 5 * time.Minute
 		}
-		req, err := g.approvals.Decide(r.PathValue("id"), approve, ttl, body.Note)
+		p := principalOf(r.Context())
+		id := r.PathValue("id")
+		if cur, ok := g.approvals.Get(id); ok {
+			switch err := g.mayDecide(r.Context(), p, cur); {
+			case errors.Is(err, errNotApprover):
+				g.count("toolgate_admin_refusals_total", metrics.Labels("route", decideRoute(approve)), "Admin API requests refused for a missing role.")
+				g.log.Warn("approval decision refused: not an approver", "admin", p.id, "approval_id", id)
+				return &httpx.Error{Status: http.StatusForbidden, Code: "permission_denied",
+					Msg: "only " + approversText(cur.Approvers) + " may decide this request"}
+			case err != nil:
+				g.log.Error("the approvers of a request could not be checked", "approval_id", id, "error", err.Error())
+				return &httpx.Error{Status: http.StatusServiceUnavailable, Code: "unavailable",
+					Msg: "the approvers of this request could not be checked; try again"}
+			}
+		}
+		req, err := g.approvals.DecideAs(id, p.id, approve, ttl, body.Note)
 		switch {
 		case errors.Is(err, approval.ErrNotFound):
 			return &httpx.Error{Status: http.StatusNotFound, Code: "not_found", Msg: "no such approval request (it may have expired)"}
@@ -117,7 +176,7 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 		if approve {
 			decision = "approved"
 		}
-		if err := g.audit(r.Context(), "approval_decided", map[string]any{"approval_id": req.ID, "decision": decision,
+		if err := g.audit(r.Context(), "approval_decided", map[string]any{"approval_id": req.ID, "decision": decision, "by": p.id,
 			"agent": req.AgentID, "tool": req.Tool, "args_sha256": req.ArgsHash, "note": req.Note,
 			"expires_at": req.ExpiresAt.UTC().Format(time.RFC3339)}); err != nil {
 			return err
@@ -125,6 +184,13 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 		httpx.WriteJSON(w, http.StatusOK, req)
 		return nil
 	}
+}
+
+func decideRoute(approve bool) string {
+	if approve {
+		return "/admin/approvals/{id}/approve"
+	}
+	return "/admin/approvals/{id}/deny"
 }
 
 type toolView struct {

@@ -91,8 +91,11 @@ type ApprovalConfig struct {
 
 // Config is the gateway configuration file.
 type Config struct {
-	Tokens    *TokenConfig     `json:"tokens"`
-	Agents    []AgentConfig    `json:"agents"`
+	Tokens *TokenConfig  `json:"tokens"`
+	Agents []AgentConfig `json:"agents"`
+	// Admins are the administrators of the admin API, each with its own
+	// token and roles (admins.go).
+	Admins    []AdminConfig    `json:"admins"`
 	Upstreams []UpstreamConfig `json:"upstreams"`
 	Limits    Limits           `json:"limits"`
 	Approvals ApprovalConfig   `json:"approvals"`
@@ -196,6 +199,9 @@ func ParseConfig(src []byte, getenv func(string) string) (*Config, error) {
 		if h, err := hex.DecodeString(a.TokenSHA256); err != nil || len(h) != 32 {
 			return nil, fmt.Errorf("config: agent %q: token_sha256 must be 64 hex characters", a.ID)
 		}
+	}
+	if err := checkAdmins(c.Admins, c.Agents); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	if c.Tokens != nil {
 		if c.Tokens.Issuer == "" || c.Tokens.Audience == "" {

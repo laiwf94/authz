@@ -391,3 +391,34 @@ func TestMemoryStoreClose(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A request's approvers and the administrator who decided it come back
+// after a restart, so the approvers fixed when it opened still bind it.
+func TestLogKeepsApproversAndDecider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "approvals.wal")
+	c := &clock{t: time.Unix(1000, 0)}
+	s := openLog(t, path, c)
+	b := bind("alice", "deploy")
+	b.Approvers = &Approvers{Users: []string{"carol"},
+		Relationship: &Relationship{ResourceType: "repository", ResourceID: "acme/api", Permission: "owner", SubjectType: "user"}}
+	open, _, err := s.Begin(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decided, _, _ := s.Begin(bind("alice", "other"))
+	if _, err := s.DecideAs(decided.ID, "dave", true, time.Minute, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2 := openLog(t, path, c)
+	got, ok := s2.Get(open.ID)
+	if !ok || got.Approvers == nil || !got.Approvers.Named("carol") || got.Approvers.Named("dave") ||
+		got.Approvers.Relationship.String() != "repository:acme/api#owner@user" {
+		t.Fatalf("approvers after restart: %+v", got.Approvers)
+	}
+	if d, _ := s2.Get(decided.ID); d.DecidedBy != "dave" || d.Approvers != nil {
+		t.Fatalf("decided request after restart: %+v", d)
+	}
+}
