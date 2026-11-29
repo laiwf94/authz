@@ -8,6 +8,8 @@ report.
 | Path | What it is |
 | --- | --- |
 | `cmd/authzbench` | Open-loop load runner for a mix of operations |
+| `cmd/authzcollect` | Memory from a cgroup, cold start from exec to the first 200, image size from the registry manifest |
+| `collect` | What `authzcollect` measures, as a package |
 | `cmd/authzdata` | Writes the seeded datasets, loads them into authz, SpiceDB or OpenFGA, and cross-checks their answers |
 | `products` | The competitors at pinned versions with their production settings, and `verify.sh`, which proves the setups give authz's answers |
 | `datasets` | Seeded generators: relationship graphs, the sign-in population, MCP tool catalogs |
@@ -198,3 +200,59 @@ pinned setups and datasets later this week):
          all     30000       0  1997.7   1.159   7.377  34.439    63.308  100.099          33.686
 offered 2000.0/s, achieved 1997.7/s; 30000 due, 30000 sent, 0 unsent; largest send lag 8.610324ms
 ```
+
+## authzcollect
+
+What the benchmark publishes beside latency, measured the same way for
+every product.
+
+```
+go build -o authzcollect ./bench/cmd/authzcollect
+./authzcollect memory -container products-authz-1 -interval 100ms -duration 30s -o memory.json
+./authzcollect coldstart -url http://127.0.0.1:18080/healthz -runs 20 -o cold.json -- ./authz serve
+./authzcollect image -o images.json localhost:5000/authz:bench \
+  authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba
+```
+
+**Memory** is read from the product's cgroup, not from one process's RSS,
+because a product can be several processes (Keycloak's JVM, Kong's nginx
+workers, a shell entrypoint) and the kernel charges all of them to its
+container. `-container` asks `docker inspect` for the container's PID and
+reads `/proc/<pid>/cgroup` for its cgroup; `-pid` and `-cgroup` skip
+steps. Each reading takes `memory.current` (cgroup v2: anonymous memory,
+page cache and kernel memory) and `memory.stat`'s `anon`, the part that
+cannot be reclaimed; on a host with the memory controller on a v1
+hierarchy, `memory.usage_in_bytes` and `total_rss`. The report has every
+sample and the min, median, mean, max and last of both. Idle memory is a
+run with no load offered after the product has started and loaded its
+data; memory under load is a run beside authzbench. A reading that fails,
+as when the container exits, fails the run.
+
+**Cold start** is the time from just before exec to the first 200 from
+`-url`, polled every `-poll` (1 ms) on a new connection each time, so a
+refused connection costs one round trip and a 503 from a product still
+starting does not count. Each of `-runs` starts is stopped with SIGTERM
+(SIGKILL after `-grace`) and has exited before the next, and nothing may
+answer at `-url` before a start, so a product left running never passes
+for a fast one. For a container the command is `docker run --rm ...`,
+which counts docker's own start too; the binary's own figure is the
+command run directly.
+
+**Image size** is read from the registry manifest, anonymously, with the
+bearer token a registry asks for (Docker Hub, ghcr.io). From an index the
+`-platform` manifest (linux/amd64) is picked; the size is its config plus
+its layers, the compressed bytes a pull downloads. Every manifest fetched
+by digest must hash to it, and one fetched by tag to the registry's
+`Docker-Content-Digest`. A locally built image is pushed to a local
+`registry:2` first (`localhost` is reached over plain HTTP). This is the
+compressed figure; `scripts/image-size.go` measures the uncompressed one
+from `docker save` for the CI image gate.
+
+On one 4 vCPU container (Intel Xeon, cgroup v1, docker 29.9.3), the binary
+from this commit: `authz serve` in memory started in 5.5 ms median over 20
+runs (5.2 to 6.9 ms); idle in a container it held 5.1 MB (`docker stats`
+said 4.9 MiB), 4.2 MB of it anonymous. Image sizes from the registries,
+linux/amd64: SpiceDB v1.57.1 31.4 MB, OpenFGA v1.23.0 28.0 MB,
+agentgateway v1.7.0 41.4 MB, Zitadel v4.20.6 54.1 MB. The published
+figures, authz's image among them, come from the pinned setups in the
+week's end-to-end run.
