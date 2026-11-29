@@ -308,6 +308,58 @@ so a change that alters what the gateway decides in these scenarios cannot
 pass CI unnoticed. When a change is meant to alter them, rewrite the recording
 with `DEMO_RECORD=1 ./examples/demo.sh` and review the diff.
 
+The demo then restarts both processes with
+[examples/rules.json](examples/rules.json), whose cases are in
+[examples/rules_cases.json](examples/rules_cases.json), and `authz mcpfake`
+with `MCPFAKE_OPS=1`, which adds a `deploy` and a `search` tool:
+
+- an office-hours rule: alice-bot may deploy on weekdays from 09:00 to 17:00
+  Berlin time. `authz mcp policy explain` shows a Saturday deploy denied
+  with `deploy-office-hours` as the constraint rule, and
+  `POST /admin/explain` the same call on Wednesday at 10:00 (allowed) and
+  at 17:00 (the window has closed, `-31001`);
+- a result rule: a search whose result holds a gateway agent key
+  (`notes/handover.md`) is withheld with `-31011` naming
+  `deny_patterns[0]`, the audit record says `result: refuse`, and the key
+  is in neither the audit log nor the gateway's log;
+- a capped tool: search allows four calls a Berlin day per agent, the
+  refused result among them, so bob-bot's fifth search gets 429 `-31003`
+  with a `Retry-After` to midnight in Berlin. `GET /admin/limits` shows
+  bob-bot with 4 used and 0 remaining,
+  `toolgate_rule_limit_refusals_total` counts the refusal, and alice-bot
+  still has her own count.
+
+This part's log must match
+[examples/rules_decisions.jsonl](examples/rules_decisions.jsonl) too. Last,
+alice-bot deploys for real, decided at the gateway's clock: the script
+reads the Berlin time on its own and fails unless the gateway allowed the
+deploy in office hours and refused it outside them.
+
+```console
+9. Office hours: alice-bot may deploy on weekdays from 09:00 to 17:00 Berlin time
+   ...
+   POST /admin/explain on the running gateway, Wednesday at 10:00 Berlin time:
+   would answer: allowed (HTTP 200), allow by deploy-office-hours
+   * allow deploy-office-hours  matched
+     allow search-capped        not_reached
+   and Wednesday at 17:00, when the window has closed:
+   would answer: denied -31001 (HTTP 200), deny by default-deny
+   constraint rule: deploy-office-hours
+   ! allow deploy-office-hours  conditions_false: rule deploy-office-hours applies only mon,tue,wed,thu,fri 09:00-17:00 Europe/Berlin
+     allow search-capped        tool_not_matched
+
+10. A result rule: a search result that holds a gateway agent key is withheld
+   HTTP 200  ok: reports/q1.txt:1: Q1 revenue grew 12% on the previous quarter.
+   HTTP 200  error -31011: the result of fake.search was refused by rule search-capped: it matched deny_patterns[0]  rule_id=search-capped pattern=deny_patterns[0]
+   ...
+11. A capped tool: search allows 4 calls a Berlin day per agent, and the refused result counted
+   ...
+   HTTP 429  error -31003: daily quota of 4 calls under rule search-capped is used up  rule_id=search-capped
+   Retry-After runs to midnight in Berlin; GET /admin/limits?rule=search-capped:
+   search-capped: 4 a day (Europe/Berlin), 4 used by 1 agent(s), 1 used up
+     bob-bot used 4, 0 remaining, resets at midnight Berlin time
+```
+
 To run the pieces yourself:
 
 ```console

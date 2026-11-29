@@ -10,6 +10,7 @@
 //	MCPFAKE_HTTP_ALLOW   comma-separated hosts http_get may fetch (default none)
 //	MCPFAKE_TOKEN        bearer token required on /mcp (default none)
 //	MCPFAKE_ADMIN_TOKEN  bearer token for POST /admin/rugpull and /admin/restore (default: routes off)
+//	MCPFAKE_OPS          "1" also offers the deploy and search tools (default off)
 package mcpfake
 
 import (
@@ -42,12 +43,13 @@ an error):
   MCPFAKE_HTTP_ALLOW   AUTHZ_MCPFAKE_HTTP_ALLOW   comma-separated hosts http_get may fetch (default none)
   MCPFAKE_TOKEN        AUTHZ_MCPFAKE_TOKEN        bearer token required on /mcp (default none)
   MCPFAKE_ADMIN_TOKEN  AUTHZ_MCPFAKE_ADMIN_TOKEN  bearer token for POST /admin/rugpull and /admin/restore (default: routes off)
+  MCPFAKE_OPS          AUTHZ_MCPFAKE_OPS          "1" also offers the deploy and search tools (default off)
 
 SIGINT or SIGTERM stops it. Exit codes: 0 after a clean stop, 1 when it
 cannot start or fails, 2 for a usage error.
 `
 
-var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN"}
+var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN", "OPS"}
 
 // Run is the "authz mcpfake" subcommand.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -127,9 +129,17 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 			allow = append(allow, h)
 		}
 	}
+	var ops bool
+	switch v := getenv("MCPFAKE_OPS"); v {
+	case "", "0":
+	case "1":
+		ops = true
+	default:
+		return fmt.Errorf("MCPFAKE_OPS must be 0 or 1, not %q", v)
+	}
 	log := slog.New(slog.NewJSONHandler(logOut, nil))
 	srv, err := fakeserver.New(fakeserver.Config{Sandbox: sandbox, HTTPAllow: allow,
-		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Log: log})
+		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Ops: ops, Log: log})
 	if err != nil {
 		return err
 	}

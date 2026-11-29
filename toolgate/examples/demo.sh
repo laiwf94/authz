@@ -3,14 +3,20 @@
 # toolgate) with the files in this directory, and walks an agent through every
 # control: filtered tool lists, an allowed call, argument constraints, output
 # redaction, rate limits, human approval, tool-definition change detection,
-# and a tamper-evident audit log.
+# and a tamper-evident audit log. Then it restarts both with rules.json, rules
+# that ask more of a call: a deploy allowed only in office hours, a search
+# capped per day, and a result withheld because it holds a credential, each
+# with what POST /admin/explain says about it.
 #
 # Needs go, curl and python3. Uses ports 18080, 18081 and 19100 on 127.0.0.1.
 #
 # The audit log the scenarios produce is compared with the recorded decisions
 # in demo_decisions.jsonl (timestamps, latencies and per-run identifiers
 # normalised; see scripts/recorded-decisions.go), and the demo fails on any
-# difference. DEMO_RECORD=1 rewrites the recording instead.
+# difference. The second part's log is compared with rules_decisions.jsonl the
+# same way, except for the one live deploy, whose decision depends on the time
+# of day in Berlin: the demo works out what it must be and fails if the
+# gateway decides otherwise. DEMO_RECORD=1 rewrites both recordings instead.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -89,7 +95,7 @@ status, body = sys.stdin.read().split(" ", 2)[1:]
 r = json.loads(body)
 if "error" in r:
     e = r["error"]; d = e.get("data", {})
-    extra = " ".join("%s=%s" % (k, d[k]) for k in ("rule_id", "approval_id", "scope") if k in d)
+    extra = " ".join("%s=%s" % (k, d[k]) for k in ("rule_id", "approval_id", "scope", "pattern") if k in d)
     print(("   HTTP %s  error %s: %s  %s" % (status, e["code"], e["message"], extra)).rstrip())
 else:
     text = "".join(c.get("text", "") for c in r["result"].get("content", []))
@@ -105,6 +111,33 @@ print("   " + ", ".join(t["name"] for t in r["result"]["tools"]))'
 
 admin() { # method path [json]
   curl -fsS -X "$1" "$ADMIN$2" -H "Authorization: Bearer $ADMIN_TOKEN" ${3:+-H 'Content-Type: application/json' -d "$3"}
+}
+
+# expect TEXT: pass a line through, and stop the demo unless it holds TEXT.
+expect() {
+  local line
+  line=$(cat)
+  echo "$line"
+  [[ "$line" == *"$1"* ]] || { echo "   FAIL: expected \"$1\"" >&2; exit 1; }
+}
+
+# explained: summarize a POST /admin/explain answer: what the agent would
+# get, the deciding rule, and every rule considered with what it found.
+explained() {
+  python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+code = " %s" % r["code"] if "code" in r else ""
+print("   would answer: %s%s (HTTP %s), %s by %s" % (r["outcome"], code, r["status"], r["decision"], r["rule"]))
+if r.get("constraint_rule"):
+    print("   constraint rule: %s" % r["constraint_rule"])
+for k, label in (("limits", "limits"), ("result_denies", "result deny patterns")):
+    if r.get(k):
+        v = r[k]
+        print("   %s: %s" % (label, ", ".join(v) if isinstance(v, list) else v))
+for t in r["rules"]:
+    mark = "*" if t.get("selected") else "!" if t.get("constraint") else " "
+    print("   %s %-5s %-20s %s%s" % (mark, t["effect"], t["rule"], t["result"], (": " + t["reason"]) if t.get("reason") else ""))'
 }
 
 echo
@@ -175,6 +208,121 @@ for i, l in enumerate(lines):
         break' "$WORK/audit.jsonl")
 echo "   someone rewrites line $LINE to turn a denial into an allow..."
 "$WORK/authz" mcp audit verify "$WORK/audit.jsonl" | sed 's/^/   /' || true
+
+echo
+echo "== Rules that ask more of a call (examples/rules.json)"
+echo "   The gateway and the upstream restart: the upstream adds deploy and search, and"
+echo "   the policy becomes rules.json, with its cases checked first:"
+kill "$TG_PID" "$FAKE_PID"
+wait "$TG_PID" "$FAKE_PID" 2>/dev/null || true
+TG_PID= FAKE_PID=
+"$WORK/authz" mcp policy test "$DIR/rules.json" "$DIR/rules_cases.json" | sed 's/^/   /'
+cp "$DIR/rules.json" "$WORK/rules.json"
+mkdir -p "$WORK/rules-state"
+MCPFAKE_ADDR=127.0.0.1:19100 MCPFAKE_SANDBOX="$DIR/sandbox" MCPFAKE_TOKEN="$FAKE_UPSTREAM_TOKEN" \
+  MCPFAKE_ADMIN_TOKEN="$FAKE_ADMIN" MCPFAKE_OPS=1 \
+  "$WORK/authz" mcpfake >"$WORK/mcpfake-rules.log" 2>&1 &
+FAKE_PID=$!
+TOOLGATE_ADDR=127.0.0.1:18080 TOOLGATE_ADMIN_ADDR=127.0.0.1:18081 TOOLGATE_ADMIN_TOKEN="$ADMIN_TOKEN" \
+  TOOLGATE_CONFIG="$DIR/config.json" TOOLGATE_POLICY="$WORK/rules.json" \
+  TOOLGATE_AUDIT_LOG="$WORK/rules-audit.jsonl" TOOLGATE_AUDIT_KEY="$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  TOOLGATE_STATE_DIR="$WORK/rules-state" "$WORK/authz" mcp >"$WORK/mcp-rules.log" 2>&1 &
+TG_PID=$!
+wait_for "$FAKE/healthz"
+wait_for "$GW/healthz"
+echo "   alice-bot:"; tools "$ALICE" | expect "fake.deploy, fake.search"
+echo "   bob-bot:"; tools "$BOB" | expect "fake.search"
+
+DEPLOY='{"tool":"fake.deploy","arguments":{"service":"web","env":"staging"}}'
+echo
+echo "9. Office hours: alice-bot may deploy on weekdays from 09:00 to 17:00 Berlin time"
+echo "   authz mcp policy explain, for a deploy on Saturday morning:"
+echo "{\"subject\":{\"agent\":\"alice-bot\"},\"now\":\"2026-12-05T10:00:00+01:00\",\"call\":$DEPLOY}" >"$WORK/saturday.json"
+"$WORK/authz" mcp policy explain "$DIR/rules.json" "$WORK/saturday.json" | sed 's/^/   /'
+echo "   POST /admin/explain on the running gateway, Wednesday at 10:00 Berlin time:"
+admin POST /admin/explain "{\"subject\":{\"agent\":\"alice-bot\"},\"now\":\"2026-12-02T10:00:00+01:00\",\"call\":$DEPLOY}" \
+  | explained | expect "allowed"
+echo "   and Wednesday at 17:00, when the window has closed:"
+admin POST /admin/explain "{\"subject\":{\"agent\":\"alice-bot\"},\"now\":\"2026-12-02T17:00:00+01:00\",\"call\":$DEPLOY}" \
+  | explained | expect "denied -31001"
+echo "   (explaining counts nothing and audits nothing; a live deploy comes at the end)"
+
+# Steps 10 and 11 count against a Berlin day; start them well clear of
+# midnight there so the counts they show belong to one day.
+left=$(python3 -c '
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+t = datetime.now(ZoneInfo("Europe/Berlin"))
+m = datetime.combine(t.date() + timedelta(days=1), datetime.min.time(), t.tzinfo)
+print(int((m - t).total_seconds()))')
+if (( left < 60 )); then sleep $((left + 2)); fi
+
+echo
+echo "10. A result rule: a search result that holds a gateway agent key is withheld"
+mcp "$BOB" tools/call '{"name":"fake.search","arguments":{"query":"revenue"}}' | show | expect "ok: reports/q1.txt:1: Q1 revenue"
+mcp "$BOB" tools/call '{"name":"fake.search","arguments":{"query":"rotate"}}' | show \
+  | expect "it matched deny_patterns[0]  rule_id=search-capped pattern=deny_patterns[0]"
+python3 -c '
+import json, sys
+for l in open(sys.argv[1]):
+    d = json.loads(l)["data"]
+    if d.get("result") == "refuse":
+        print("   audited: %s %s, result %s by %s (%s), %d bytes withheld" % (d["agent"], d["tool"], d["result"], d["rule_id"], d["result_pattern"], d["response_bytes"]))
+' "$WORK/rules-audit.jsonl" | expect "result refuse by search-capped (deny_patterns[0])"
+if grep -q tgk_release "$WORK/rules-audit.jsonl" "$WORK/mcp-rules.log"; then
+  echo "   FAIL: the withheld key reached the audit log or the gateway's log" >&2; exit 1
+fi
+echo "   the key is in neither the audit log nor the gateway's log"
+
+echo
+echo "11. A capped tool: search allows 4 calls a Berlin day per agent, and the refused result counted"
+mcp "$BOB" tools/call '{"name":"fake.search","arguments":{"query":"quarter"}}' | show | expect "ok: reports/q1.txt"
+mcp "$BOB" tools/call '{"name":"fake.search","arguments":{"query":"remember"}}' | show | expect "ok: notes/todo.md"
+mcp "$BOB" tools/call '{"name":"fake.search","arguments":{"query":"revenue"}}' | show | expect "error -31003"
+grep -qi '^retry-after' "$WORK/headers" || { echo "   FAIL: no Retry-After" >&2; exit 1; }
+echo "   Retry-After runs to midnight in Berlin; GET /admin/limits?rule=search-capped:"
+admin GET '/admin/limits?rule=search-capped' | python3 -c '
+import json, sys
+for r in json.load(sys.stdin)["rules"]:
+    d = r["daily"]
+    print("   %s: %s a day (%s), %d used by %d agent(s), %d used up" % (r["rule_id"], d["limit"], d["zone"], d["used"], d["agents"], d["exhausted"]))
+    for a in r["agents"]:
+        print("     %s used %d, %d remaining, resets at midnight Berlin time" % (a["agent"], a["used"], a["remaining"]))' \
+  | expect "bob-bot used 4, 0 remaining"
+admin GET /metrics | grep '^toolgate_rule_limit_refusals_total' | sed 's/^/   /' | expect 'rule_id="search-capped"'
+echo "   alice-bot has a count of her own:"
+mcp "$ALICE" tools/call '{"name":"fake.search","arguments":{"query":"revenue"}}' | show | expect "ok: reports/q1.txt"
+
+echo
+echo "12. The second log verifies, and holds exactly the decisions recorded for steps 9 to 11:"
+"$WORK/authz" mcp audit verify "$WORK/rules-audit.jsonl" | sed 's/^/   /'
+(cd "$REPO" && go run scripts/recorded-decisions.go ${DEMO_RECORD:+-update} \
+  toolgate/examples/rules_decisions.jsonl "$WORK/rules-audit.jsonl") | sed 's/^/   /'
+
+echo
+echo "13. A live deploy, decided at the gateway's clock"
+# Office hours now, by an independent reading of the Berlin clock, before
+# and after the call; if the window opened or closed in between, either
+# answer is right.
+office() {
+  python3 -c '
+from datetime import datetime
+from zoneinfo import ZoneInfo
+t = datetime.now(ZoneInfo("Europe/Berlin"))
+print("open" if t.weekday() < 5 and 9 <= t.hour < 17 else "closed")'
+}
+before=$(office)
+reply=$(mcp "$ALICE" tools/call '{"name":"fake.deploy","arguments":{"service":"web","env":"staging"}}' | show)
+after=$(office)
+echo "   it is $(TZ=Europe/Berlin date '+%A %H:%M') in Berlin, so the window is $before:"
+if [[ "$before" != "$after" ]]; then
+  echo "$reply"
+elif [[ "$before" == open ]]; then
+  echo "$reply" | expect "ok: deployed web to staging"
+else
+  echo "$reply" | expect "error -31001"
+fi
+"$WORK/authz" mcp audit verify "$WORK/rules-audit.jsonl" | sed 's/^/   /'
 
 echo
 echo "Done. Logs were in $WORK (removed on exit)."

@@ -235,6 +235,19 @@ explanation about 9 µs, most of it the per-rule notes. When the engine runs
 in process, an explanation explains its relationship checks instead of
 checking them, so each carries the engine's trace; deciding never does.
 
+The demo's second part (`examples/rules.json`, steps 9 to 13 of
+`examples/demo.sh`) runs these features through the built binary: a deploy
+allowed only in Berlin office hours, a search capped at four calls a Berlin
+day, and a search result withheld because it holds a gateway agent key,
+each with what the explanation says. Its audit log is pinned like the first
+part's (`examples/rules_decisions.jsonl`), with one exception: the live
+deploy is decided at the gateway's real clock, so no recording can hold it.
+The script reads the Berlin clock itself, with Python's `zoneinfo` rather
+than Go's `time`, before and after the call, and fails unless the gateway
+decided as that independent reading says (either answer passes only when
+the window opened or closed during the call). Everything else that depends
+on the time, the explanations and the policy cases, takes it from `now`.
+
 ## Identity
 
 Static keys are random strings (`authz mcp token new` makes one with 260

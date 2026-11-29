@@ -429,7 +429,12 @@ $ ./toolgate/examples/demo.sh                   # authz mcpfake and authz mcp, e
 
 The demo's decisions and audit records are pinned in
 `toolgate/examples/demo_decisions.jsonl`, recorded from the toolgate binary
-before the move, and every run through `authz mcp` must match them. The
+before the move, and every run through `authz mcp` must match them. Its
+second part runs `toolgate/examples/rules.json`: a deploy allowed only in
+Berlin office hours, a search capped at four calls a day, and a search
+result withheld because it holds an agent key, each shown with
+`POST /admin/explain`, with `GET /admin/limits` after the cap is reached,
+and pinned in `toolgate/examples/rules_decisions.jsonl`. The
 policy language, approvals, pinning, both MCP eras and the move from the
 toolgate binary are in [toolgate/README.md](toolgate/README.md) and
 [toolgate/docs/DESIGN.md](toolgate/docs/DESIGN.md).

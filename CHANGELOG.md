@@ -442,6 +442,41 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Tool rules that ask the engine** ([#87](https://github.com/laiwf94/authz/issues/87)).
+  Week 5 is complete. A policy rule can now say more than who may call
+  which tool with which arguments:
+  - `check` asks the authorization engine in process under `authz run`
+    (`project:{args.project}#edit@user:{owner}`), once per distinct check
+    per call; a deny rule's check fails closed, and an engine that cannot
+    answer gets 503 `-31012`. Audit records list each check.
+  - `windows` (weekdays and `[from, to)` in an IANA zone, overnight
+    included, wall-clock across clock changes) and `when` (a CEL
+    expression over `now`, `args`, `agent`, `owner`, `scopes`, `session`
+    and more) decide at the gateway's clock; case files take `now`.
+  - `limits` give a rule a `rate`, `burst` and `daily` quota in a zone, per
+    agent; refusals are 429 `-31002` (`"scope": "rule"`) or `-31003` with a
+    `Retry-After` to local midnight, and counts carry across reloads while
+    a rule's limits are unchanged.
+  - `output.deny` and `output.deny_patterns` withhold a whole result (text,
+    structured content and keys) that matches a credential shape or RE2
+    pattern, with `-31011` naming the pattern, never the match; completed
+    audit records carry `result` and `result_pattern`.
+  - `POST /admin/explain` and `authz mcp policy explain` list every rule a
+    call reaches and what each found, from the same evaluation that
+    decides; the untraced path keeps its allocations and speed.
+  - `GET /admin/limits` shows each rule's buckets and daily counts per
+    agent, and `toolgate_rule_limit_*` metrics are labelled only by rule
+    and limit.
+  - Property tests run random policies with windows, limits and result
+    rules through a real gateway on a fake clock across the 2026 clock
+    changes against a naive model, and nine deliberate breakages must fail.
+  - `authz mcpfake` takes `MCPFAKE_OPS=1` for a `deploy` and a `search`
+    tool, and `toolgate/examples/demo.sh` gains a second part over
+    `examples/rules.json`: an office-hours deploy, a search capped at four
+    calls a Berlin day and a search result refused for holding an agent
+    key, each shown with explain output, `/admin/limits` after the cap, and
+    a recording of its decisions (`examples/rules_decisions.jsonl`).
+
 - **Agent tokens from authorization servers** ([#84](https://github.com/laiwf94/authz/issues/84)).
   Week 4 is complete. Agents can call with EdDSA, ES256 or RS256 access
   tokens from external issuers, listed in a new `issuers` section of the

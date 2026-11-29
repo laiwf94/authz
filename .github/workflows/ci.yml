@@ -187,9 +187,12 @@ jobs:
       - name: Wiki (authn)
         run: ./examples/wiki/demo.sh
       # toolgate's policy cases and its demo, which compares every decision
-      # with a recording made by the old binary.
+      # with a recording made by the old binary, then runs the tool rules of
+      # week 5 (#87): office hours, a capped search and a refused result.
       - name: Policy cases (agents)
-        run: go run ./cmd/authz mcp policy test toolgate/examples/policy.json toolgate/examples/policy_cases.json
+        run: |
+          go run ./cmd/authz mcp policy test toolgate/examples/policy.json toolgate/examples/policy_cases.json
+          go run ./cmd/authz mcp policy test toolgate/examples/rules.json toolgate/examples/rules_cases.json
       - name: Demo (agents)
         run: ./toolgate/examples/demo.sh
       # One signed audit chain end to end (#81): serve, gateway and mcp as

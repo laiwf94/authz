@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "deploy-office-hours",
+      "description": "alice-bot deploys on weekdays from 09:00 to 17:00 Berlin time, and never outside them.",
+      "effect": "allow",
+      "agents": ["alice-bot"],
+      "upstreams": ["fake"],
+      "tools": ["deploy"],
+      "windows": [{"zone": "Europe/Berlin", "days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "17:00"}]
+    },
+    {
+      "id": "search-capped",
+      "description": "Any agent may search, up to 4 times a Berlin day; a result holding a private key or a gateway agent key is withheld.",
+      "effect": "allow",
+      "agents": ["*"],
+      "upstreams": ["fake"],
+      "tools": ["search"],
+      "arguments": {
+        "type": "object",
+        "required": ["query"],
+        "additionalProperties": false,
+        "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200}}
+      },
+      "limits": {"rate": 1, "burst": 10, "daily": 4, "zone": "Europe/Berlin"},
+      "output": {"deny": ["private_key"], "deny_patterns": ["\\btgk_[A-Za-z0-9_]{20,}"]}
+    }
+  ]
+}
