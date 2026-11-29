@@ -224,7 +224,8 @@ func (n *Node) writeCall(b *strings.Builder) {
 }
 
 // writeOperand writes the operand of a member access or an index. A
-// negative number there is parenthesized: -1.a would parse as -(1.a).
+// negative number or a unary operator there is parenthesized: -1.a would
+// parse as -(1.a), and !(x).a as !(x.a).
 func (n *Node) writeOperand(b *strings.Builder) {
 	neg := false
 	switch v := n.Value.(type) {
@@ -233,7 +234,8 @@ func (n *Node) writeOperand(b *strings.Builder) {
 	case float64:
 		neg = math.Signbit(v)
 	}
-	if n.Kind == NodeLiteral && neg {
+	unary := n.Kind == NodeCall && n.Target == nil && len(n.Args) == 1 && (n.Name == OpNot || n.Name == OpNeg)
+	if n.Kind == NodeLiteral && neg || unary {
 		b.WriteByte('(')
 		n.write(b)
 		b.WriteByte(')')

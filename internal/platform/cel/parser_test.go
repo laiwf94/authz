@@ -68,6 +68,16 @@ lines"""`, `"two\nlines"`},
 		{"(-1).all(x, x)", "(-1).all(x, x)"},
 		{"has((-1).a)", "has((-1).a)"},
 		{"(1).a", "1.a"},
+		// A unary operator as the operand of a member, an index or a
+		// macro keeps its parentheses: !(x).a is !(x.a).
+		{"(!'').A", `(!("")).A`},
+		{"(!x).a", "(!(x)).a"},
+		{"(-x).a", "(-(x)).a"},
+		{"(!x)[0]", "(!(x))[0]"},
+		{"(-x).f()", "(-(x)).f()"},
+		{"(!x).all(y, y)", "(!(x)).all(y, y)"},
+		{"has((!x).a)", "has((!(x)).a)"},
+		{"!x.a", "!(x.a)"},
 		{"5u - 1u", "(5u - 1u)"},
 		{"-1u", "-(1u)"},
 		// Members, calls and indexing.
