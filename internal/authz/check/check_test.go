@@ -662,3 +662,83 @@ func TestOldSnapshotAfterSchemaChange(t *testing.T) {
 		t.Fatalf("old snapshot with a removed type: ok=%v err=%v", ok, err)
 	}
 }
+
+// failingReads counts the reads an evaluation makes and, once n reads have
+// been answered, fails every further one with errReadFailed. n < 0 never
+// fails.
+type failingReads struct {
+	Reader
+	n     int
+	reads int
+}
+
+var errReadFailed = errors.New("read failed")
+
+func (r *failingReads) step() error {
+	r.reads++
+	if r.n >= 0 && r.reads > r.n {
+		return errReadFailed
+	}
+	return nil
+}
+
+func (r *failingReads) ReadDirect(rev store.Revision, typ, id, rel string) ([]store.Relationship, error) {
+	if err := r.step(); err != nil {
+		return nil, err
+	}
+	return r.Reader.ReadDirect(rev, typ, id, rel)
+}
+
+func (r *failingReads) ReadDirectCaveated(rev store.Revision, typ, id, rel string) ([]store.Caveated, error) {
+	if err := r.step(); err != nil {
+		return nil, err
+	}
+	return r.Reader.ReadDirectCaveated(rev, typ, id, rel)
+}
+
+// A read that fails anywhere in an evaluation, in an arrow's tupleset or in
+// either side of a union, intersection or exclusion, must surface as the
+// check's error and never as a denial or an allowance.
+func TestCheckReadErrors(t *testing.T) {
+	f := newFixture(t, nil,
+		"doc:p#parent@folder:f",
+		"folder:f#parent@folder:g",
+		"folder:g#viewer@group:eng#member",
+		"group:eng#member@user:x",
+		"doc:p#owner@user:o",
+	)
+	sc, _ := f.st.Schema()
+	for _, c := range []struct {
+		perm, subject string
+		want          bool
+	}{
+		{"view", "user:x", true},       // allowed through two arrows and a group, then the exclusion reads banned
+		{"view", "user:nobody", false}, // every branch is read
+		{"both", "user:o", false},      // owner on the left, the arrow on the right says no
+		{"both", "user:x", false},      // the left side denies, so the right is never read
+	} {
+		subj, err := store.ParseSubject(c.subject, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := Request{ResourceType: "doc", ResourceID: "p", Permission: c.perm, Subject: subj}
+		run := func(n int) (bool, int, error) {
+			r := &failingReads{Reader: f.st, n: n}
+			ok, _, err := New(r, nil).Check(context.Background(), sc, f.st.Head(), req)
+			return ok, r.reads, err
+		}
+		ok, total, err := run(-1)
+		if err != nil || ok != c.want {
+			t.Fatalf("%s#%s@%s: %v, %v, want %v", "doc:p", c.perm, c.subject, ok, err, c.want)
+		}
+		if total < 2 {
+			t.Fatalf("%s@%s made %d reads; the test needs several", c.perm, c.subject, total)
+		}
+		for n := 0; n < total; n++ {
+			ok, _, err := run(n)
+			if !errors.Is(err, errReadFailed) || ok {
+				t.Errorf("%s@%s with read %d failing: %v, %v", c.perm, c.subject, n+1, ok, err)
+			}
+		}
+	}
+}
