@@ -117,15 +117,26 @@ func TestAdminRolesPerEndpoint(t *testing.T) {
 	if r := e.call(aliceKey, "fake.translate", args, lang("de")); r.status != http.StatusOK || r.body["error"] != nil {
 		t.Fatalf("approved call: %s", r.raw)
 	}
-	recs := e.auditRecords()
-	found := false
-	for _, rec := range recs {
-		if rec.Event == "approval_decided" && recordData(t, rec)["by"] == "erin" {
-			found = true
+	// The break-glass token decides too; its records name no one, as
+	// they did before administrators had identities.
+	args2 := map[string]any{"text": "bye", "language": "de"}
+	id2 := e.call(aliceKey, "fake.translate", args2, lang("de")).errData()["approval_id"].(string)
+	if r := e.adminAs(adminToken, "POST", "/admin/approvals/"+id2+"/deny", "{}"); r.status != http.StatusOK || r.body["decided_by"] != "admin" {
+		t.Fatalf("break-glass deny: %d %s", r.status, r.raw)
+	}
+	by := map[string]any{}
+	for _, rec := range e.auditRecords() {
+		if rec.Event == "approval_decided" {
+			d := recordData(t, rec)
+			v, ok := d["by"]
+			if !ok {
+				v = "<none>"
+			}
+			by[d["approval_id"].(string)] = v
 		}
 	}
-	if !found {
-		t.Error("no approval_decided record names erin")
+	if by[id] != "erin" || by[id2] != "<none>" {
+		t.Errorf("approval_decided by: %v", by)
 	}
 }
 

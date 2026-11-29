@@ -255,7 +255,8 @@ variables of a check, so this asks whether the deciding administrator, as
 deploys; `{"resource": "group:oncall", "permission": "member"}` is the
 on-call group. Approvers are filled in when the call opens its request and
 kept with it (`GET /admin/approvals/{id}` shows them, and `decided_by` who
-decided). Anyone else, the break-glass admin token included, is refused with
+decided; the `approval_decided` audit record names a configured administrator
+in `by`). Anyone else, the break-glass admin token included, is refused with
 403; an engine that cannot answer is a 503 and the request stays open. A
 call whose arguments do not make a valid resource opens no request (400).
 Without `approvers`, any administrator with the approver role decides.

@@ -192,7 +192,7 @@ type ApprovalRequested struct {
 type ApprovalDecided struct {
 	ApprovalID string `json:"approval_id"`
 	Decision   string `json:"decision"`     // approved or denied
-	By         string `json:"by,omitempty"` // the administrator who decided
+	By         string `json:"by,omitempty"` // the administrator who decided; empty for the break-glass admin token
 	Agent      string `json:"agent"`
 	Tool       string `json:"tool"`
 	ArgsSHA256 string `json:"args_sha256"`

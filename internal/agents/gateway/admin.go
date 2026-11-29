@@ -176,14 +176,26 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 		if approve {
 			decision = "approved"
 		}
-		if err := g.audit(r.Context(), "approval_decided", map[string]any{"approval_id": req.ID, "decision": decision, "by": p.id,
-			"agent": req.AgentID, "tool": req.Tool, "args_sha256": req.ArgsHash, "note": req.Note,
-			"expires_at": req.ExpiresAt.UTC().Format(time.RFC3339)}); err != nil {
+		if err := g.audit(r.Context(), "approval_decided", decidedRecord(req, decision, p)); err != nil {
 			return err
 		}
 		httpx.WriteJSON(w, http.StatusOK, req)
 		return nil
 	}
+}
+
+// decidedRecord is the approval_decided audit record. It names the
+// administrator who decided in "by", except the break-glass admin token's
+// decisions, which are recorded as they were before administrators had
+// identities, so a log written by the single-token gateway reads the same.
+func decidedRecord(req approval.Request, decision string, p *principal) map[string]any {
+	rec := map[string]any{"approval_id": req.ID, "decision": decision,
+		"agent": req.AgentID, "tool": req.Tool, "args_sha256": req.ArgsHash, "note": req.Note,
+		"expires_at": req.ExpiresAt.UTC().Format(time.RFC3339)}
+	if p.id != BootstrapAdminID {
+		rec["by"] = p.id
+	}
+	return rec
 }
 
 func decideRoute(approve bool) string {
