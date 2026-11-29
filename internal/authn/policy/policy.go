@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -16,6 +17,15 @@ type Identity struct {
 	// Claims are the sign-in's other claims or SAML attributes, by name,
 	// for claim conditions (see ClaimCondition).
 	Claims map[string][]string `json:"claims,omitempty"`
+	// Token says the identity comes from an OAuth access token presented
+	// as a bearer credential rather than from a sign-in session. ClientID,
+	// Scopes and Audiences are the token's client_id, scope and aud; a
+	// session has none of them. Token conditions (Rule.Scopes and
+	// Rule.Audiences) apply to token identities only.
+	Token     bool     `json:"token,omitempty"`
+	ClientID  string   `json:"client_id,omitempty"`
+	Scopes    []string `json:"scopes,omitempty"`
+	Audiences []string `json:"audiences,omitempty"`
 }
 
 // Rule is an app's access policy. A user is allowed when they signed in with
@@ -30,6 +40,11 @@ type Rule struct {
 	EmailDomains []string // the part after '@', compared case-insensitively
 	Groups       []string // exact, case-sensitive group names
 	Claims       []ClaimCondition
+	// Scopes and Audiences are token conditions (see tokens.go): a token
+	// must carry every scope in Scopes and be for one of Audiences.
+	// Sessions are not held to them.
+	Scopes    []string
+	Audiences []string
 }
 
 // Reason codes returned by Evaluate.
@@ -42,23 +57,37 @@ const (
 
 // Compiled is a Rule prepared for fast evaluation.
 type Compiled struct {
-	providers map[string]bool
-	anyUser   bool
-	emails    map[string]bool
-	domains   map[string]bool
-	groups    map[string]bool
-	claims    []claimCond
-	badClaims bool // the claim conditions did not compile: nobody is allowed
+	providers    map[string]bool
+	anyUser      bool
+	emails       map[string]bool
+	domains      map[string]bool
+	groups       map[string]bool
+	claims       []claimCond
+	badClaims    bool // the claim or token conditions did not compile: nobody is allowed
+	scopes       []string
+	audiences    map[string]bool
+	audienceList []string // as written, for explanations
+	anyToken     bool     // every token that meets the token conditions
 }
 
 // Compile normalizes a rule. Its claim conditions are checked by
 // CompileApp; a rule whose conditions do not compile allows nobody.
 func Compile(r Rule) *Compiled {
 	claims, err := compileClaims(r.Claims)
+	tokErr := compileTokenConds(r.Scopes, r.Audiences)
 	lists := r.AnyUser || len(r.Emails)+len(r.EmailDomains)+len(r.Groups) > 0
-	c := &Compiled{providers: set(r.Providers, false), anyUser: r.AnyUser || (len(claims) > 0 && !lists),
+	anyUser := r.AnyUser || (len(claims) > 0 && !lists)
+	c := &Compiled{providers: set(r.Providers, false), anyUser: anyUser,
 		emails: set(r.Emails, true), domains: set(r.EmailDomains, true), groups: set(r.Groups, false),
-		claims: claims, badClaims: err != nil}
+		claims: claims, badClaims: err != nil || tokErr != nil,
+		anyToken: anyUser || (len(r.Scopes)+len(r.Audiences) > 0 && !lists)}
+	if len(r.Scopes) > 0 {
+		c.scopes = slices.Clone(r.Scopes)
+	}
+	if len(r.Audiences) > 0 {
+		c.audiences = set(r.Audiences, false)
+		c.audienceList = slices.Clone(r.Audiences)
+	}
 	return c
 }
 
@@ -86,6 +115,14 @@ func (c *Compiled) Evaluate(id Identity) (bool, string) {
 	}
 	if len(c.claims) > 0 && !claimsHold(c.claims, &id) {
 		return false, DeniedClaims
+	}
+	if id.Token {
+		if ok, reason := c.tokenHolds(&id); !ok {
+			return false, reason
+		}
+		if c.anyToken {
+			return true, Allowed
+		}
 	}
 	if c.anyUser {
 		return true, Allowed

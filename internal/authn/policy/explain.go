@@ -39,6 +39,13 @@ type Candidate struct {
 	Params map[string]string `json:"params,omitempty"`
 	// Claims are the rule's claim conditions, in the order written.
 	Claims []ClaimResult `json:"claims,omitempty"`
+	// Scopes and Audiences are the rule's token conditions, as written.
+	// TokenHolds says whether they hold for the identity explained; it
+	// is absent when no identity is explained or the identity is a
+	// session, which they do not apply to.
+	Scopes     []string `json:"scopes,omitempty"`
+	Audiences  []string `json:"audiences,omitempty"`
+	TokenHolds *bool    `json:"token_holds,omitempty"`
 }
 
 // ClaimResult is one claim condition of a rule, as written, and whether
@@ -105,6 +112,7 @@ func (p *Policy) CandidatesFor(method, rawPath string, id *Identity) (Match, []C
 		c := Candidate{Rule: r.name, Pattern: r.pattern, Exact: r.exact, Methods: methodNames(r.methods),
 			Kind: r.kind(), StepUp: r.stepUp != nil, MethodMatches: r.methods == methodAny || r.methods&bit != 0,
 			Selected: f.rule == m.Rule, Claims: claimResults(r.allow, id)}
+		c.tokenResults(r.allow, id)
 		if len(r.params) > 0 {
 			c.Params = make(map[string]string, len(r.params))
 			for i, n := range r.params {
@@ -113,9 +121,23 @@ func (p *Policy) CandidatesFor(method, rawPath string, id *Identity) (Match, []C
 		}
 		out = append(out, c)
 	}
-	out = append(out, Candidate{Rule: "allow", Kind: KindAllow, MethodMatches: true, Selected: m.Rule < 0,
-		Claims: claimResults(p.app, id)})
+	app := Candidate{Rule: "allow", Kind: KindAllow, MethodMatches: true, Selected: m.Rule < 0,
+		Claims: claimResults(p.app, id)}
+	app.tokenResults(p.app, id)
+	out = append(out, app)
 	return m, out
+}
+
+// tokenResults fills in a rule's token conditions for an explanation.
+func (c *Candidate) tokenResults(cr *Compiled, id *Identity) {
+	if cr == nil || len(cr.scopes)+len(cr.audienceList) == 0 {
+		return
+	}
+	c.Scopes, c.Audiences = cr.scopes, cr.audienceList
+	if id != nil && id.Token {
+		h, _ := cr.tokenHolds(id)
+		c.TokenHolds = &h
+	}
 }
 
 func (r *rule) kind() string {

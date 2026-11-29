@@ -611,6 +611,46 @@ needs a step-up to a one-time code sign-in and a denied action, signed in
 to over OpenID Connect with `authz fakeidp`; `wicket/examples/proxies.sh`
 runs the public-path rules through nginx, Traefik and Envoy in Docker.
 
+### Access tokens (#85)
+
+APIs are called by programs that carry an OAuth access token, not a
+cookie. `jose.VerifyAccessToken`
+([internal/platform/jose/access.go](../internal/platform/jose/access.go))
+checks an RFC 9068 JWT the way section 4 of that RFC asks a resource
+server to: `typ` must be `at+jwt` (or `application/at+jwt`, any case), so
+an ID token, a logout token or any other JWT from the same issuer cannot be
+replayed as an access token; `alg` must be one of the provider's asymmetric
+algorithms before any key is looked up, so `none`, HMAC with a public key
+as the secret, and a random `alg` cost no JWKS fetch; the signature, then
+`iss` exactly, then an `aud` naming one of the app's `bearer.audiences`, so
+a token minted for another API is refused; `exp`, `nbf`, `iat` and
+`auth_time` with the provider's clock skew; `exp - iat` within
+`bearer.max_lifetime` (24 hours by default); and `sub`, `client_id` and
+`jti`, which RFC 9068 requires. `scope` must be RFC 6749 scope tokens
+separated by single spaces, and `cnf` (RFC 7800) a `jkt` or `x5t#S256`
+SHA-256 thumbprint, kept for the DPoP and mTLS checks that come next.
+Every refusal has a stable reason (`wrong_token_type`, `wrong_audience`,
+`algorithm_not_allowed`, `lifetime_too_long`...). `oidc.Provider.VerifyAccessToken`
+uses the provider's JWKS cache, with the same once-a-minute refetch for an
+unknown `kid` as ID tokens, reports a JWKS outage as `jwks_failed` rather
+than as a bad token, and reads the identity with the provider's claim
+mapping, adding `token`, `client_id`, `scopes` and `audiences`.
+
+**Scope and audience rules.** An `allow` (app-wide or a path rule's) takes
+`scopes`, every one of which a token must carry, and `audiences`, one of
+which it must be for (each must be one of `bearer.audiences`, or the rule
+could never hold). They are conditions on what a client was delegated, so
+they apply to token identities only: a browser session is the user and is
+decided by the rest of the rule. They are checked after claim conditions
+and before the lists, and refuse with `insufficient_scope` or
+`wrong_audience`, the codes a resource server answers with. A rule with
+token conditions and no lists lets in every token of the app's providers
+that meets them and no session, so `"allow": {"scopes": ["docs:write"]}`
+on `PUT /docs` makes it a token-only endpoint while `GET /docs` can still
+take browsers. `authz check` refuses token conditions on an app without
+`bearer.audiences`, and an app accepting tokens without an OpenID Connect
+provider.
+
 ### Key rings in the gateway
 
 Without a keys file the gateway keeps wicket's two key lists.

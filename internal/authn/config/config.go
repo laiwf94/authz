@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -162,7 +163,23 @@ type App struct {
 	// Paths are per-path, per-method rules; where none matches, Allow
 	// decides. internal/authn/policy documents the matching order.
 	Paths []PathRule `json:"paths"`
+	// Bearer lets API clients in with OAuth access tokens as well as
+	// browsers with sessions.
+	Bearer Bearer `json:"bearer"`
 }
+
+// Bearer says which OAuth access tokens an app accepts (RFC 9068 JWTs
+// issued by one of its OpenID Connect providers). Audiences are the
+// resource indicators the app answers to: a token's aud must name one.
+// An app with no audiences accepts no tokens. MaxLifetime refuses a token
+// valid for longer (exp - iat; default 24h).
+type Bearer struct {
+	Audiences   []string `json:"audiences"`
+	MaxLifetime Duration `json:"max_lifetime"`
+}
+
+// Enabled says the app accepts access tokens.
+func (b Bearer) Enabled() bool { return len(b.Audiences) > 0 }
 
 // PathRule decides the requests under one path pattern of an app: anyone
 // (public), nobody (deny), those its allow names, or, with check, those
@@ -218,7 +235,16 @@ type Allow struct {
 	EmailDomains []string         `json:"email_domains"`
 	Groups       []string         `json:"groups"`
 	Claims       []ClaimCondition `json:"claims"`
+	// Scopes and Audiences are conditions on access tokens only: a token
+	// must carry every scope listed and be for one of the audiences
+	// listed, which must be among the app's bearer audiences. Browser
+	// sessions are not held to them; a rule with them and no lists lets
+	// in no session.
+	Scopes    []string `json:"scopes"`
+	Audiences []string `json:"audiences"`
 }
+
+func (al Allow) tokenConds() bool { return len(al.Scopes)+len(al.Audiences) > 0 }
 
 // ClaimCondition is a condition on one OpenID Connect claim or SAML
 // attribute of the sign-in (policy.ClaimCondition), with exactly one of
@@ -465,6 +491,7 @@ func (c *Config) validateApps(providers map[string]int, pc *Result) (map[string]
 		}
 		validateAllow(pc, path+".allow", a.Allow, true)
 		validatePaths(pc, path, a)
+		validateBearer(pc, path, a, providers, c.Providers)
 		if a.DefaultURL == "" && len(a.Hosts) > 0 {
 			a.DefaultURL = "https://" + a.Hosts[0] + "/"
 		} else if du, err := url.Parse(a.DefaultURL); a.DefaultURL != "" && (err != nil || du.Scheme != "https" || du.Host == "") {
@@ -480,7 +507,7 @@ func (c *Config) validateApps(providers map[string]int, pc *Result) (map[string]
 func validateAllow(pc *Result, path string, al Allow, warnEmpty bool) {
 	if n := len(al.Emails) + len(al.EmailDomains) + len(al.Groups); n > maxListEntries {
 		pc.Errorf(path, "allow lists have more than %d entries", maxListEntries)
-	} else if n == 0 && !al.AnyUser && len(al.Claims) == 0 && warnEmpty {
+	} else if n == 0 && !al.AnyUser && len(al.Claims) == 0 && !al.tokenConds() && warnEmpty {
 		pc.Warnf(path, "nobody is allowed: set any_user or list emails, email_domains or groups")
 	} else if n > 0 && al.AnyUser {
 		pc.Warnf(path, "any_user allows everyone from the app's providers; the other lists have no effect")
@@ -494,6 +521,51 @@ func validateAllow(pc *Result, path string, al Allow, warnEmpty bool) {
 		if strings.Count(e, "@") != 1 {
 			pc.Errorf(indexPath(path+".emails", j), "%q is not an email address", e)
 		}
+	}
+}
+
+// validateBearer checks an app's bearer settings, and that the token
+// conditions of its rules can ever hold.
+func validateBearer(pc *Result, path string, a *App, providers map[string]int, all []Provider) {
+	b := a.Bearer
+	bp := path + ".bearer"
+	for j, aud := range b.Audiences {
+		if aud == "" || len(aud) > 512 {
+			pc.Errorf(indexPath(bp+".audiences", j), "an audience is 1 to 512 bytes, usually the API's https URL")
+		} else if slices.Index(b.Audiences, aud) < j {
+			pc.Warnf(indexPath(bp+".audiences", j), "audience %q is listed twice", aud)
+		}
+	}
+	if b.Enabled() {
+		oidcProvider := false
+		for _, pid := range a.Providers {
+			if i, ok := providers[pid]; ok && all[i].Type == ProviderOIDC {
+				oidcProvider = true
+			}
+		}
+		if !oidcProvider {
+			pc.Errorf(bp+".audiences", "access tokens come from OpenID Connect providers: list one in providers")
+		}
+	} else if b.MaxLifetime != 0 {
+		pc.Warnf(bp+".max_lifetime", "has no effect without bearer.audiences")
+	}
+	check := func(at string, al Allow) {
+		if !al.tokenConds() {
+			return
+		}
+		if !b.Enabled() {
+			pc.Errorf(at, "scopes and audiences are conditions on access tokens: set bearer.audiences to accept them")
+			return
+		}
+		for j, aud := range al.Audiences {
+			if aud != "" && !slices.Contains(b.Audiences, aud) {
+				pc.Errorf(indexPath(at+".audiences", j), "audience %q is not one of bearer.audiences, so no token could meet it", aud)
+			}
+		}
+	}
+	check(path+".allow", a.Allow)
+	for i, r := range a.Paths {
+		check(indexPath(path+".paths", i)+".allow", r.Allow)
 	}
 }
 
@@ -540,11 +612,13 @@ func validatePaths(pc *Result, path string, a *App) {
 // Policy compiles the app's access policy.
 func (a *App) Policy() (*policy.Policy, error) {
 	pa := policy.App{Rule: policy.Rule{Providers: a.Providers, AnyUser: a.Allow.AnyUser, Emails: a.Allow.Emails,
-		EmailDomains: a.Allow.EmailDomains, Groups: a.Allow.Groups, Claims: a.Allow.claims()}, Public: a.Public}
+		EmailDomains: a.Allow.EmailDomains, Groups: a.Allow.Groups, Claims: a.Allow.claims(),
+		Scopes: a.Allow.Scopes, Audiences: a.Allow.Audiences}, Public: a.Public}
 	for _, r := range a.Paths {
 		pa.Paths = append(pa.Paths, policy.PathRule{Path: r.Path, Exact: r.Exact, Methods: r.Methods,
 			Public: r.Public, Deny: r.Deny, AnyUser: r.Allow.AnyUser, Emails: r.Allow.Emails,
 			EmailDomains: r.Allow.EmailDomains, Groups: r.Allow.Groups, Claims: r.Allow.claims(), Check: r.Check.rule(),
+			Scopes: r.Allow.Scopes, Audiences: r.Allow.Audiences,
 			StepUp: r.StepUp.rule()})
 	}
 	return policy.CompileApp(pa)

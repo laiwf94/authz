@@ -62,6 +62,8 @@ type PathRule struct {
 	EmailDomains []string
 	Groups       []string
 	Claims       []ClaimCondition
+	Scopes       []string
+	Audiences    []string
 }
 
 // MaxParams is the most {parameter} segments one pattern may have.
@@ -152,11 +154,17 @@ func (e *RuleError) Error() string {
 // ruleErrors turns compileClaims' errors into RuleErrors of rule.
 func ruleErrors(rule string, err error) []error {
 	var list []error
-	if j, ok := err.(interface{ Unwrap() []error }); ok {
-		list = j.Unwrap()
-	} else {
-		list = []error{err}
+	var flatten func(error)
+	flatten = func(e error) {
+		if j, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, x := range j.Unwrap() {
+				flatten(x)
+			}
+			return
+		}
+		list = append(list, e)
 	}
+	flatten(err)
 	out := make([]error, 0, len(list))
 	for _, e := range list {
 		var ce *claimError
@@ -175,6 +183,9 @@ func CompileApp(a App) (*Policy, error) {
 	p := &Policy{app: Compile(a.Rule)}
 	var errs []error
 	if _, err := compileClaims(a.Claims); err != nil {
+		errs = append(errs, ruleErrors("allow", err)...)
+	}
+	if err := compileTokenConds(a.Scopes, a.Audiences); err != nil {
 		errs = append(errs, ruleErrors("allow", err)...)
 	}
 	add := func(name string, pr PathRule) {
@@ -252,10 +263,11 @@ func compileRule(name string, pr PathRule, providers []string) (rule, []string, 
 		return fail("a rule cannot be both public and deny")
 	}
 	who := pr.AnyUser || len(pr.Emails)+len(pr.EmailDomains)+len(pr.Groups) > 0
-	if (pr.Public || pr.Deny) && (who || len(pr.Claims) > 0) {
-		return fail("a public or deny rule takes no allow (any_user, emails, email_domains, groups or claims)")
+	if (pr.Public || pr.Deny) && (who || len(pr.Claims)+len(pr.Scopes)+len(pr.Audiences) > 0) {
+		return fail("a public or deny rule takes no allow (any_user, emails, email_domains, groups, claims, scopes or audiences)")
 	}
-	if _, err := compileClaims(pr.Claims); err != nil {
+	_, claimErr := compileClaims(pr.Claims)
+	if err := errors.Join(claimErr, compileTokenConds(pr.Scopes, pr.Audiences)); err != nil {
 		return rule{}, nil, errors.Join(ruleErrors(name, err)...)
 	}
 	if (pr.Public || pr.Deny) && pr.Check != nil {
@@ -335,7 +347,7 @@ func compileRule(name string, pr PathRule, providers []string) (rule, []string, 
 		// user of the app's providers.
 		anyUser := pr.AnyUser || (pr.Check != nil && !who)
 		r.allow = Compile(Rule{Providers: providers, AnyUser: anyUser, Emails: pr.Emails,
-			EmailDomains: pr.EmailDomains, Groups: pr.Groups, Claims: pr.Claims})
+			EmailDomains: pr.EmailDomains, Groups: pr.Groups, Claims: pr.Claims, Scopes: pr.Scopes, Audiences: pr.Audiences})
 	}
 	if pr.Check != nil {
 		cc, err := compileCheck(pr.Check, r.params)
