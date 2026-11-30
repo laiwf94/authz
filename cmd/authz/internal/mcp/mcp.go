@@ -512,8 +512,10 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		// A directory that is not there yet is made, so a mounted volume
 		// or a fresh path starts clean; pins.Open would otherwise report
 		// the missing directory as a damaged pin log.
-		if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
-			return fmt.Errorf("state directory: %w", err)
+		if _, err := os.Stat(cfg.stateDir); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
+				return fmt.Errorf("state directory: %w", err)
+			}
 		}
 		pinPath = filepath.Join(cfg.stateDir, "pins.json")
 		approvalPath = filepath.Join(cfg.stateDir, "approvals.wal")

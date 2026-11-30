@@ -414,7 +414,7 @@ func TestConfigErrors(t *testing.T) {
 		"config: unexpected EOF":           {"TOOLGATE_CONFIG": bad},
 		"policy:":                          {"TOOLGATE_POLICY": bad},
 		"audit:":                           {"TOOLGATE_AUDIT_LOG": s.dir},
-		"state directory:":                 {"TOOLGATE_STATE_DIR": filepath.Join(s.dir, "config.json")},
+		"pins:":                            {"TOOLGATE_STATE_DIR": filepath.Join(s.dir, "config.json")},
 		"listen tcp":                       {"TOOLGATE_ADMIN_ADDR": "127.0.0.1:99999"},
 		"environment variable UP_TOKEN":    {"UP_TOKEN": ""},
 		"no tokens section":                {"TOOLGATE_CONFIG": writeConfigWithoutTokens(t, s)},
