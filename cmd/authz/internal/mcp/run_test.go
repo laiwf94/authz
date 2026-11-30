@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -174,4 +175,25 @@ func waitForLog(t *testing.T, logs *syncBuffer, done chan int) string {
 	}
 	t.Fatalf("gateway did not start: %s", logs.String())
 	return ""
+}
+
+// A state directory that does not exist is created, with the same pins and
+// approvals files a present one gets, instead of failing as a damaged pin
+// log.
+func TestRunCreatesMissingStateDir(t *testing.T) {
+	s := newSetup(t)
+	state := filepath.Join(s.dir, "new", "state")
+	s.env["TOOLGATE_STATE_DIR"] = state
+	r := s.start(t)
+	r.stop(t)
+	fi, err := os.Stat(state)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("state directory not created: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Errorf("state directory mode %v, want 0700", perm)
+	}
+	if _, err := os.Stat(filepath.Join(state, "pins.json")); err != nil {
+		t.Errorf("pins file: %v", err)
+	}
 }
