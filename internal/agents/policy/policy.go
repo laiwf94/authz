@@ -93,11 +93,14 @@ type fileRule struct {
 	Arguments        json.RawMessage `json:"arguments"`
 	RequiresApproval bool            `json:"requires_approval"`
 	Approvers        *fileApprovers  `json:"approvers"`
-	Output           *fileOutput     `json:"output"`
-	Check            *fileCheck      `json:"check"`
-	Windows          []fileWindow    `json:"windows"`
-	When             *string         `json:"when"`
-	Limits           *fileLimits     `json:"limits"`
+	// ApprovalsRequired is how many distinct approvers must approve a
+	// call; 0 means 1.
+	ApprovalsRequired int          `json:"approvals_required"`
+	Output            *fileOutput  `json:"output"`
+	Check             *fileCheck   `json:"check"`
+	Windows           []fileWindow `json:"windows"`
+	When              *string      `json:"when"`
+	Limits            *fileLimits  `json:"limits"`
 }
 
 type fileOutput struct {
@@ -126,11 +129,14 @@ type Rule struct {
 	args             *schema.Schema
 	RequiresApproval bool
 	Approvers        *Approvers // who may approve; nil is any approver
-	Output           *guard.Guard
-	check            *compiledCheck
-	windows          []window
-	when             *cel.Program
-	limits           *Limits
+	// ApprovalsRequired is how many distinct approvers must approve a
+	// call that requires approval: 1 unless the rule asks for more.
+	ApprovalsRequired int
+	Output            *guard.Guard
+	check             *compiledCheck
+	windows           []window
+	when              *cel.Program
+	limits            *Limits
 }
 
 // conditional reports whether the rule has windows or a when expression.
@@ -175,7 +181,9 @@ type Decision struct {
 	// Approvers are who may approve the call, when it requires approval;
 	// nil is anyone with the approver role.
 	Approvers *Approvers
-	Output    *guard.Guard
+	// ApprovalsRequired is how many of them must approve it.
+	ApprovalsRequired int
+	Output            *guard.Guard
 	// ConstraintRuleID is set on a default deny when an allow rule matched
 	// everything except its argument schema or its relationship check.
 	ConstraintRuleID string
@@ -350,6 +358,9 @@ func compileRule(fr fileRule) (*Rule, error) {
 		if r.Approvers, err = compileApprovers(fr.Approvers); err != nil {
 			return nil, err
 		}
+	}
+	if r.ApprovalsRequired, err = compileApprovalsRequired(fr, r.Approvers); err != nil {
+		return nil, err
 	}
 	if fr.Check != nil {
 		if r.check, err = compileCheck(fr.Check); err != nil {
@@ -582,7 +593,8 @@ func (p *Policy) decide(k *checker, in *condInput, s Subject, upstream, tool str
 			k.tr.note(i, ResultMatched, "")
 		}
 		return Decision{Allowed: true, RuleID: r.ID, Reason: "allowed by rule " + r.ID,
-			RequiresApproval: r.RequiresApproval, Approvers: r.Approvers, Output: r.Output, Limits: r.limits}
+			RequiresApproval: r.RequiresApproval, Approvers: r.Approvers, ApprovalsRequired: r.ApprovalsRequired,
+			Output: r.Output, Limits: r.limits}
 	}
 	if unavailable != nil {
 		// The rule that could not ask might have allowed the call.

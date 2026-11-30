@@ -28,6 +28,16 @@ import (
 // on-call group. Either or both may be given; an administrator who
 // matches either may decide.
 //
+// approvals_required asks for more than one approval, each from a different
+// approver (the two-person rule):
+//
+//	{"id": "deploy", ..., "requires_approval": true, "approvals_required": 2,
+//	 "approvers": {"relationship": {"resource": "group:oncall", "permission": "member"}}}
+//
+// It is 1 to approval.MaxRequired and needs requires_approval. When the
+// approvers are only named users, there must be at least as many of them.
+// One denial, before the last approval, denies the call.
+//
 // The approvers are resolved when the call opens its request and are kept
 // with it, so a later policy change does not move a request already
 // waiting to other people. A call whose values do not make a valid
@@ -124,4 +134,21 @@ func (a *Approvers) Resolve(s Subject, args any) (*approval.Approvers, error) {
 			Permission: a.permission, SubjectType: a.subType}
 	}
 	return out, nil
+}
+
+// compileApprovalsRequired checks a rule's approvals_required and returns
+// how many approvals its calls need.
+func compileApprovalsRequired(fr fileRule, a *Approvers) (int, error) {
+	n := fr.ApprovalsRequired
+	switch {
+	case n == 0:
+		return 1, nil
+	case !fr.RequiresApproval:
+		return 0, errors.New("approvals_required applies only to rules with requires_approval")
+	case n < 1 || n > approval.MaxRequired:
+		return 0, fmt.Errorf("approvals_required must be from 1 to %d", approval.MaxRequired)
+	case a != nil && a.resType == "" && n > len(a.users):
+		return 0, fmt.Errorf("approvals_required is %d but approvers.users names only %d, so no call could be approved", n, len(a.users))
+	}
+	return n, nil
 }

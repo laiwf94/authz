@@ -185,20 +185,28 @@ type ApprovalRequested struct {
 	RuleID      string `json:"rule_id,omitempty"`
 	ArgsHMAC    string `json:"args_hmac,omitempty"`
 	ArgsPreview string `json:"args_preview,omitempty"`
-	RequestID   string `json:"request_id,omitempty"`
+	// ApprovalsRequired is set when the call needs more than one approval.
+	ApprovalsRequired int    `json:"approvals_required,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
 }
 
 // ApprovalDecided is a human's answer to an approval request.
 type ApprovalDecided struct {
 	ApprovalID string `json:"approval_id"`
-	Decision   string `json:"decision"`     // approved or denied
+	// Decision is approved, denied, or partially_approved: one of several
+	// approvals a request needs, with more to come.
+	Decision   string `json:"decision"`
 	By         string `json:"by,omitempty"` // the administrator who decided; empty for the break-glass admin token
 	Agent      string `json:"agent"`
 	Tool       string `json:"tool"`
 	ArgsSHA256 string `json:"args_sha256"`
 	Note       string `json:"note,omitempty"`
 	ExpiresAt  string `json:"expires_at"`
-	RequestID  string `json:"request_id,omitempty"`
+	// Approvals and ApprovalsRequired are set on a request that needs
+	// more than one approval: how many it has, and how many it needs.
+	Approvals         int    `json:"approvals,omitempty"`
+	ApprovalsRequired int    `json:"approvals_required,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
 }
 
 // ToolApproved is an administrator trusting a changed tool definition.

@@ -10,6 +10,13 @@
 // keeps it in a wal stream, so pending requests, decisions and unused grants
 // survive a restart, and a grant used up before a crash stays used up: the
 // record of its use is fsynced before Consume lets the call run.
+//
+// A request can need more than one approval (Binding.Required): it stays
+// pending until that many distinct administrators have approved it, and a
+// single denial before then ends it, whatever approvals it has gathered.
+// Every decision is taken under the store's lock, so no interleaving of
+// approvals, denials, expiry and use can approve a request after a denial
+// was accepted, count one administrator twice, or let a grant run twice.
 package approval
 
 import (
@@ -18,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -51,6 +59,12 @@ var (
 	ErrNotFound   = errors.New("approval: no such request")
 	ErrNotPending = errors.New("approval: request is no longer pending")
 	ErrTooMany    = errors.New("approval: too many open requests")
+	// ErrAlreadyApproved is an administrator approving a request a second
+	// time; each approval of a request must come from a different one.
+	ErrAlreadyApproved = errors.New("approval: this administrator has already approved the request")
+	// ErrUnnamed is an approval of a request that needs several, given
+	// without naming the administrator, who could then not be told apart.
+	ErrUnnamed = errors.New("approval: a request that needs several approvals takes only named approvers")
 	// ErrUnavailable wraps a failure to write the approval log; the
 	// operation did not happen.
 	ErrUnavailable = errors.New("approval: the approval log cannot be written")
@@ -67,6 +81,22 @@ type Binding struct {
 	// Approvers names who may decide the request; nil lets anyone the
 	// admin API gives the approver role.
 	Approvers *Approvers
+	// Required is how many distinct administrators must approve the
+	// request, from 1 to MaxRequired; 0 means 1.
+	Required int
+}
+
+// MaxRequired bounds Binding.Required.
+const MaxRequired = 16
+
+// Vote is one administrator's approval of a request that needs several.
+type Vote struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+	// TTLSeconds is how long this approver let the grant last; the grant
+	// lasts as long as the shortest of them.
+	TTLSeconds int64  `json:"ttl_seconds"`
+	Note       string `json:"note,omitempty"`
 }
 
 // Approvers are the people who may decide one request, fixed when it is
@@ -117,7 +147,13 @@ type Request struct {
 	Arguments json.RawMessage `json:"arguments"`
 	RuleID    string          `json:"rule_id"`
 	Approvers *Approvers      `json:"approvers,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
+	// ApprovalsRequired is set when the request needs more than one
+	// approval; Approvals are the approvals it has gathered, oldest first.
+	// A request needing one approval has neither, so its record reads as
+	// it did before requests could need several.
+	ApprovalsRequired int       `json:"approvals_required,omitempty"`
+	Approvals         []Vote    `json:"approvals,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
 	// ExpiresAt is when a pending request lapses, when an approval stops
 	// being usable, or when a denial is forgotten.
 	ExpiresAt time.Time `json:"expires_at"`
@@ -170,12 +206,33 @@ const (
 func validRecord(r record) error {
 	switch {
 	case r.Op == opPut && r.Request != nil && r.Request.ID != "" && r.ID == "" &&
-		(r.Request.Status == Pending || r.Request.Status == Approved || r.Request.Status == Denied):
+		(r.Request.Status == Pending || r.Request.Status == Approved || r.Request.Status == Denied) &&
+		validVotes(r.Request):
 		return nil
 	case r.Op == opUsed && r.Request == nil && r.ID != "":
 		return nil
 	}
 	return errors.New("not an approval record")
+}
+
+// validVotes checks a request's approvals against what it needs: none on a
+// request needing one, distinct and named ones otherwise, and fewer than it
+// needs unless it was approved, when it has exactly that many.
+func validVotes(q *Request) bool {
+	n := q.ApprovalsRequired
+	if n == 0 {
+		return len(q.Approvals) == 0
+	}
+	if n < 2 || n > MaxRequired || len(q.Approvals) > n || q.Status != Approved && len(q.Approvals) >= n ||
+		q.Status == Approved && len(q.Approvals) != n {
+		return false
+	}
+	for i, v := range q.Approvals {
+		if v.By == "" || v.TTLSeconds <= 0 || slices.ContainsFunc(q.Approvals[:i], func(w Vote) bool { return w.By == v.By }) {
+			return false
+		}
+	}
+	return true
 }
 
 // maxRecord bounds one record. Arguments are canonical tool arguments,
@@ -365,10 +422,17 @@ func (s *Store) Begin(b Binding) (Request, Outcome, error) {
 	if n >= s.cfg.MaxOpenByAgent {
 		return Request{}, 0, ErrTooMany
 	}
+	if b.Required < 0 || b.Required > MaxRequired {
+		return Request{}, 0, fmt.Errorf("approval: a request needs 1 to %d approvals, not %d", MaxRequired, b.Required)
+	}
+	required := 0
+	if b.Required > 1 {
+		required = b.Required
+	}
 	e := &entry{key: b.key(), done: make(chan struct{}), Request: Request{
 		ID: "apr_" + rand.Text(), Status: Pending, AgentID: b.AgentID, Owner: b.Owner, Tool: b.Tool,
 		ArgsHash: b.ArgsHash, Arguments: b.Arguments, RuleID: b.RuleID, Approvers: b.Approvers,
-		CreatedAt: now, ExpiresAt: now.Add(s.cfg.PendingTTL)}}
+		ApprovalsRequired: required, CreatedAt: now, ExpiresAt: now.Add(s.cfg.PendingTTL)}}
 	s.byID[e.ID] = e
 	s.byBinding[e.key] = e
 	q := e.Request
@@ -434,6 +498,14 @@ func (s *Store) Decide(id string, approve bool, ttl time.Duration, note string) 
 // remembered for the pending TTL so that retries of the same call are
 // refused without asking again. Whether by may decide it is the caller's
 // to check, against the request's Approvers.
+//
+// A request that needs several approvals records each one and stays
+// pending until the last arrives (the returned request then has fewer
+// Approvals than ApprovalsRequired); the grant lasts as long as the
+// shortest ttl any of its approvers gave, from the last approval. Each
+// approver must be named and may approve once (ErrUnnamed,
+// ErrAlreadyApproved). A denial while it is pending denies it, from any
+// approver, one who approved it earlier included.
 func (s *Store) DecideAs(id, by string, approve bool, ttl time.Duration, note string) (Request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -447,19 +519,42 @@ func (s *Store) DecideAs(id, by string, approve bool, ttl time.Duration, note st
 		return e.Request, ErrNotPending
 	}
 	old := e.Request
-	e.DecidedAt, e.DecidedBy, e.Note = now, by, note
-	if approve {
-		ttl = min(max(ttl, time.Second), s.cfg.MaxGrantTTL)
-		e.Status, e.ExpiresAt = Approved, now.Add(ttl)
-	} else {
+	ttl = min(max(ttl, time.Second), s.cfg.MaxGrantTTL)
+	final := true
+	switch need := e.ApprovalsRequired; {
+	case !approve:
+		e.DecidedAt, e.DecidedBy, e.Note = now, by, note
 		e.Status, e.ExpiresAt = Denied, now.Add(s.cfg.PendingTTL)
+	case need > 1:
+		if by == "" {
+			return old, ErrUnnamed
+		}
+		if slices.ContainsFunc(e.Approvals, func(v Vote) bool { return v.By == by }) {
+			return old, ErrAlreadyApproved
+		}
+		// A new slice, so snapshots handed out earlier never change.
+		e.Approvals = append(slices.Clip(e.Approvals), Vote{By: by, At: now, TTLSeconds: int64(ttl / time.Second), Note: note})
+		if len(e.Approvals) < need {
+			final = false
+			break
+		}
+		for _, v := range e.Approvals {
+			ttl = min(ttl, time.Duration(v.TTLSeconds)*time.Second)
+		}
+		e.DecidedAt, e.DecidedBy, e.Note = now, by, note
+		e.Status, e.ExpiresAt = Approved, now.Add(ttl)
+	default:
+		e.DecidedAt, e.DecidedBy, e.Note = now, by, note
+		e.Status, e.ExpiresAt = Approved, now.Add(ttl)
 	}
 	q := e.Request
 	if err := s.writeLocked(record{Op: opPut, Request: &q}, true); err != nil {
 		e.Request = old
 		return old, err
 	}
-	close(e.done)
+	if final {
+		close(e.done)
+	}
 	return e.Request, nil
 }
 

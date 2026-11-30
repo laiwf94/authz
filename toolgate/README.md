@@ -261,6 +261,18 @@ in `by`). Anyone else, the break-glass admin token included, is refused with
 call whose arguments do not make a valid resource opens no request (400).
 Without `approvers`, any administrator with the approver role decides.
 
+`approvals_required` asks for more than one approval (the two-person rule):
+with `"approvals_required": 2` a call waits until two different approvers
+have approved it. Each approval is recorded on the request (`approvals`,
+with who gave it, when and the TTL they chose); the same administrator
+cannot approve twice (409), and the grant lasts as long as the shortest TTL
+any of them gave. One denial before the last approval denies the call,
+whoever gives it, an approver who approved earlier included. The agent's
+pending error carries `approvals_required` and `approvals` so far, and each
+approval is an `approval_decided` record, `partially_approved` until the
+last. With only named `users`, there must be at least as many of them as
+the approvals required. It is 1 to 16; without it a call needs one.
+
 Calls are rate limited with token buckets (GCRA) per agent and per agent and
 tool, a daily quota per agent, and a concurrency limit per upstream. Refusals
 are HTTP 429 with `Retry-After` (200 with `Retry-After` for clients in a 2025
@@ -582,7 +594,7 @@ counted in `toolgate_admin_refusals_total{route}`:
 | Endpoint | Roles | Purpose |
 |---|---|---|
 | `GET /admin/approvals`, `GET /admin/approvals/{id}` | approver, operator, auditor | Open approval requests with their exact arguments and approvers. |
-| `POST /admin/approvals/{id}/approve` | approver | `{"ttl_seconds":300,"note":"..."}` grants one use. Only the request's approvers, when its rule names them. |
+| `POST /admin/approvals/{id}/approve` | approver | `{"ttl_seconds":300,"note":"..."}` grants one use, or adds one approval to a request that needs several. Only the request's approvers, when its rule names them. |
 | `POST /admin/approvals/{id}/deny` | approver | `{"note":"..."}` refuses; retries of the same call are refused too. |
 | `GET /admin/tools` | approver, operator, auditor | Pinned tool definitions; quarantined ones show the pending definition and hash. |
 | `POST /admin/tools/{name}/approve` | operator | `{"hash":"<pending_hash>"}` trusts the reviewed definition (compare-and-set). |

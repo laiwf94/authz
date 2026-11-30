@@ -40,7 +40,10 @@ const (
 //
 // Tool names are written as agents see them, "upstream.tool". A call case
 // must expect a decision; rule, constraint_rule, requires_approval,
-// reason_contains and hidden are checked only when present. hidden is true
+// approvals_required, reason_contains and hidden are checked only when
+// present. approvals_required is how many distinct approvers the call
+// needs (1 for a call that requires approval from one), and implies
+// requires_approval. hidden is true
 // when the gateway would answer "Unknown tool" rather than "denied by
 // policy", because the agent cannot see the tool. A list case names the
 // tools an upstream offers and expects exactly the ones the subject sees.
@@ -101,13 +104,14 @@ type fileCall struct {
 }
 
 type fileExpect struct {
-	Decision         string   `json:"decision"`
-	Rule             *string  `json:"rule"`
-	ConstraintRule   *string  `json:"constraint_rule"`
-	RequiresApproval *bool    `json:"requires_approval"`
-	ReasonContains   *string  `json:"reason_contains"`
-	Hidden           *bool    `json:"hidden"`
-	Visible          []string `json:"visible"`
+	Decision          string   `json:"decision"`
+	Rule              *string  `json:"rule"`
+	ConstraintRule    *string  `json:"constraint_rule"`
+	RequiresApproval  *bool    `json:"requires_approval"`
+	ApprovalsRequired *int     `json:"approvals_required"`
+	ReasonContains    *string  `json:"reason_contains"`
+	Hidden            *bool    `json:"hidden"`
+	Visible           []string `json:"visible"`
 }
 
 // ToolRef is a tool as agents name it: upstream "." tool.
@@ -146,13 +150,14 @@ type Case struct {
 
 // Expect is what a case expects. Nil pointers are not checked.
 type Expect struct {
-	Allowed          bool // call cases
-	Rule             *string
-	ConstraintRule   *string
-	RequiresApproval *bool
-	ReasonContains   *string
-	Hidden           *bool
-	Visible          []string // list cases, sorted
+	Allowed           bool // call cases
+	Rule              *string
+	ConstraintRule    *string
+	RequiresApproval  *bool
+	ApprovalsRequired *int
+	ReasonContains    *string
+	Hidden            *bool
+	Visible           []string // list cases, sorted
 }
 
 // Cases is a parsed case file.
@@ -261,10 +266,19 @@ func compileCase(fc fileCase) (Case, error) {
 			case e.Rule != nil && *e.Rule == DefaultDenyID:
 				return c, errors.New(`an allowed call cannot expect rule "default-deny"`)
 			}
-		} else if e.RequiresApproval != nil {
-			return c, errors.New("expect.requires_approval applies only to allowed calls")
+		} else if e.RequiresApproval != nil || e.ApprovalsRequired != nil {
+			return c, errors.New("expect.requires_approval and expect.approvals_required apply only to allowed calls")
+		}
+		if n := e.ApprovalsRequired; n != nil {
+			if *n < 1 {
+				return c, errors.New("expect.approvals_required must be at least 1")
+			}
+			if e.RequiresApproval != nil && !*e.RequiresApproval {
+				return c, errors.New("expect.approvals_required needs a call that requires approval")
+			}
 		}
 		c.Want.Rule, c.Want.ConstraintRule, c.Want.RequiresApproval = e.Rule, e.ConstraintRule, e.RequiresApproval
+		c.Want.ApprovalsRequired = e.ApprovalsRequired
 		c.Want.ReasonContains, c.Want.Hidden = e.ReasonContains, e.Hidden
 	case fc.List != nil:
 		if len(fc.List) == 0 || len(fc.List) > MaxCaseListTools {
@@ -283,7 +297,7 @@ func compileCase(fc fileCase) (Case, error) {
 			c.List = append(c.List, ref)
 		}
 		if e.Decision != "" || e.Rule != nil || e.ConstraintRule != nil || e.RequiresApproval != nil ||
-			e.ReasonContains != nil || e.Hidden != nil {
+			e.ApprovalsRequired != nil || e.ReasonContains != nil || e.Hidden != nil {
 			return c, errors.New("a list case expects only visible")
 		}
 		if e.Visible == nil {
@@ -483,6 +497,15 @@ func runCase(p *Policy, ids map[string]bool, c *Case) CaseResult {
 	if w := c.Want.RequiresApproval; w != nil && *w != d.RequiresApproval {
 		bad("requires_approval", fmt.Sprint(*w), fmt.Sprint(d.RequiresApproval))
 	}
+	if w := c.Want.ApprovalsRequired; w != nil {
+		got := 0
+		if d.RequiresApproval {
+			got = d.ApprovalsRequired
+		}
+		if *w != got {
+			bad("approvals_required", fmt.Sprint(*w), fmt.Sprint(got))
+		}
+	}
 	if w := c.Want.ReasonContains; w != nil && !strings.Contains(d.Reason, *w) {
 		bad("reason", "contains "+strconvQuote(*w), strconvQuote(d.Reason))
 	}
@@ -529,6 +552,9 @@ func describe(d Decision, hidden bool) string {
 	}
 	if d.RequiresApproval {
 		b.WriteString(", requires approval")
+		if d.ApprovalsRequired > 1 {
+			fmt.Fprintf(&b, " by %d approvers", d.ApprovalsRequired)
+		}
 	}
 	if hidden {
 		b.WriteString(", tool hidden from the agent")

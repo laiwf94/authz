@@ -169,11 +169,19 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 			return &httpx.Error{Status: http.StatusNotFound, Code: "not_found", Msg: "no such approval request (it may have expired)"}
 		case errors.Is(err, approval.ErrNotPending):
 			return &httpx.Error{Status: http.StatusConflict, Code: "failed_precondition", Msg: "the request was already decided"}
+		case errors.Is(err, approval.ErrAlreadyApproved):
+			return &httpx.Error{Status: http.StatusConflict, Code: "failed_precondition",
+				Msg: "you have already approved this request; the other approvals must come from different approvers"}
 		case err != nil:
 			return err
 		}
 		decision := "denied"
-		if approve {
+		switch {
+		case !approve:
+		case req.Status == approval.Pending:
+			// One of several approvals; the request waits for the rest.
+			decision = "partially_approved"
+		default:
 			decision = "approved"
 		}
 		if err := g.audit(r.Context(), "approval_decided", decidedRecord(req, decision, p)); err != nil {
@@ -194,6 +202,9 @@ func decidedRecord(req approval.Request, decision string, p *principal) map[stri
 		"expires_at": req.ExpiresAt.UTC().Format(time.RFC3339)}
 	if p.id != BootstrapAdminID {
 		rec["by"] = p.id
+	}
+	if req.ApprovalsRequired > 1 {
+		rec["approvals"], rec["approvals_required"] = len(req.Approvals), req.ApprovalsRequired
 	}
 	return rec
 }

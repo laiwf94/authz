@@ -665,7 +665,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 				map[string]any{"rule_id": d.RuleID}, "rule %s cannot name the approvers of this call: %v", d.RuleID, err))
 		}
 		var e *mcp.Error
-		if approvalID, e = g.approve(ctx, id, name, d.RuleID, approvers, canonArgs, hex.EncodeToString(argsSum[:]), rec); e != nil {
+		if approvalID, e = g.approve(ctx, id, name, d.RuleID, approvers, d.ApprovalsRequired, canonArgs, hex.EncodeToString(argsSum[:]), rec); e != nil {
 			return refuse(rec["outcome"].(string), e)
 		}
 	}
@@ -800,9 +800,9 @@ func (g *Gateway) upstreamFailure(up, ruleID string, err error, out *guard.Guard
 // approve runs the approval step. It returns the approval to consume when
 // the call may proceed, and sets rec["outcome"] otherwise.
 func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, ruleID string, approvers *approval.Approvers,
-	canonArgs []byte, argsHash string, rec callRecord) (string, *mcp.Error) {
+	required int, canonArgs []byte, argsHash string, rec callRecord) (string, *mcp.Error) {
 	b := approval.Binding{AgentID: id.AgentID, Owner: id.Owner, Tool: tool, ArgsHash: argsHash,
-		Arguments: json.RawMessage(canonArgs), RuleID: ruleID, Approvers: approvers}
+		Arguments: json.RawMessage(canonArgs), RuleID: ruleID, Approvers: approvers, Required: required}
 	req, out, err := g.approvals.Begin(b)
 	if err != nil && !errors.Is(err, approval.ErrTooMany) {
 		g.log.Error("opening an approval request failed", "agent", id.AgentID, "tool", tool, "error", err.Error())
@@ -822,8 +822,12 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 	rec["approval_id"] = req.ID
 	if out == approval.OutcomeOpened {
 		g.log.Info("approval requested", "approval_id", req.ID, "agent", id.AgentID, "tool", tool)
-		_ = g.audit(ctx, "approval_requested", map[string]any{"approval_id": req.ID, "agent": id.AgentID,
-			"tool": tool, "rule_id": ruleID, "args_hmac": rec["args_hmac"], "args_preview": rec["args_preview"]})
+		data := map[string]any{"approval_id": req.ID, "agent": id.AgentID,
+			"tool": tool, "rule_id": ruleID, "args_hmac": rec["args_hmac"], "args_preview": rec["args_preview"]}
+		if req.ApprovalsRequired > 1 {
+			data["approvals_required"] = req.ApprovalsRequired
+		}
+		_ = g.audit(ctx, "approval_requested", data)
 	}
 	if out == approval.OutcomeOpened || out == approval.OutcomePending {
 		if wait := time.Duration(g.cfg.Approvals.WaitSeconds) * time.Second; wait > 0 {
@@ -838,10 +842,21 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 		return "", rpcErr(http.StatusOK, mcp.CodeApprovalDenied, map[string]any{"approval_id": req.ID}, "a human denied this call")
 	default:
 		rec["outcome"] = "approval_pending"
-		return "", rpcErr(http.StatusOK, mcp.CodeApprovalPending, map[string]any{
+		data := map[string]any{
 			"approval_id": req.ID, "status": "pending", "expires_at": req.ExpiresAt.UTC().Format(time.RFC3339),
 			"retry": "call the tool again with the same arguments once approved",
-		}, "this call needs human approval (request %s)", req.ID)
+		}
+		if req.ApprovalsRequired > 1 {
+			// req is the snapshot from Begin; approvals given while this
+			// call waited are not counted.
+			if cur, ok := g.approvals.Get(req.ID); ok {
+				req = cur
+			}
+			data["approvals_required"], data["approvals"] = req.ApprovalsRequired, len(req.Approvals)
+			return "", rpcErr(http.StatusOK, mcp.CodeApprovalPending, data,
+				"this call needs approval by %d people (request %s, %d so far)", req.ApprovalsRequired, req.ID, len(req.Approvals))
+		}
+		return "", rpcErr(http.StatusOK, mcp.CodeApprovalPending, data, "this call needs human approval (request %s)", req.ID)
 	}
 }
 

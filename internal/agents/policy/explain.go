@@ -89,6 +89,8 @@ type Explanation struct {
 	// Visible says whether the tool is in the agent's tools/list.
 	Visible          bool `json:"visible"`
 	RequiresApproval bool `json:"requires_approval,omitempty"`
+	// ApprovalsRequired is set when the call needs more than one approval.
+	ApprovalsRequired int `json:"approvals_required,omitempty"`
 	// Limits are the allowing rule's limits, as written.
 	Limits string `json:"limits,omitempty"`
 	// ResultDenies are the allowing rule's result deny patterns, in the
@@ -196,6 +198,9 @@ func (p *Policy) Explain(ctx context.Context, now time.Time, s Subject, upstream
 	if !now.IsZero() {
 		at := now
 		ex.At = &at
+	}
+	if d.RequiresApproval && d.ApprovalsRequired > 1 {
+		ex.ApprovalsRequired = d.ApprovalsRequired
 	}
 	if d.Limits != nil {
 		ex.Limits = d.Limits.String()
@@ -337,7 +342,11 @@ func (ex *Explanation) WriteText(w io.Writer) {
 		fmt.Fprintln(w, "  hidden: the agent cannot see the tool and is told it is unknown")
 	}
 	if ex.RequiresApproval {
-		fmt.Fprintln(w, "  requires approval")
+		if ex.ApprovalsRequired > 1 {
+			fmt.Fprintf(w, "  requires approval by %d distinct approvers\n", ex.ApprovalsRequired)
+		} else {
+			fmt.Fprintln(w, "  requires approval")
+		}
 	}
 	if ex.Limits != "" {
 		fmt.Fprintf(w, "  limits: %s\n", ex.Limits)

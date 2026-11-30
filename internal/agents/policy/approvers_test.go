@@ -1,10 +1,14 @@
 package policy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/laiwf94/authz/internal/agents/approval"
 )
@@ -95,5 +99,99 @@ func TestParseApproversErrors(t *testing.T) {
 	deny := `{"version":1,"rules":[{"id":"r","effect":"deny","agents":["*"],"upstreams":["ops"],"tools":["deploy"],"approvers":{"users":["c"]}}]}`
 	if _, err := Parse([]byte(deny)); err == nil {
 		t.Error("a deny rule took approvers")
+	}
+}
+
+const quorumTestPolicy = `{"version":1,"rules":[
+ {"id":"deploy","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["deploy"],"requires_approval":true,
+  "approvals_required":2,"approvers":{"relationship":{"resource":"group:oncall","permission":"member"}}},
+ {"id":"restart","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["restart"],"requires_approval":true,
+  "approvals_required":2,"approvers":{"users":["carol","dave"]}},
+ {"id":"page","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["page"],"requires_approval":true,"approvals_required":3},
+ {"id":"status","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["status"],"requires_approval":true},
+ {"id":"echo","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["echo"]}
+]}`
+
+// approvals_required comes with the decision; a rule without it needs one
+// approval, and explain says how many.
+func TestApprovalsRequired(t *testing.T) {
+	p := mustParse(t, quorumTestPolicy)
+	s := Subject{AgentID: "ci-bot"}
+	for tool, want := range map[string]int{"deploy": 2, "restart": 2, "page": 3, "status": 1, "echo": 1} {
+		if d := p.Decide(context.Background(), s, "ops", tool, nil, nil); !d.Allowed || d.ApprovalsRequired != want {
+			t.Errorf("%s: %+v, want %d approvals", tool, d, want)
+		}
+	}
+	for tool, want := range map[string]string{"deploy": "  requires approval by 2 distinct approvers\n", "status": "  requires approval\n"} {
+		_, ex := p.Explain(context.Background(), time.Time{}, s, "ops", tool, nil, nil, 0)
+		var b bytes.Buffer
+		ex.WriteText(&b)
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%s: text lacks %q:\n%s", tool, want, b.String())
+		}
+		raw, _ := json.Marshal(ex)
+		if has := strings.Contains(string(raw), `"approvals_required":2`); has != (tool == "deploy") {
+			t.Errorf("%s: json %s", tool, raw)
+		}
+	}
+	rep := RunCases(p, mustCases(t, casesDoc(
+		`{"name":"two","subject":{"agent":"a"},"call":{"tool":"ops.deploy"},"expect":{"decision":"allow","approvals_required":2}}`,
+		`{"name":"one","subject":{"agent":"a"},"call":{"tool":"ops.status"},"expect":{"decision":"allow","requires_approval":true,"approvals_required":1}}`,
+		`{"name":"wrong","subject":{"agent":"a"},"call":{"tool":"ops.page"},"expect":{"decision":"allow","approvals_required":2}}`,
+		`{"name":"none","subject":{"agent":"a"},"call":{"tool":"ops.echo"},"expect":{"decision":"allow","approvals_required":1}}`,
+	)))
+	got := map[string]string{}
+	for _, r := range rep.Results {
+		got[r.Name] = fmt.Sprint(r.Mismatches)
+	}
+	if got["two"] != "[]" || got["one"] != "[]" || got["wrong"] != "[{approvals_required 2 3}]" || got["none"] != "[{approvals_required 1 0}]" {
+		t.Errorf("case mismatches: %v", got)
+	}
+	var b bytes.Buffer
+	rep.WriteText(&b, true)
+	if !strings.Contains(b.String(), "allow by page, requires approval by 3 approvers: ") {
+		t.Errorf("report:\n%s", b.String())
+	}
+	for _, c := range []struct{ src, want string }{
+		{`{"name":"c","subject":{"agent":"a"},"call":{"tool":"ops.x"},"expect":{"decision":"deny","approvals_required":2}}`, "only to allowed calls"},
+		{`{"name":"c","subject":{"agent":"a"},"call":{"tool":"ops.x"},"expect":{"decision":"allow","approvals_required":0}}`, "at least 1"},
+		{`{"name":"c","subject":{"agent":"a"},"call":{"tool":"ops.x"},"expect":{"decision":"allow","requires_approval":false,"approvals_required":2}}`, "needs a call that requires approval"},
+		{`{"name":"c","subject":{"agent":"a"},"list":["ops.x"],"expect":{"visible":[],"approvals_required":2}}`, "expects only visible"},
+	} {
+		if _, err := ParseCases([]byte(casesDoc(c.src))); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.src, err, c.want)
+		}
+	}
+}
+
+func TestParseApprovalsRequiredErrors(t *testing.T) {
+	rule := func(extra string) string {
+		return `{"version":1,"rules":[{"id":"r","effect":"allow","agents":["*"],"upstreams":["ops"],"tools":["deploy"]` + extra + `}]}`
+	}
+	for _, c := range []struct{ src, want string }{
+		{`,"approvals_required":2`, "approvals_required applies only to rules with requires_approval"},
+		{`,"requires_approval":true,"approvals_required":-1`, "must be from 1 to 16"},
+		{`,"requires_approval":true,"approvals_required":17`, "must be from 1 to 16"},
+		{`,"requires_approval":true,"approvals_required":3,"approvers":{"users":["carol","dave"]}`, "names only 2, so no call could be approved"},
+		{`,"requires_approval":true,"approvals_required":"2"`, "cannot unmarshal"},
+	} {
+		_, err := Parse([]byte(rule(c.src)))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.src, err, c.want)
+		}
+	}
+	// Enough named users, or a relationship that may hold for any number.
+	for _, ok := range []string{
+		`,"requires_approval":true,"approvals_required":1`,
+		`,"requires_approval":true,"approvals_required":2,"approvers":{"users":["carol","dave"]}`,
+		`,"requires_approval":true,"approvals_required":16,"approvers":{"users":["carol"],"relationship":{"resource":"group:ops","permission":"member"}}`,
+	} {
+		if _, err := Parse([]byte(rule(ok))); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	deny := `{"version":1,"rules":[{"id":"r","effect":"deny","agents":["*"],"upstreams":["ops"],"tools":["deploy"],"approvals_required":2}]}`
+	if _, err := Parse([]byte(deny)); err == nil {
+		t.Error("a deny rule took approvals_required")
 	}
 }

@@ -206,8 +206,8 @@ A policy ships with a case file of expectations, checked by
 
 A call case runs `Evaluate` exactly as the gateway does (arguments decoded
 with the same JSON rules, tool names split at the first dot) and must expect
-a decision; `rule`, `constraint_rule`, `requires_approval`, `reason_contains`
-and `hidden` (answered "Unknown tool" rather than "denied") are checked when
+a decision; `rule`, `constraint_rule`, `requires_approval`,
+`approvals_required`, `reason_contains` and `hidden` (answered "Unknown tool" rather than "denied") are checked when
 given. A list case names the tools an upstream offers and expects exactly the
 ones the `tools/list` filter shows. The parser is as strict as the policy
 parser: an unknown field, a duplicate key or case name, or an expectation that
@@ -366,6 +366,17 @@ the agent id, the namespaced tool and the SHA-256 of the canonical arguments
   none comes it returns `-31004` with the request id and expiry, and the agent
   retries the same call later. Retrying is the poll: no separate status
   endpoint is needed, and the retry goes through every other check again.
+
+A rule with `approvals_required` above one needs that many approvals, each
+from a different administrator, before the grant exists. The store keeps the
+approvals on the request (and in `approvals.wal`, so a restart keeps them) and
+decides under its lock: an administrator already counted is refused, the
+last approval turns the request into a grant lasting the shortest TTL any
+approver gave, and a denial while the request is still pending denies it,
+however many approvals it has. No interleaving can approve a request after a
+denial was accepted or count one person twice; `TestQuorumUnderConcurrency`
+races five approvers, a denier and four waiting calls hundreds of times
+under the race detector.
 
 The administrator sees the exact canonical arguments
 (`GET /admin/approvals/{id}`) and approves with a TTL (capped by
