@@ -16,6 +16,8 @@ report.
 | `load` | The open-loop scheduler and its coordinated-omission correction |
 | `hdr` | High dynamic range latency histogram (standard library only) |
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
+| `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression |
+| `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
 | `image-baseline.json` | Image size baseline for the CI image gate (week 1) |
 
 ## Datasets
@@ -256,3 +258,82 @@ linux/amd64: SpiceDB v1.57.1 31.4 MB, OpenFGA v1.23.0 28.0 MB,
 agentgateway v1.7.0 41.4 MB, Zitadel v4.20.6 54.1 MB. The published
 figures, authz's image among them, come from the pinned setups in the
 week's end-to-end run.
+
+## The regression gate
+
+`.github/workflows/bench.yml` runs on every pull request and every push to
+main. It checks out the commit the change starts from (a pull request's
+base, or where main was before a push) next to the change and runs
+
+```
+go run ./bench/cmd/authzgate compare -base ../base -head . -o gate.json
+```
+
+which fails the job if the change makes any number in `thresholds.json`
+significantly worse than the base by more than that number's band.
+
+**What is gated.** Thirty numbers, for each of the three paths:
+
+| Path | Numbers |
+| --- | --- |
+| check | `BenchmarkInProcessCheck` raw, engine and engine with a token, `BenchmarkCheckDeepFolders/depth=10`, `BenchmarkCheckCached`: ns/op, B/op and allocs/op each |
+| forward-auth | `BenchmarkDecide` (1,000 path and claim rules) and `BenchmarkForwardAuth` (the `/auth` handler with a session): ns/op, B/op, allocs/op |
+| MCP | `BenchmarkToolCall` (an allowed call end to end, audit records and upstream round trip included) and `BenchmarkToolCallDenied`: ns/op, B/op, allocs/op |
+| check under load | `authz serve` in memory with the 100k dataset, `check=90,bulk_check=10` open loop at 500/s for 8 s after a 2 s warmup, Zipf 1.1: check p50 and p99, bulk check p99, corrected for coordinated omission |
+
+Each Go benchmark runs from its package's test binary, built once per tree
+(`go test -c`), for `benchtime` (200 ms) per run. The load run starts the
+tree's own `authz serve` on a free port, loads the dataset with `authzdata`
+and offers the load with `authzbench`; both tools are built from the head,
+so the two trees are measured by the same client. A run that falls behind
+or has an error fails the gate rather than being measured.
+
+**Same runner, alternating.** Base and head are measured on one runner,
+`compare_rounds` (10) times each, in the order base, head, head, base, and
+so on, so slow drift in the machine falls on both sides. Comparing against
+numbers stored from another machine would gate the runner, not the change:
+GitHub's runners of one label differ in CPU model from job to job.
+
+**Noise bands from 20 baseline runs.** `authzgate baseline` measures one
+tree `baseline_runs` (20) times on the runner class and stores every run in
+`thresholds.json`. A metric's spread is its robust coefficient of
+variation, CV = 1.4826 MAD / median, an estimate of one run's relative
+standard deviation that one wild run does not move. The gate compares
+medians: the difference between a median of n1 runs and one of n2 runs
+varies by about sigma = 1.2533 CV sqrt(1/n1 + 1/n2), and the band is
+`band_k` (3) sigma, never less than the metric's `floor` (10% for times,
+2% for bytes, 1% for allocations, 10% and 25% for the load run's p50 and
+p99). The floors for times are wider than a quiet baseline needs: a
+runner's noise comes in bursts, which the median absolute deviation
+discounts by design, and in an A/A comparison of two identical trees on
+the dev container `BenchmarkDecide` moved 9% (p 0.013) and
+`BenchmarkCheckDeepFolders` 14% (p 0.04) on bursts alone. `slack` adds an
+absolute amount: allocations move by whole numbers, so theirs is 0.5.
+
+**A regression is significant and beyond the band.** A metric fails when
+the head's median is over the base's median times one plus the band, plus
+the slack, **and** a one-sided Mann-Whitney U test over the two sides' runs
+finds the head larger at `alpha` 0.01. The first keeps a real but
+negligible change from failing; the second keeps a run or two on a noisy
+neighbour from failing. A metric the head no longer produces fails too (a
+gated benchmark is removed by editing `thresholds.json`, not by deleting
+it); one the base does not have yet is reported as new. A large
+significant improvement is reported as `improved`, a hint to record a new
+baseline so the gain is held.
+
+**Absolute limits** hold whatever the base does: `BenchmarkDecide` at most
+2,000 ns/op (the median) and no allocation in any run, the roadmap's bar
+for a gateway decision (#82). ci.yml's "Benchmark limits" step holds the
+same limit as a cheap floor on every job.
+
+**Recording a baseline.** Run the bench workflow by hand with `baseline`
+set: it measures main 20 times on `ubuntu-latest` and uploads the new
+`thresholds.json` as an artifact (and prints it), to be committed with the
+reason. Locally, `go run ./bench/cmd/authzgate baseline` rewrites
+`bench/thresholds.json` from the working tree, and `authzgate check`
+measures a tree against the stored runs, which is only meaningful on the
+baseline's own runner class: it refuses another CPU model or count unless
+given `-any-runner`.
+
+The exit status is 0 when no metric fails, 1 when one does, and 2 when a
+tree does not build or a run cannot be made.

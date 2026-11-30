@@ -1,0 +1,77 @@
+# The benchmark regression gate (#86): bench/cmd/authzgate measures the
+# authz numbers in bench/thresholds.json (check, forward-auth and MCP call
+# micro-benchmarks, and check latency under open-loop load against
+# `authz serve`) on the commit a change starts from and on the change
+# itself, in turn on this one runner, and fails if the change makes any of
+# them significantly worse by more than the noise band its baseline gives
+# it. bench/README.md, "The regression gate", says how.
+#
+# Run by hand with `baseline` set, it measures main 20 times on this runner
+# class instead and uploads a new thresholds.json to commit.
+name: bench
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: record a new baseline (20 runs) instead of gating
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: github.event_name != 'workflow_dispatch' || !inputs.baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # A pull request is measured against its base branch's tip (the
+      # checkout is the merge, so the difference is the change); a push
+      # against the commit main was at before it.
+      - name: Base tree
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] \
+            || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD^)
+          fi
+          echo "base $BASE, head $(git rev-parse HEAD)"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+      - name: Gate
+        run: go run ./bench/cmd/authzgate compare -base "$RUNNER_TEMP/base" -head . -o "$RUNNER_TEMP/gate.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-gate
+          path: ${{ runner.temp }}/gate.json
+          if-no-files-found: ignore
+
+  baseline:
+    if: github.event_name == 'workflow_dispatch' && inputs.baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Baseline
+        run: |
+          go run ./bench/cmd/authzgate baseline -label github-ubuntu-latest -o "$RUNNER_TEMP/thresholds.json"
+          cat "$RUNNER_TEMP/thresholds.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thresholds
+          path: ${{ runner.temp }}/thresholds.json
