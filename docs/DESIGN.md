@@ -697,6 +697,56 @@ same way, or an `identity` with `"token": true` and its `client_id`,
 `scopes` and `audiences`, and returns the challenge forward-auth would
 send; `TestExplainAgreesWithForwardAuthForTokens` holds the two together.
 
+**Introspection.** Some providers issue opaque access tokens, and some
+issue JWTs that are not RFC 9068 ones (`typ` `JWT`). Neither can be
+checked with the provider's keys. On an app whose `bearer.introspect`
+names one of its OpenID Connect providers, every such token is sent to
+that provider's introspection endpoint (RFC 7662). The endpoint is
+`introspection.endpoint`, or else the discovery document's
+`introspection_endpoint`. The request carries the client's credentials,
+so a provider with `client_auth` `none` cannot introspect, and `authz
+check` says so. An RFC 9068 JWT is still verified locally: one that fails
+there is refused and is never retried by introspection, so a forged JWT
+cannot be laundered through the provider. `jose.ParseIntrospection`
+([internal/platform/jose/introspect.go](../internal/platform/jose/introspect.go))
+reads the answer, and `Introspection.Verify` checks it the way a JWT's
+claims are checked. The differences come from RFC 7662: `iss` must be the
+provider's when present, and `iat` and `jti` are optional. `exp` is
+required, because it bounds the cache. A `token_type` other than `Bearer`
+or `DPoP` is refused as `wrong_token_type`, so an active refresh token is
+not taken for an access token. An inactive token is refused as
+`access_token_inactive`.
+
+Answers are cached in the provider
+([internal/authn/oidc/introspect.go](../internal/authn/oidc/introspect.go)),
+keyed by the token's SHA-256; the token itself is never kept. The cached
+answer is checked again on each request against that app's audiences and
+lifetime and the current time, which costs about 2 µs. There are two
+caches:
+
+- An active answer is kept for `introspection.cache_ttl` (1 minute by
+  default, at most an hour). This is how long a token revoked at the
+  provider can still be used. It is never kept past the token's `exp`, to
+  the second, so a cached answer cannot outlive the token even within the
+  clock skew a JWT gets.
+- An inactive answer is kept for `introspection.negative_ttl` (10 seconds),
+  so a client retrying a dead token does not reach the provider each time.
+
+Each cache holds at most `introspection.cache_entries` answers (10,000).
+A full cache drops its expired entries, then arbitrary ones down to nine
+tenths, so a flood of distinct tokens costs a constant per insert on
+average. Dead tokens fill only the inactive cache and cannot push out live
+answers. Concurrent requests about one token share a single call. That
+call is not cancelled when the request that started it goes away, so the
+other requests are not failed with it.
+
+A provider that cannot be asked is `introspection_failed`: no endpoint, a
+non-200 answer (a 401 means the provider refused the gateway's own
+credentials), or an answer that cannot be read. Forward-auth answers 503,
+like a JWKS outage. Failures are never cached. Tokens checked this way are
+counted in `wicket_bearer_introspections_total{source}`, where `source` is
+`provider` or `cache`.
+
 ### Key rings in the gateway
 
 Without a keys file the gateway keeps wicket's two key lists.

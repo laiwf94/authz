@@ -54,6 +54,9 @@ type bearerApp struct {
 	// byIssuer are the app's OpenID Connect providers by issuer; when two
 	// share one, the first the app lists verifies.
 	byIssuer map[string]*provider
+	// introspect, when set, is asked about every token that is not an
+	// RFC 9068 JWT (bearer.introspect).
+	introspect *provider
 }
 
 // bearerCredential reads the request's Bearer credential. present is false
@@ -114,8 +117,11 @@ type bearerResult struct {
 	token    *oidc.AccessToken
 	provider string
 	reason   string // "" when the token is valid
-	outage   bool   // the provider's keys could not be fetched
+	outage   bool   // the provider's keys or introspection could not be had
 	err      error
+	// introspected is set when the provider was asked about the token;
+	// cached when its answer was reused.
+	introspected, cached bool
 }
 
 // verifyBearer checks a Bearer credential for an app. It changes nothing:
@@ -124,9 +130,18 @@ func (s *Server) verifyBearer(ctx context.Context, a *app, raw string, bad bool)
 	if bad {
 		return bearerResult{reason: ReasonBearerRequest}
 	}
-	// The issuer chooses the provider; that provider's verification then
-	// checks iss exactly, so this unverified read decides nothing else.
+	// An RFC 9068 JWT is verified with the keys of the provider its iss
+	// names; that provider's verification then checks iss exactly, so
+	// this unverified read decides nothing else. Any other token is
+	// introspected, on an app that says by whom.
 	t, err := jose.Parse(raw)
+	if a.bearer.introspect != nil && (err != nil || !jose.IsAccessTokenType(t.Header.Typ)) {
+		p := a.bearer.introspect
+		at, cached, err := p.oidc.IntrospectAccessToken(ctx, raw, a.bearer.opts)
+		res := checkedBearer(p, at, err)
+		res.introspected, res.cached = true, cached
+		return res
+	}
 	var iss struct {
 		Iss string `json:"iss"`
 	}
@@ -138,13 +153,18 @@ func (s *Server) verifyBearer(ctx context.Context, a *app, raw string, bad bool)
 		return bearerResult{reason: ReasonBearerIssuer}
 	}
 	at, err := p.oidc.VerifyAccessToken(ctx, raw, a.bearer.opts)
+	return checkedBearer(p, at, err)
+}
+
+// checkedBearer is the result of a provider's check of a token.
+func checkedBearer(p *provider, at *oidc.AccessToken, err error) bearerResult {
 	if err != nil {
 		res := bearerResult{provider: p.id, reason: oidc.ReasonAccessTokenPrefix + jose.ReasonMalformed, err: err}
 		var oe *oidc.Error
 		if errors.As(err, &oe) {
 			res.reason = oe.Reason
 		}
-		res.outage = res.reason == oidc.ReasonJWKS || res.reason == oidc.ReasonDiscovery
+		res.outage = res.reason == oidc.ReasonJWKS || res.reason == oidc.ReasonDiscovery || res.reason == oidc.ReasonIntrospection
 		return res
 	}
 	if at.Claims.Confirmation != nil {
@@ -229,6 +249,14 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		result = ReasonBearerValid
 	}
 	s.m.Counter("wicket_bearer_tokens_total", `result="`+result+`"`, "Access tokens presented to forward-auth, by result.").Inc()
+	if res.introspected {
+		source := "provider"
+		if res.cached {
+			source = "cache"
+		}
+		s.m.Counter("wicket_bearer_introspections_total", `source="`+source+`"`,
+			"Access tokens checked by introspection, by where the answer came from.").Inc()
+	}
 	if m.Public {
 		// A public path takes anyone; a valid token's identity is passed
 		// on, as a signed-in user's is, and a refused one is ignored.
@@ -252,7 +280,11 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 			attrs = append(attrs, slog.String("error", res.err.Error()))
 		}
 		if ans.status == http.StatusServiceUnavailable {
-			s.log.LogAttrs(ctx, slog.LevelError, "access token keys unavailable", attrs...)
+			msg := "access token keys unavailable"
+			if res.introspected {
+				msg = "access token introspection unavailable"
+			}
+			s.log.LogAttrs(ctx, slog.LevelError, msg, attrs...)
 			writeError(w, r, ans.status, "unavailable", "the access token could not be checked; try again")
 			return
 		}

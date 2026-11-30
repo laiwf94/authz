@@ -72,6 +72,13 @@ func (p *Provider) VerifyAccessToken(ctx context.Context, raw string, o AccessOp
 		}
 		return nil, &Error{Reason: ReasonAccessTokenPrefix + jose.AccessReason(err), Err: err}
 	}
+	return p.accessToken(a)
+}
+
+// accessToken is the identity of a token whose claims were checked: sub
+// and client_id fit for one, the provider's claim mapping, and auth_time
+// and acr for step-up rules.
+func (p *Provider) accessToken(a *jose.AccessClaims) (*AccessToken, error) {
 	if len(a.Subject) > maxSubjectLength || !isPrintableASCII(a.Subject) {
 		return nil, fail(ReasonAccessTokenPrefix+jose.ReasonMalformed, "sub must be 1-%d printable ASCII characters", maxSubjectLength)
 	}

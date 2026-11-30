@@ -84,6 +84,10 @@ wicket_auth_decisions_total{decision="login"} 1
 # HELP wicket_backchannel_logouts_total Back-channel logout requests by provider and result: accepted or rejected.
 # TYPE wicket_backchannel_logouts_total counter
 wicket_backchannel_logouts_total{provider="corp",result="accepted"} 1
+# HELP wicket_bearer_introspections_total Access tokens checked by introspection, by where the answer came from.
+# TYPE wicket_bearer_introspections_total counter
+wicket_bearer_introspections_total{source="cache"} 1
+wicket_bearer_introspections_total{source="provider"} 1
 # HELP wicket_bearer_tokens_total Access tokens presented to forward-auth, by result.
 # TYPE wicket_bearer_tokens_total counter
 wicket_bearer_tokens_total{result="access_token_wrong_audience"} 1

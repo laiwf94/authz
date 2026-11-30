@@ -57,6 +57,30 @@ missing scope a 403 `insufficient_scope` naming the rule's scopes, a
 sign-in too old a 401 `insufficient_user_authentication` (RFC 9470), and
 an identity provider whose keys cannot be fetched a 503.
 
+Opaque tokens, and JWT access tokens that are not RFC 9068 ones, are
+checked by token introspection (RFC 7662) when the app's
+`bearer.introspect` names one of its OpenID Connect providers. That
+provider is asked at its discovery document's `introspection_endpoint`,
+or at `introspection.endpoint`, with the client's credentials, and its
+answer must hold up as a JWT's claims would: active, one of the audiences,
+not expired, and with a `sub` and a `client_id`. Answers are cached by the
+token's SHA-256 so a busy API does not ask on every request. An active
+answer is kept for `introspection.cache_ttl` (1m by default, so a revoked
+token stops working within a minute) and never past the token's `exp`. An
+inactive one is kept for `introspection.negative_ttl` (10s). An
+introspection endpoint that cannot answer is a 503, and that is not
+cached:
+
+```json
+{"id": "corp", "type": "oidc", "issuer": "https://idp.example.com", "client_id": "gateway",
+ "client_secret_env": "CORP_SECRET", "introspection": {"cache_ttl": "30s"}}
+```
+
+```json
+{"id": "api", "hosts": ["api.example.com"], "providers": ["corp"],
+ "bearer": {"audiences": ["https://api.example.com"], "introspect": "corp"}}
+```
+
 Each app lists the identity providers it accepts and who may use it (exact
 emails, email domains, groups, or anyone from those providers). Nothing is
 allowed by default. One config can mix providers of both kinds.

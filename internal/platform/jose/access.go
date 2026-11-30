@@ -142,15 +142,19 @@ func (t *Token) VerifyAccess(keyFor KeyFunc, e AccessExpect) (*AccessClaims, err
 		return nil, claimErr(ReasonMalformed, "claims: %v", err)
 	}
 	a := &AccessClaims{Claims: claims, ClientID: x.ClientID, JTI: x.JTI, AuthTime: x.AuthTime, ACR: x.ACR}
-	if err := a.validate(e, x); err != nil {
+	if err := a.validate(e, x, false); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-func (a *AccessClaims) validate(e AccessExpect, x accessExtra) error {
+// validate checks the claims of a JWT access token, or with introspected
+// those of an introspection response (RFC 7662 section 2.2), where iss,
+// iat and jti are optional: the authorization server itself answered, so
+// an absent iss is its own, and a present one must still be.
+func (a *AccessClaims) validate(e AccessExpect, x accessExtra, introspected bool) error {
 	c := a.Claims
-	if c.Issuer != e.Issuer {
+	if c.Issuer != e.Issuer && (!introspected || c.Issuer != "") {
 		return claimErr(ReasonIssuer, "issuer %q, want %q", clip(c.Issuer, 128), e.Issuer)
 	}
 	if len(e.Audiences) == 0 {
@@ -175,22 +179,27 @@ func (a *AccessClaims) validate(e AccessExpect, x accessExtra) error {
 	if c.NotBefore != nil && e.Now.Add(e.Skew).Before(c.NotBefore.Time()) {
 		return claimErr(ReasonNotYet, "not valid before %d", int64(*c.NotBefore))
 	}
-	if c.IssuedAt == nil {
+	if c.IssuedAt == nil && !introspected {
 		return claimErr(ReasonMissing, "no iat")
 	}
-	if e.Now.Add(e.Skew).Before(c.IssuedAt.Time()) {
-		return claimErr(ReasonIssuedAt, "issued in the future (%d)", int64(*c.IssuedAt))
-	}
-	if e.MaxLifetime > 0 && c.Expiry.Time().Sub(c.IssuedAt.Time()) > e.MaxLifetime {
-		return claimErr(ReasonLifetime, "valid for %s, longer than %s",
-			c.Expiry.Time().Sub(c.IssuedAt.Time()), e.MaxLifetime)
+	if c.IssuedAt != nil {
+		if e.Now.Add(e.Skew).Before(c.IssuedAt.Time()) {
+			return claimErr(ReasonIssuedAt, "issued in the future (%d)", int64(*c.IssuedAt))
+		}
+		if e.MaxLifetime > 0 && c.Expiry.Time().Sub(c.IssuedAt.Time()) > e.MaxLifetime {
+			return claimErr(ReasonLifetime, "valid for %s, longer than %s",
+				c.Expiry.Time().Sub(c.IssuedAt.Time()), e.MaxLifetime)
+		}
 	}
 	if a.AuthTime != nil && e.Now.Add(e.Skew).Before(a.AuthTime.Time()) {
 		return claimErr(ReasonIssuedAt, "auth_time in the future (%d)", int64(*a.AuthTime))
 	}
-	// RFC 9068 section 2.2: sub, client_id and jti are required.
+	// RFC 9068 section 2.2: sub, client_id and jti are required. An
+	// introspected token needs sub and client_id too, for its identity,
+	// but RFC 7662 makes jti optional and the server keeps no replay
+	// state for bearer tokens.
 	for _, r := range [...]struct{ name, v string }{{"sub", c.Subject}, {"client_id", a.ClientID}, {"jti", a.JTI}} {
-		if r.v == "" {
+		if r.v == "" && (r.name != "jti" || !introspected) {
 			return claimErr(ReasonMissing, "no %s", r.name)
 		}
 	}

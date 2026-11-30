@@ -50,6 +50,10 @@ func registerTracks(r *Registry) {
 	for _, res := range []string{"valid", "access_token_wrong_audience"} {
 		r.Counter("wicket_bearer_tokens_total", `result="`+res+`"`, "Access tokens presented to forward-auth, by result.").Inc()
 	}
+	for _, src := range []string{"provider", "cache"} {
+		r.Counter("wicket_bearer_introspections_total", `source="`+src+`"`,
+			"Access tokens checked by introspection, by where the answer came from.").Inc()
+	}
 	r.Counter("wicket_step_ups_total", `reason="step_up_max_age"`, "Requests sent to sign in again for a path rule's step-up, by reason.").Inc()
 	r.Counter("wicket_logins_total", `result="failure",reason="`+"bad_state"+`"`, "Completed logins by result.").Inc()
 	r.Counter("wicket_logins_total", `result="success",reason="ok"`, "Completed logins by result.").Add(9)

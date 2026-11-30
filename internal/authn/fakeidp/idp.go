@@ -148,6 +148,11 @@ type IdP struct {
 	logoutResults map[string]string // request ID -> the SP's status
 	received      []ReceivedLogout
 
+	// Introspection (introspect.go).
+	opaque         map[string]*opaque
+	introspections int
+	introDown      bool
+
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
 	ignoreACR    bool
@@ -185,6 +190,7 @@ func New(cfg Config) (*IdP, error) {
 	i.mux.HandleFunc("POST /authorize", i.authorizeSubmit)
 	i.mux.HandleFunc("POST /token", i.token)
 	i.mux.HandleFunc("GET /userinfo", i.userinfo)
+	i.mux.HandleFunc("POST /introspect", i.introspect)
 	i.mux.HandleFunc("GET /logout", i.endSession)
 	i.mux.HandleFunc("GET /saml/metadata", i.samlMetadata)
 	i.mux.HandleFunc("GET /saml/sso", i.samlForm)

@@ -65,24 +65,30 @@ type Config struct {
 	Skew       time.Duration
 	HTTPClient *http.Client
 	Now        func() time.Time
+	// Introspection configures IntrospectAccessToken.
+	Introspection Introspection
 }
 
 // Metadata is the subset of the discovery document this relying party uses.
 type Metadata struct {
-	Issuer                string   `json:"issuer"`
-	AuthorizationEndpoint string   `json:"authorization_endpoint"`
-	TokenEndpoint         string   `json:"token_endpoint"`
-	JWKSURI               string   `json:"jwks_uri"`
-	UserinfoEndpoint      string   `json:"userinfo_endpoint"`
-	EndSessionEndpoint    string   `json:"end_session_endpoint"`
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+	EndSessionEndpoint    string `json:"end_session_endpoint"`
+	// IntrospectionEndpoint is RFC 8414's introspection_endpoint, which
+	// many OpenID providers also publish in their discovery document.
+	IntrospectionEndpoint string   `json:"introspection_endpoint"`
 	ResponseTypes         []string `json:"response_types_supported"`
 	CodeChallengeMethods  []string `json:"code_challenge_methods_supported"`
 }
 
 // Provider talks to one OpenID provider. It is safe for concurrent use.
 type Provider struct {
-	cfg  Config
-	keys *keyCache
+	cfg   Config
+	keys  *keyCache
+	intro *introspectCache
 
 	mu          sync.Mutex
 	meta        *Metadata
@@ -154,7 +160,11 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if err := cfg.Introspection.normalize(); err != nil {
+		return nil, err
+	}
 	p := &Provider{cfg: cfg}
+	p.intro = newIntrospectCache(cfg.Introspection, cfg.Now)
 	p.keys = &keyCache{now: cfg.Now, fetch: func(ctx context.Context) ([]byte, time.Duration, error) {
 		m, err := p.Discover(ctx)
 		if err != nil {
@@ -217,7 +227,8 @@ func (p *Provider) fetchMetadata(ctx context.Context) (*Metadata, error) {
 			return nil, fail(ReasonDiscovery, "%v", err)
 		}
 	}
-	for field, v := range map[string]string{"userinfo_endpoint": m.UserinfoEndpoint, "end_session_endpoint": m.EndSessionEndpoint} {
+	for field, v := range map[string]string{"userinfo_endpoint": m.UserinfoEndpoint, "end_session_endpoint": m.EndSessionEndpoint,
+		"introspection_endpoint": m.IntrospectionEndpoint} {
 		if v != "" {
 			if err := requireHTTPS(field, v); err != nil {
 				return nil, fail(ReasonDiscovery, "%v", err)
@@ -344,26 +355,7 @@ type tokenResponse struct {
 // tokenRequest posts form to the token endpoint with the client's
 // authentication and decodes the answer. reason labels every failure.
 func (p *Provider) tokenRequest(ctx context.Context, m *Metadata, form url.Values, reason string) (*tokenResponse, int, error) {
-	switch p.cfg.ClientAuth {
-	case ClientSecretPost:
-		form.Set("client_id", p.cfg.ClientID)
-		form.Set("client_secret", p.cfg.ClientSecret)
-	case ClientAuthNone:
-		form.Set("client_id", p.cfg.ClientID)
-	}
-	tctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(tctx, http.MethodPost, m.TokenEndpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, 0, fail(reason, "%v", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-	if p.cfg.ClientAuth == ClientSecretBasic {
-		// RFC 6749 section 2.3.1: form-encode both parts before Basic.
-		req.SetBasicAuth(url.QueryEscape(p.cfg.ClientID), url.QueryEscape(p.cfg.ClientSecret))
-	}
-	body, status, _, err := do(p.cfg.HTTPClient, req)
+	body, status, err := p.clientPost(ctx, m.TokenEndpoint, form)
 	if err != nil {
 		return nil, 0, fail(reason, "%v", err)
 	}
@@ -378,6 +370,33 @@ func (p *Provider) tokenRequest(ctx context.Context, m *Metadata, form url.Value
 		return nil, status, fail(reason, "token_type %q is not Bearer", printable(tr.TokenType, 32))
 	}
 	return &tr, status, nil
+}
+
+// clientPost posts form to one of the provider's endpoints with the
+// client's authentication (RFC 6749 section 2.3.1) and returns the body
+// and status of its answer.
+func (p *Provider) clientPost(ctx context.Context, endpoint string, form url.Values) ([]byte, int, error) {
+	switch p.cfg.ClientAuth {
+	case ClientSecretPost:
+		form.Set("client_id", p.cfg.ClientID)
+		form.Set("client_secret", p.cfg.ClientSecret)
+	case ClientAuthNone:
+		form.Set("client_id", p.cfg.ClientID)
+	}
+	tctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if p.cfg.ClientAuth == ClientSecretBasic {
+		// Form-encode both parts before Basic.
+		req.SetBasicAuth(url.QueryEscape(p.cfg.ClientID), url.QueryEscape(p.cfg.ClientSecret))
+	}
+	body, status, _, err := do(p.cfg.HTTPClient, req)
+	return body, status, err
 }
 
 // Exchange redeems an authorization code, validates the ID token against

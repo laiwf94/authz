@@ -245,6 +245,13 @@ func (s *schema) value(t reflect.Type, path string) (v any, keep bool, err error
 			return str, true, nil
 		}
 		return s.mismatch(tok, path, "a string")
+	case t.Kind() == reflect.Int:
+		if n, ok := tok.(json.Number); ok {
+			if v, err := n.Int64(); err == nil {
+				return v, true, nil
+			}
+		}
+		return s.mismatch(tok, path, "a whole number")
 	case t.Kind() == reflect.Bool:
 		if b, ok := tok.(bool); ok {
 			return b, true, nil

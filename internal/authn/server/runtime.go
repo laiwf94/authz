@@ -98,6 +98,9 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 				Algorithms: pc.Algorithms, EmailClaim: pc.EmailClaim, NameClaim: pc.NameClaim,
 				GroupsClaim: pc.GroupsClaim, UseUserinfo: pc.Userinfo, TrustedAudiences: pc.TrustedAudiences,
 				Claims: claims[pc.ID], Skew: skew, HTTPClient: client, Now: o.now,
+				Introspection: oidc.Introspection{Endpoint: pc.Introspection.Endpoint,
+					CacheTTL: time.Duration(pc.Introspection.CacheTTL), NegativeTTL: time.Duration(pc.Introspection.NegativeTTL),
+					MaxEntries: pc.Introspection.CacheEntries},
 			})
 			p.reval = revalidationOf(pc.Revalidate)
 		case config.ProviderSAML:
@@ -120,6 +123,9 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 						a.bearer.byIssuer[p.oidc.Issuer()] = p
 					}
 				}
+			}
+			if p := rt.providers[ac.Bearer.Introspect]; p != nil && p.oidc != nil {
+				a.bearer.introspect = p
 			}
 		}
 		rt.apps[a.id] = a

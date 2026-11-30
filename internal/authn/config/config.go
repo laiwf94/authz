@@ -117,6 +117,9 @@ type Provider struct {
 	CAFile                string     `json:"ca_file"`
 	PostLogoutRedirectURL string     `json:"post_logout_redirect_url"`
 	Revalidate            Revalidate `json:"revalidate"`
+	// Introspection says how the provider is asked about opaque access
+	// tokens, for apps whose bearer.introspect names it.
+	Introspection Introspection `json:"introspection"`
 
 	// SAML 2.0.
 	IdPMetadataFile string `json:"idp_metadata_file"`
@@ -148,6 +151,43 @@ type Revalidate struct {
 	Grace     Duration `json:"grace"`
 }
 
+// Introspection configures token introspection (RFC 7662) at an OpenID
+// provider. Endpoint overrides the discovery document's
+// introspection_endpoint. CacheTTL bounds how long an active answer is
+// reused (default 1m, and never past the token's exp), so a revoked token
+// is refused at most that long after; NegativeTTL how long an inactive
+// one is (default 10s); CacheEntries bounds each cache (default 10000).
+type Introspection struct {
+	Endpoint     string   `json:"endpoint"`
+	CacheTTL     Duration `json:"cache_ttl"`
+	NegativeTTL  Duration `json:"negative_ttl"`
+	CacheEntries int      `json:"cache_entries"`
+}
+
+// Limits on introspection settings.
+const (
+	MaxIntrospectionCacheTTL    = time.Hour
+	MaxIntrospectionNegativeTTL = 5 * time.Minute
+	MaxIntrospectionEntries     = 1_000_000
+)
+
+func (in Introspection) validate(path string, pc *Result) {
+	if in.Endpoint != "" {
+		if u, err := url.Parse(in.Endpoint); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+			pc.Errorf(path+".endpoint", "must be an absolute https URL without user info or fragment")
+		}
+	}
+	if time.Duration(in.CacheTTL) > MaxIntrospectionCacheTTL {
+		pc.Errorf(path+".cache_ttl", "at most %s: a revoked token is accepted for as long", MaxIntrospectionCacheTTL)
+	}
+	if time.Duration(in.NegativeTTL) > MaxIntrospectionNegativeTTL {
+		pc.Errorf(path+".negative_ttl", "at most %s", MaxIntrospectionNegativeTTL)
+	}
+	if in.CacheEntries < 0 || in.CacheEntries > MaxIntrospectionEntries {
+		pc.Errorf(path+".cache_entries", "must be between 0 (the default, 10000) and %d", MaxIntrospectionEntries)
+	}
+}
+
 // Enabled says revalidation is on.
 func (r Revalidate) Enabled() bool { return r.Interval > 0 }
 
@@ -172,10 +212,14 @@ type App struct {
 // issued by one of its OpenID Connect providers). Audiences are the
 // resource indicators the app answers to: a token's aud must name one.
 // An app with no audiences accepts no tokens. MaxLifetime refuses a token
-// valid for longer (exp - iat; default 24h).
+// valid for longer (exp - iat; default 24h). Introspect names one of the
+// app's OpenID Connect providers that is asked (RFC 7662) about every
+// token that is not an RFC 9068 JWT: opaque tokens, and JWTs of another
+// type.
 type Bearer struct {
 	Audiences   []string `json:"audiences"`
 	MaxLifetime Duration `json:"max_lifetime"`
+	Introspect  string   `json:"introspect"`
 }
 
 // Enabled says the app accepts access tokens.
@@ -420,6 +464,7 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 		case ProviderOIDC:
 			p.validateOIDC(path, getenv, pc)
 			p.Revalidate.validate(path+".revalidate", time.Duration(c.Session.AbsoluteTimeout), pc)
+			p.Introspection.validate(path+".introspection", pc)
 		case ProviderSAML:
 			p.validateSAML(path, pc)
 		default:
@@ -546,8 +591,24 @@ func validateBearer(pc *Result, path string, a *App, providers map[string]int, a
 		if !oidcProvider {
 			pc.Errorf(bp+".audiences", "access tokens come from OpenID Connect providers: list one in providers")
 		}
-	} else if b.MaxLifetime != 0 {
-		pc.Warnf(bp+".max_lifetime", "has no effect without bearer.audiences")
+		if b.Introspect != "" {
+			i, ok := providers[b.Introspect]
+			switch {
+			case !ok || !slices.Contains(a.Providers, b.Introspect):
+				pc.Errorf(bp+".introspect", "%q is not one of the app's providers", b.Introspect)
+			case all[i].Type != ProviderOIDC:
+				pc.Errorf(bp+".introspect", "provider %q is not an OpenID Connect provider", b.Introspect)
+			case all[i].ClientAuth == "none":
+				pc.Errorf(bp+".introspect", "provider %q has client_auth none; introspection needs the client's credentials", b.Introspect)
+			}
+		}
+	} else {
+		if b.MaxLifetime != 0 {
+			pc.Warnf(bp+".max_lifetime", "has no effect without bearer.audiences")
+		}
+		if b.Introspect != "" {
+			pc.Warnf(bp+".introspect", "has no effect without bearer.audiences")
+		}
 	}
 	check := func(at string, al Allow) {
 		if !al.tokenConds() {
@@ -719,7 +780,8 @@ func (p *Provider) validateSAML(path string, pc *Result) {
 		"client_auth": p.ClientAuth != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,
 		"email_claim": p.EmailClaim != "", "name_claim": p.NameClaim != "", "groups_claim": p.GroupsClaim != "",
 		"userinfo": p.Userinfo, "trusted_audiences": len(p.TrustedAudiences) > 0,
-		"post_logout_redirect_url": p.PostLogoutRedirectURL != "", "revalidate": p.Revalidate != (Revalidate{})} {
+		"post_logout_redirect_url": p.PostLogoutRedirectURL != "", "revalidate": p.Revalidate != (Revalidate{}),
+		"introspection": p.Introspection != (Introspection{})} {
 		if set {
 			pc.Errorf(path+"."+name, "OpenID Connect setting on a saml provider")
 		}
