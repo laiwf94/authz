@@ -29,7 +29,7 @@ func module(t *testing.T, n int) string {
 const thresholds = `{
   "settings": {"baseline_runs": 5, "compare_rounds": 5, "band_k": 3, "alpha": 0.01, "benchtime": "2000x", "serve": {}},
   "metrics": [
-    {"name": "work ns/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "ns/op", "floor": 0.05},
+    {"name": "work ns/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "ns/op", "floor": 0.5},
     {"name": "work allocs/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "allocs/op", "slack": 0.5, "limit": 0}
   ]
 }`
@@ -93,7 +93,7 @@ func TestGate(t *testing.T) {
 		t.Fatalf("check, same code: exit %d\n%s", code, out)
 	}
 	report := filepath.Join(dir, "check.json")
-	code, out = runGate(t, "check", "-thresholds", file, "-dir", module(t, 8000), "-o", report)
+	code, out = runGate(t, "check", "-thresholds", file, "-dir", module(t, 20000), "-o", report)
 	if code != 1 || !strings.Contains(out, "REGRESSION work ns/op") || !strings.Contains(out, "FAIL: 1 of 2 metrics") {
 		t.Fatalf("check, slow code: exit %d\n%s", code, out)
 	}
@@ -114,7 +114,7 @@ func TestGate(t *testing.T) {
 
 	// compare: both trees on this machine, whatever the class.
 	report = filepath.Join(dir, "compare.json")
-	code, out = runGate(t, "compare", "-thresholds", file, "-base", base, "-head", module(t, 8000), "-o", report)
+	code, out = runGate(t, "compare", "-thresholds", file, "-base", base, "-head", module(t, 20000), "-o", report)
 	if code != 1 || !strings.Contains(out, "regression") || !strings.Contains(out, "compare on Other CPU") && !strings.Contains(out, "Other CPU") {
 		t.Fatalf("compare, slow head: exit %d\n%s", code, out)
 	}

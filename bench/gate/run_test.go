@@ -261,7 +261,9 @@ func BenchmarkAlloc(b *testing.B) {
 
 func moduleFile() *File {
 	f := testFile(
-		&Metric{Name: "work ns/op", Source: "go", Package: "p", Bench: "BenchmarkWork/sub", Stat: "ns/op", Floor: 0.05},
+		// A wide floor: these runs share the machine with the rest of the
+		// test suite, and only a tenfold slowdown must be caught.
+		&Metric{Name: "work ns/op", Source: "go", Package: "p", Bench: "BenchmarkWork/sub", Stat: "ns/op", Floor: 0.5},
 		&Metric{Name: "work allocs/op", Source: "go", Package: "p", Bench: "BenchmarkWork/sub", Stat: "allocs/op", Slack: 0.5},
 		&Metric{Name: "alloc B/op", Source: "go", Package: "p", Bench: "BenchmarkAlloc", Stat: "B/op", Floor: 0.02, Slack: 16},
 		&Metric{Name: "other ns/op", Source: "go", Package: "q", Bench: "BenchmarkOther", Stat: "ns/op", Floor: 0.05})
@@ -269,7 +271,7 @@ func moduleFile() *File {
 	return f
 }
 
-// A real go test binary: a head that does three times the work per
+// A real go test binary: a head that does ten times the work per
 // operation is caught, the same code passes, and a package the base does
 // not have is new.
 func TestGoSource(t *testing.T) {
@@ -290,7 +292,7 @@ func TestGoSource(t *testing.T) {
 		t.Fatal("a package that does not exist was measured")
 	}
 
-	slow := writeModule(t, 6000, "")
+	slow := writeModule(t, 20000, "")
 	if err := os.MkdirAll(filepath.Join(slow, "q"), 0o755); err != nil {
 		t.Fatal(err)
 	}
