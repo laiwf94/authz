@@ -322,7 +322,7 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	add(a.adminAddr != b.adminAddr, "admin_addr")
 	add(a.adminToken != b.adminToken, "admin_token")
 	add(!reflect.DeepEqual(ga.Upstreams, gb.Upstreams), "config.upstreams")
-	add(ga.Approvals != gb.Approvals, "config.approvals")
+	add(!reflect.DeepEqual(ga.Approvals, gb.Approvals), "config.approvals")
 	add(a.policyPath != b.policyPath, "policy")
 	add(a.auditPath != b.auditPath, "audit_log")
 	out = append(out, part.AuditRotationChanges(a.auditRot, b.auditRot)...)

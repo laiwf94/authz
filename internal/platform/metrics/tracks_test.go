@@ -70,6 +70,11 @@ func registerTracks(r *Registry) {
 	// toolgate: internal/agents/gateway and internal/agents/httpx, whose
 	// prefix is "toolgate" for the gateway and "mcpfake" for the fake server.
 	r.Gauge("toolgate_approvals_pending", "Approval requests awaiting a decision.", func() float64 { return 1 })
+	r.Gauge("toolgate_approval_notifications_queued", "Approval webhook events waiting for delivery.", func() float64 { return 0 })
+	for _, res := range []string{"delivered", "retried"} {
+		r.Counter("toolgate_approval_notifications_total", `webhook="0",result="`+res+`"`,
+			"Approval webhook deliveries by result: delivered, failed, dropped, retried.").Inc()
+	}
 	r.Gauge("toolgate_tools_quarantined", "Tools whose definition changed and awaits review.", func() float64 { return 0 })
 	r.Gauge("toolgate_sessions_open", "Open legacy MCP sessions.", func() float64 { return 2 })
 	r.Gauge("toolgate_audit_records", "Records in the audit log.", func() float64 { return 128 })

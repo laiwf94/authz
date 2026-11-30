@@ -87,6 +87,8 @@ type ApprovalConfig struct {
 	WaitSeconds        int `json:"wait_seconds"`          // how long a call waits for a decision before returning "pending"
 	PendingTTLSeconds  int `json:"pending_ttl_seconds"`   // how long a request stays open
 	MaxGrantTTLSeconds int `json:"max_grant_ttl_seconds"` // longest an approval stays usable
+	// Webhooks receive signed approval events (webhooks.go).
+	Webhooks []WebhookConfig `json:"webhooks"`
 }
 
 // Config is the gateway configuration file.
@@ -228,6 +230,9 @@ func ParseConfig(src []byte, getenv func(string) string) (*Config, error) {
 	}
 	if a.PendingTTLSeconds < 0 || a.PendingTTLSeconds > 86400 || a.MaxGrantTTLSeconds < 0 || a.MaxGrantTTLSeconds > 86400 {
 		return nil, errors.New("config: approval TTLs must be from 0 to 86400 seconds")
+	}
+	if err := checkWebhooks(a.Webhooks, getenv); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	if len(c.Upstreams) == 0 {
 		return nil, errors.New("config: at least one upstream is required")

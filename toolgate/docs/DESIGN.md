@@ -396,6 +396,28 @@ refused with HTTP 503 and `-31004` (`status: unavailable`), a decision fails,
 and a call whose grant cannot be marked used does not run. Without a state
 directory everything is in memory and a restart starts empty.
 
+Approval events go out as signed webhooks (`internal/agents/approval/notify.go`),
+so an approver hears about a request without polling the admin API. Each
+opened request, partial approval, approval and denial is an event with its own
+id, posted as JSON with the Standard Webhooks headers `webhook-id`,
+`webhook-timestamp` and `webhook-signature` (`v1,` and the base64 HMAC-SHA256
+of `id.timestamp.body`). A receiver checks the signature over the raw body and
+refuses a timestamp more than five minutes off, so a delivery cannot be
+altered or replayed later; during a secret rotation each delivery carries a
+signature under the old and the new secret. Events wait in a bounded queue
+per webhook (256) and one worker delivers them in order. A network error,
+timeout, 408, 425, 429 or 5xx is retried, with the same event id, up to eight
+times, waiting a jittered exponential backoff from one second to a minute
+(longer if `Retry-After` asks, up to that minute); any other status ends the
+delivery. Redirects are not followed, since the signed body would then reach a
+place nobody configured. Every connection passes the egress guard, after name
+resolution, so a webhook URL cannot reach loopback, the metadata address or
+the private network unless `private_networks` allows the range. A tool call
+or a decision never waits for a webhook: an event that finds the queue full is
+dropped and counted, and the decision itself is in the approval log and the
+audit log either way. On shutdown the gateway delivers what is queued for up
+to five seconds.
+
 ## Pinning tool definitions
 
 A tool's definition is everything the model reads about it: name, title,

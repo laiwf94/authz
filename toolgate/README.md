@@ -273,6 +273,34 @@ approval is an `approval_decided` record, `partially_approved` until the
 last. With only named `users`, there must be at least as many of them as
 the approvals required. It is 1 to 16; without it a call needs one.
 
+Approval events can be sent to webhooks, signed, so approvers hear about a
+request in chat or a pager instead of polling. `approvals.webhooks` takes up
+to eight:
+
+```json
+"approvals": {"wait_seconds": 0, "webhooks": [
+  {"url": "https://hooks.example.com/toolgate", "secret_env": "TOOLGATE_WEBHOOK_SECRET",
+   "events": ["approval.requested", "approval.approved", "approval.denied"],
+   "include_arguments": false}]}
+```
+
+The event types are `approval.requested`, `approval.partially_approved`,
+`approval.approved` and `approval.denied`; without `events` a webhook gets
+all of them. Each is POSTed as
+`{"id": "evt_...", "type": ..., "occurred_at": ..., "actor": "<administrator>", "approval": {<the request>}}`;
+the request's `arguments` are sent only with `include_arguments`, and its
+`arguments_sha256` always. Deliveries carry the Standard Webhooks headers
+`webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256
+of "<id>.<timestamp>.<raw body>">` under the secret in `secret_env` (at least
+32 bytes); `approval.Verify` checks one in Go. To rotate, set
+`previous_secret_env` to the old secret's variable: each delivery is then
+signed with both. Failed deliveries are retried with backoff and the same
+`webhook-id`, redirects are never followed, and the URL must be https and, as
+for JWKS, reach a public address unless `private_networks` lists its range
+(`ca_file` replaces the trusted CAs). `toolgate_approval_notifications_total{webhook,result}`
+counts deliveries (`delivered`, `retried`, `failed`, `dropped` when the queue
+of 256 is full), and `toolgate_approval_notifications_queued` shows the queue.
+
 Calls are rate limited with token buckets (GCRA) per agent and per agent and
 tool, a daily quota per agent, and a concurrency limit per upstream. Refusals
 are HTTP 429 with `Retry-After` (200 with `Retry-After` for clients in a 2025
@@ -731,7 +759,7 @@ internal/agents/schema         the argument-constraint schema subset
 internal/agents/identity       static keys and signed tokens
 internal/agents/ratelimit      daily quotas, upstream concurrency, the platform buckets
 internal/platform/ratelimit    the platform's GCRA limiter (shared)
-internal/agents/approval       human approval requests and single-use grants
+internal/agents/approval       human approval requests, single-use grants and signed webhooks
 internal/agents/pins           tool definition pinning and quarantine
 internal/agents/guard          output refusal, redaction, truncation and audit previews
 internal/platform/audit        the platform's hash-chained audit log (shared)

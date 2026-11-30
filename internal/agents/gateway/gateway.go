@@ -107,6 +107,7 @@ type Gateway struct {
 	quota     *ratelimit.Quota
 	ruleQuota *platformlimit.Daily // daily limits of tool rules
 	approvals *approval.Store
+	notifiers []*approval.Notifier // approval webhooks
 	ups       map[string]*upstream
 	upNames   []string
 	server    *mcp.Server
@@ -219,13 +220,22 @@ func New(opt Options) (*Gateway, error) {
 	g.m.Gauge("toolgate_tools_quarantined", "Tools whose definition changed and awaits review.", func() float64 { return float64(opt.Pins.QuarantinedCount()) })
 	g.m.Gauge("toolgate_sessions_open", "Open legacy MCP sessions.", func() float64 { return float64(g.server.SessionCount()) })
 	g.m.Gauge("toolgate_audit_records", "Records in the audit log.", func() float64 { n, _ := opt.Audit.Head(); return float64(n) })
+	if err := g.startWebhooks(); err != nil {
+		_ = g.stopWebhooks()
+		_ = g.approvals.Close()
+		return nil, err
+	}
 	g.collectRuleLimits()
 	opt.Policy.SetOnReload(g.policyReloaded)
 	return g, nil
 }
 
-// Close closes the approval log. The gateway must not serve calls after it.
-func (g *Gateway) Close() error { return g.approvals.Close() }
+// Close delivers the approval events still queued, for up to five
+// seconds, and closes the approval log. The gateway must not serve calls
+// after it.
+func (g *Gateway) Close() error {
+	return errors.Join(g.stopWebhooks(), g.approvals.Close())
+}
 
 // Handler returns the agent-facing HTTP handler (/mcp and /healthz).
 func (g *Gateway) Handler() http.Handler {
@@ -828,6 +838,7 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 			data["approvals_required"] = req.ApprovalsRequired
 		}
 		_ = g.audit(ctx, "approval_requested", data)
+		g.notify(approval.EventRequested, req, "")
 	}
 	if out == approval.OutcomeOpened || out == approval.OutcomePending {
 		if wait := time.Duration(g.cfg.Approvals.WaitSeconds) * time.Second; wait > 0 {

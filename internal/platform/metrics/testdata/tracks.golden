@@ -28,6 +28,10 @@ mcpfake_http_requests_total{server="mcpfake",route="/mcp",code="200"} 1
 # HELP toolgate_admin_refusals_total Admin API requests refused for a missing role.
 # TYPE toolgate_admin_refusals_total counter
 toolgate_admin_refusals_total{route="/admin/approvals/{id}/approve"} 1
+# HELP toolgate_approval_notifications_total Approval webhook deliveries by result: delivered, failed, dropped, retried.
+# TYPE toolgate_approval_notifications_total counter
+toolgate_approval_notifications_total{webhook="0",result="delivered"} 1
+toolgate_approval_notifications_total{webhook="0",result="retried"} 1
 # HELP toolgate_audit_failures_total Audit records that could not be written.
 # TYPE toolgate_audit_failures_total counter
 toolgate_audit_failures_total 0
@@ -124,6 +128,9 @@ wicket_step_ups_total{reason="step_up_max_age"} 1
 # HELP grantd_head_revision Newest committed revision.
 # TYPE grantd_head_revision gauge
 grantd_head_revision 42
+# HELP toolgate_approval_notifications_queued Approval webhook events waiting for delivery.
+# TYPE toolgate_approval_notifications_queued gauge
+toolgate_approval_notifications_queued 0
 # HELP toolgate_approvals_pending Approval requests awaiting a decision.
 # TYPE toolgate_approvals_pending gauge
 toolgate_approvals_pending 1

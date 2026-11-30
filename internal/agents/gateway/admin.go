@@ -184,6 +184,9 @@ func (g *Gateway) decide(approve bool) func(http.ResponseWriter, *http.Request) 
 		default:
 			decision = "approved"
 		}
+		// The decision stands whether or not it is audited, so it is
+		// announced either way.
+		g.notify(approval.DecisionEvent(req), req, p.id)
 		if err := g.audit(r.Context(), "approval_decided", decidedRecord(req, decision, p)); err != nil {
 			return err
 		}
