@@ -1,0 +1,20 @@
+{
+ "command": [
+  "docker",
+  "run",
+  "--rm",
+  "-p",
+  "18443:8443",
+  "authzed/spicedb:v1.57.1",
+  "serve",
+  "--grpc-preshared-key",
+  "it's a key"
+ ],
+ "url": "http://127.0.0.1:18443/healthz",
+ "runs_ns": [
+  410000000
+ ],
+ "min_ns": 410000000,
+ "median_ns": 410000000,
+ "max_ns": 410000000
+}

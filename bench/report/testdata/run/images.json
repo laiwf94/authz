@@ -1,0 +1,34 @@
+[
+ {
+  "reference": "localhost:5000/authz:bench",
+  "manifest_digest": "sha256:aa11",
+  "media_type": "application/vnd.oci.image.manifest.v1+json",
+  "platform": "linux/amd64",
+  "config_bytes": 1200,
+  "layer_bytes": [
+   5680000
+  ],
+  "compressed_bytes": 5681200
+ },
+ {
+  "reference": "authzed/spicedb:v1.57.1@sha256:9ea6",
+  "index_digest": "sha256:9ea6",
+  "manifest_digest": "sha256:bb22",
+  "media_type": "",
+  "platform": "linux/amd64",
+  "config_bytes": 4000,
+  "layer_bytes": [
+   31396000
+  ],
+  "compressed_bytes": 31400000
+ },
+ {
+  "reference": "openfga/openfga:v1.23.0",
+  "manifest_digest": "sha256:cc33",
+  "media_type": "",
+  "platform": "linux/amd64",
+  "config_bytes": 0,
+  "layer_bytes": null,
+  "compressed_bytes": 28000000
+ }
+]

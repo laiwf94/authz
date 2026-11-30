@@ -1,0 +1,158 @@
+{
+ "title": "authz against SpiceDB and OpenFGA, and authz mcp in front of an MCP upstream",
+ "date": "2026-12-01",
+ "commit": "0123abc",
+ "hardware": {
+  "machine": "GitHub ubuntu-latest",
+  "cpu": "AMD EPYC 7763",
+  "vcpus": 4,
+  "memory": "16 GB",
+  "os": "Ubuntu 24.04",
+  "kernel": "6.8",
+  "docker": "29.9.3",
+  "cgroup": "v2",
+  "go": "go1.27.4"
+ },
+ "limits": {
+  "cpus": 2,
+  "memory": "2 GB"
+ },
+ "dataset": {
+  "size": "1m",
+  "seed": 1,
+  "relationships": 999999,
+  "users": 23466
+ },
+ "setup": [
+  "docker compose -f bench/products/compose.yaml --profile authz --profile spicedb --profile openfga up -d",
+  "./authzdata load -size 1m -api http://127.0.0.1:18080 -schema"
+ ],
+ "images": "images.json",
+ "scenarios": [
+  {
+   "key": "check",
+   "title": "Permission checks",
+   "about": "Checks and bulk checks | over the document-sharing graph.",
+   "op": "check",
+   "slo_p99_ms": 10,
+   "products": [
+    {
+     "name": "authz",
+     "version": "0123abc",
+     "image": "localhost:5000/authz:bench",
+     "load": "check/authz.json",
+     "sweep": [
+      "check/authz-1000.json",
+      "check/authz-2000.json"
+     ],
+     "memory_idle": "check/authz-idle.json",
+     "memory_load": "check/authz-load.json",
+     "cold_start": "check/authz-cold.json"
+    },
+    {
+     "name": "SpiceDB",
+     "version": "v1.57.1",
+     "image": "authzed/spicedb:v1.57.1@sha256:9ea6",
+     "cpus": 4,
+     "load": "check/spicedb.json",
+     "sweep": [
+      "check/spicedb-1000.json"
+     ],
+     "memory_idle": "check/spicedb-idle.json",
+     "cold_start": "check/spicedb-cold.json"
+    },
+    {
+     "name": "OpenFGA",
+     "version": "v1.23.0",
+     "image": "openfga/openfga:v1.23.0",
+     "load": "check/openfga.json"
+    }
+   ]
+  },
+  {
+   "key": "mcp",
+   "title": "MCP tool calls",
+   "about": "",
+   "op": "mcp_call",
+   "baseline": "upstream alone",
+   "products": [
+    {
+     "name": "upstream alone",
+     "version": "0123abc",
+     "load": "mcp/fake.json"
+    },
+    {
+     "name": "authz",
+     "version": "0123abc",
+     "image": "localhost:5000/authz:bench",
+     "load": "mcp/authz.json"
+    }
+   ]
+  }
+ ],
+ "targets": [
+  {
+   "name": "check p99",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "p99",
+   "max": 5
+  },
+  {
+   "name": "check p50",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "p50",
+   "max": 1
+  },
+  {
+   "name": "MCP added p99",
+   "scenario": "mcp",
+   "product": "authz",
+   "metric": "added_p99",
+   "max": 1
+  },
+  {
+   "name": "MCP added p50",
+   "scenario": "mcp",
+   "product": "authz",
+   "metric": "added_p50",
+   "max": 1
+  },
+  {
+   "name": "check throughput",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "throughput_per_vcpu",
+   "min": 400
+  },
+  {
+   "name": "idle memory",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "memory_idle",
+   "max": 30
+  },
+  {
+   "name": "memory under load",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "memory_load",
+   "max": 30
+  },
+  {
+   "name": "cold start",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "cold_start",
+   "max": 100
+  },
+  {
+   "name": "image",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "image",
+   "max": 25
+  }
+ ]
+}

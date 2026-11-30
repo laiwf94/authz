@@ -17,6 +17,7 @@ report.
 | `hdr` | High dynamic range latency histogram (standard library only) |
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
 | `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression |
+| `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
 | `image-baseline.json` | Image size baseline for the CI image gate (week 1) |
 
@@ -337,3 +338,57 @@ given `-any-runner`.
 
 The exit status is 0 when no metric fails, 1 when one does, and 2 when a
 tree does not build or a run cannot be made.
+
+## The report
+
+`authzreport` writes BENCHMARKS.md and its charts from the result files
+of one run, and nothing else: every number in the report is read from a
+file authzbench or authzcollect wrote, so the report cannot say more than
+was measured.
+
+```
+go run ./bench/cmd/authzreport -run bench/results/run.json -o BENCHMARKS.md -charts bench/results/charts
+go run ./bench/cmd/authzreport -run bench/results/run.json -check   # fails if BENCHMARKS.md or a chart is stale
+```
+
+**The manifest**, `run.json`, describes the run and names its files
+(paths relative to the manifest):
+
+| Field | What it holds |
+| --- | --- |
+| `title`, `date`, `commit` | What was compared, the day, and the authz commit measured |
+| `hardware` | `machine`, `cpu`, `vcpus`, `memory`, `os`, `kernel`, `cgroup`, `docker`, `go` |
+| `limits` | The `cpus` and `memory` each product's containers got (compose.yaml's `BENCH_CPUS`, `BENCH_MEMORY`) |
+| `dataset` | The `authzdata` `size` and `seed`, and its `relationships` and `users` |
+| `setup` | The commands that brought the products up and loaded the dataset, printed in the method section |
+| `images` | `authzcollect image` output for every product's image |
+| `scenarios` | One per path compared: `key` (names its charts), `title`, `about`, the headline `op`, the throughput SLO `slo_p99_ms`, an optional `baseline` product for added latency, and `products` |
+| `scenarios[].products[]` | `name`, `version`, `image` (a reference in the images file), `cpus` (if not the limit), `load` (authzbench at the rate every product got), `sweep` (authzbench at rising rates), `memory_idle`, `memory_load`, `cold_start` |
+| `targets` | Roadmap goals: `name`, `scenario`, `product`, a `metric` (`p50`, `p99`, `added_p50`, `added_p99`, `throughput_per_vcpu`, `memory_idle`, `memory_load`, `cold_start`, `image`) and a `max` (ms or MB) or `min` (requests/s per vCPU) |
+
+**What it publishes.** For each scenario, a table of every product's
+p50 and p99 of the headline operation, added p50 and p99 over the
+baseline, throughput per vCPU, idle memory, memory under load, cold start
+and image size, and a table of every operation with its service time.
+Throughput per vCPU is the highest achieved rate among the product's
+sweep runs that passed with the headline p99 within the SLO, divided by
+its CPUs; a sweep with no such run says so. Idle memory is the median of
+`memory.current`, memory under load the largest reading. A load run that
+did not pass is refused, since its latencies do not measure the product.
+Targets are checked and marked met or not met.
+
+**The charts** are SVG written with the standard library: p50 and p99
+bars, latency by percentile drawn from the histograms in the result
+files (log scale to 99.99%, as far as the run's count supports), throughput
+per vCPU, memory, cold start and image size. They carry no script and no
+external reference, and a style sheet with a dark variant keeps them
+legible on a light or a dark page.
+
+**The method section** is written from the files too: the hardware and
+limits, every product's version and image digest, how each kind of number
+is measured, the setup commands, and the exact authzbench and authzcollect
+command lines each result file records (keys come from the environment
+and never appear). The output depends on the files alone, byte for byte,
+so `-check` holds a committed BENCHMARKS.md to its results.
+`bench/report/testdata` has a complete example run and the report it
+gives.
