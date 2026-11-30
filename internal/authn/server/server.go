@@ -99,6 +99,7 @@ type Server struct {
 	replay   *saml.ReplayCache // assertion IDs, shared across reloads
 	used     *saml.ReplayCache // consumed login states
 	jtis     *saml.ReplayCache // back-channel logout token IDs, per provider
+	dpopSeen *dpopReplay       // DPoP proofs accepted, across apps and reloads
 	limiter  *rateLimiter
 	admin    [sha256.Size]byte
 	reloadMu sync.Mutex
@@ -145,7 +146,7 @@ func New(opts Options) (*Server, error) {
 	}
 	s := &Server{opts: opts, sessions: opts.Sessions, keys: opts.Keys, log: opts.Logger,
 		m: opts.Metrics, now: opts.Now, replay: saml.NewReplayCache(0, opts.Now), used: saml.NewReplayCache(0, opts.Now),
-		jtis:    saml.NewReplayCache(0, opts.Now),
+		jtis: saml.NewReplayCache(0, opts.Now), dpopSeen: newDPoPReplay(DefaultDPoPReplayEntries),
 		limiter: newRateLimiter(opts.LoginRate, opts.Now), tokens: map[string]cachedToken{}}
 	s.auditLog.Store(opts.Audit)
 	if opts.AdminToken != "" {

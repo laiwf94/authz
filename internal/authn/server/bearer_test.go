@@ -346,7 +346,8 @@ func TestBearerSessionsUnchanged(t *testing.T) {
 	anon := h.browser()
 	resp := anon.auth("/reports", nil)
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get(HeaderRedirect) == "" ||
-		!slices.Equal(resp.Header.Values("WWW-Authenticate"), []string{`Cookie realm="wicket"`, `Bearer realm="wicket"`}) {
+		!slices.Equal(resp.Header.Values("WWW-Authenticate"), []string{`Cookie realm="wicket"`, `Bearer realm="wicket"`,
+			`DPoP realm="wicket", algs="RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512 EdDSA"`}) {
 		t.Fatalf("anonymous: %d %v", resp.StatusCode, resp.Header)
 	}
 	alice := h.browser()

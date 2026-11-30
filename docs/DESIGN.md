@@ -663,10 +663,12 @@ RFC 6750 `b64token`, or it is refused as `bearer_request_invalid`. The
 token's unverified `iss` picks the app's OpenID Connect provider with that
 issuer (the first listed when two share one; `access_token_unknown_issuer`
 when none does), whose `VerifyAccessToken` then checks everything,
-`iss` included. A token with `cnf` is refused as
-`access_token_sender_constrained` until its DPoP proof or client
-certificate can be checked: presented as a plain bearer token it may be a
-stolen one (RFC 9449 section 7.1).
+`iss` included. A token with `cnf` presented as a plain bearer token is
+refused as `access_token_sender_constrained`: without the DPoP proof or
+the client certificate it is bound to, it may be a stolen one (RFC 9449
+section 7.2). A DPoP-bound token comes as a DPoP credential instead (see
+DPoP below); a certificate-bound one is refused the same way until the
+mTLS check lands.
 
 A verified token is decided by `decide`, the function sessions go
 through, with the token's identity and its `auth_time` and `acr` for
@@ -682,7 +684,9 @@ scopes; a sign-in too old or too weak is a 401
 other refusal is a plain 403. A token caller is never redirected, even with
 `?redirect=1`. A JWKS or discovery outage is a 503 without a challenge, so
 a client retries instead of discarding its token. A request with no
-credentials on such an app gets both challenges, `Cookie` and `Bearer`.
+credentials on such an app gets three challenges: `Cookie`, `Bearer`, and
+`DPoP` with the proof algorithms the app accepts (only `Cookie` and `DPoP`
+with `bearer.dpop.required`).
 
 On success the proxy gets the identity headers a session's user gets and
 an `X-Auth-Token` with `client_id` and `scope` instead of `sid`, valid for
@@ -746,6 +750,84 @@ credentials), or an answer that cannot be read. Forward-auth answers 503,
 like a JWKS outage. Failures are never cached. Tokens checked this way are
 counted in `wicket_bearer_introspections_total{source}`, where `source` is
 `provider` or `cache`.
+
+**DPoP.** A DPoP-bound token (RFC 9449) is useless without the client's
+private key: each request carries a proof, a JWT the client signs for
+that one request, and the token's `cnf.jkt` names the key that must sign
+it. Every app with `bearer.audiences` takes them, as `Authorization: DPoP
+<token>` with exactly one `DPoP` header holding the proof
+([internal/authn/server/dpop.go](../internal/authn/server/dpop.go)). The
+token is verified as a Bearer token is, by its provider's keys or by
+introspection, which may also return a `cnf`. Then
+`jose.VerifyDPoPProof`
+([internal/platform/jose/dpop.go](../internal/platform/jose/dpop.go))
+runs the checks of section 4.3 in order:
+
+- `typ` is `dpop+jwt`, so an access token or ID token is not taken for a
+  proof.
+- `alg` is one of `bearer.dpop.algorithms`, which default to every
+  asymmetric algorithm jose verifies. `none` and HMAC are never accepted.
+- The `jwk` header is a public signing key (a private one, a symmetric
+  one, an RSA key under 2048 bits or a point off the curve is
+  `dpop_bad_key`), and it verifies the signature.
+- `jti`, `htm`, `htu` and `iat` are all present.
+- `htm` is the original request's method, from `X-Forwarded-Method` or
+  `X-Original-Method`. `htu` is its URL without query and fragment,
+  compared after RFC 3986 normalization (scheme and host case, default
+  port, percent-encoding case and unreserved characters).
+- `iat` is no more than `bearer.dpop.max_age` (a minute by default) in the
+  past, and not in the future, each with the configured clock skew.
+- `ath` is the SHA-256 of the token the proof came with, so a proof cannot
+  be moved to another token.
+- On an app with `bearer.dpop.nonce`, `nonce` is one the gateway gave out
+  (see below).
+
+Then the proof's RFC 7638 thumbprint must be the token's `cnf.jkt`, or the
+request is refused as `dpop_key_mismatch`: a stolen token sent with the
+thief's own proof. Last, the proof's `jti` is claimed in a replay cache
+keyed by the hash of the thumbprint and `jti`. A proof seen before is
+`dpop_replay`. Each proof is kept until it would be refused as stale
+anyway, so the cache holds a `max_age` of traffic. Only a request that
+passed every other check takes a place, so a flood of bad proofs costs no
+memory. The cache belongs to the server, so it survives reloads, and it
+holds at most 200,000 proofs, about 3,300 DPoP requests a second at the
+default `max_age`, at roughly 80 bytes each. When it is full of live
+proofs, a new proof is answered 503 as `dpop_replay_cache_full` rather
+than accepted unremembered. A full cache is swept at most once a second,
+and any cache every 30 seconds, so its memory follows the live proofs.
+Replicas do not share the cache. With several gateways, a replay to
+another replica within `max_age` gets through unless `bearer.dpop.nonce`
+is set, which shortens the window to the nonce's.
+
+A proof refusal is a 401 with `DPoP realm="wicket",
+error="invalid_dpop_proof"`, the reason in `error_description` and the
+accepted `algs` (section 7.1). A token refusal, including an unbound token
+sent as DPoP (`access_token_not_dpop_bound`), is `invalid_token` in the
+same scheme. Scope and step-up refusals of a DPoP token are its
+`insufficient_scope` and `insufficient_user_authentication` in the DPoP
+scheme. A DPoP header next to an unbound Bearer token is ignored.
+
+**DPoP nonces.** With `bearer.dpop.nonce`, every proof must carry a nonce
+from the gateway (section 9), so a proof made ahead of time is refused. A
+proof without one, or with one the gateway does not accept, gets a 401
+`error="use_dpop_nonce"` and a fresh nonce in the `DPoP-Nonce` header;
+the client signs a new proof with it and retries. A nonce is the time it
+was issued, sealed with the gateway's cookie keys for its own purpose. It
+holds no state, is accepted by every gateway that shares the keys, and is
+valid for `bearer.dpop.nonce_lifetime` (5 minutes by default). The proxy
+must pass the `DPoP` request header to forward-auth, and the `DPoP-Nonce`
+response header of a 401 back to the client.
+
+**DPoP only.** `bearer.dpop.required` refuses every token that is not
+DPoP-bound, sent as Bearer or as DPoP, as `access_token_dpop_required` or
+`access_token_not_dpop_bound`, and answers every token caller in the DPoP
+scheme. Explain verifies an `access_token` as a Bearer credential, since
+a proof is for one request only. On an app with `bearer.dpop.required`
+it says the token would be refused as `access_token_dpop_required`, as
+forward-auth would. On ES256 the proof check costs about 80 µs, much of
+it the signature (`BenchmarkVerifyDPoPProofES256`). A whole DPoP request,
+token and proof and replay cache, costs about 130 µs
+(`BenchmarkForwardDPoP`).
 
 ### Key rings in the gateway
 

@@ -215,11 +215,63 @@ type App struct {
 // valid for longer (exp - iat; default 24h). Introspect names one of the
 // app's OpenID Connect providers that is asked (RFC 7662) about every
 // token that is not an RFC 9068 JWT: opaque tokens, and JWTs of another
-// type.
+// type. DPoP tunes how DPoP-bound tokens (RFC 9449) are checked.
 type Bearer struct {
 	Audiences   []string `json:"audiences"`
 	MaxLifetime Duration `json:"max_lifetime"`
 	Introspect  string   `json:"introspect"`
+	DPoP        DPoP     `json:"dpop"`
+}
+
+// DPoP says how an app checks DPoP proofs (RFC 9449). Every app that
+// takes tokens takes DPoP-bound ones, sent as Authorization: DPoP with a
+// DPoP proof header; these settings only tune that. Required refuses
+// tokens that are not DPoP-bound. Nonce makes every proof carry a nonce
+// the gateway gave out (section 9), valid for NonceLifetime (default 5m),
+// so a proof made in advance is refused. MaxAge is how long after its iat
+// a proof is accepted (default 1m). Algorithms are the proof algorithms
+// accepted (default every asymmetric one jose supports).
+type DPoP struct {
+	Required      bool     `json:"required"`
+	Nonce         bool     `json:"nonce"`
+	NonceLifetime Duration `json:"nonce_lifetime"`
+	MaxAge        Duration `json:"max_age"`
+	Algorithms    []string `json:"algorithms"`
+}
+
+// Limits on DPoP settings.
+const (
+	MinDPoPMaxAge        = time.Second
+	MaxDPoPMaxAge        = 10 * time.Minute
+	MinDPoPNonceLifetime = 10 * time.Second
+	MaxDPoPNonceLifetime = time.Hour
+)
+
+// set says whether any DPoP setting is given.
+func (d DPoP) set() bool {
+	return d.Required || d.Nonce || d.NonceLifetime != 0 || d.MaxAge != 0 || d.Algorithms != nil
+}
+
+func (d DPoP) validate(path string, pc *Result) {
+	if v := time.Duration(d.MaxAge); v != 0 && (v < MinDPoPMaxAge || v > MaxDPoPMaxAge) {
+		pc.Errorf(path+".max_age", "must be between %s and %s: a proof is a one-request credential", MinDPoPMaxAge, MaxDPoPMaxAge)
+	}
+	if v := time.Duration(d.NonceLifetime); v != 0 && (v < MinDPoPNonceLifetime || v > MaxDPoPNonceLifetime) {
+		pc.Errorf(path+".nonce_lifetime", "must be between %s and %s", MinDPoPNonceLifetime, MaxDPoPNonceLifetime)
+	} else if v != 0 && !d.Nonce {
+		pc.Warnf(path+".nonce_lifetime", "has no effect without nonce")
+	}
+	if d.Algorithms != nil && len(d.Algorithms) == 0 {
+		pc.Errorf(path+".algorithms", "lists no algorithm, so no proof could be accepted; leave it out for the default")
+	}
+	for j, a := range d.Algorithms {
+		switch {
+		case !jose.IsSupported(a):
+			pc.Errorf(indexPath(path+".algorithms", j), "algorithm %q is not allowed (use one of %s)", a, strings.Join(jose.SupportedAlgorithms, ", "))
+		case slices.Index(d.Algorithms, a) < j:
+			pc.Warnf(indexPath(path+".algorithms", j), "algorithm %q is listed twice", a)
+		}
+	}
 }
 
 // Enabled says the app accepts access tokens.
@@ -602,9 +654,13 @@ func validateBearer(pc *Result, path string, a *App, providers map[string]int, a
 				pc.Errorf(bp+".introspect", "provider %q has client_auth none; introspection needs the client's credentials", b.Introspect)
 			}
 		}
+		b.DPoP.validate(bp+".dpop", pc)
 	} else {
 		if b.MaxLifetime != 0 {
 			pc.Warnf(bp+".max_lifetime", "has no effect without bearer.audiences")
+		}
+		if b.DPoP.set() {
+			pc.Warnf(bp+".dpop", "has no effect without bearer.audiences")
 		}
 		if b.Introspect != "" {
 			pc.Warnf(bp+".introspect", "has no effect without bearer.audiences")

@@ -23,6 +23,7 @@ TARGETS=(
   "./internal/platform/jose FuzzVerifyHMAC 20s"
   "./internal/platform/jose FuzzVerifyAccessToken 20s"
   "./internal/platform/jose FuzzParseIntrospection 20s"
+  "./internal/platform/jose FuzzVerifyDPoPProof 20s"
   "./internal/platform/seal FuzzOpen 20s"
   "./internal/authn/redirect FuzzValidate 20s"
   "./internal/authn/saml FuzzParseResponse 30s"

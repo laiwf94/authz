@@ -259,12 +259,12 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 	}
 	var refused *bearerAnswer
 	if accessToken != "" && q.bearer {
-		res := s.verifyBearer(r.Context(), a, accessToken, !isB64Token(accessToken))
+		res := s.verifyBearer(r.Context(), a, accessCred{token: accessToken, bad: !isB64Token(accessToken)}, proofRequest{})
 		if res.token != nil {
 			q = tokenRequester(res.token)
 			out.Identity = q.id
 		} else {
-			ans := refusedBearer(res)
+			ans := refusedBearer(a, res)
 			refused = &ans
 			out.Reason = res.reason
 		}
@@ -304,7 +304,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		out.Check = explainCheckOf(c)
 	}
 	if q.bearer {
-		ans := decidedBearer(a, &m, d)
+		ans := decidedBearer(a, &m, d, a.bearer != nil && a.bearer.dpop.required)
 		out.Status, out.Decision, out.Challenge = ans.status, ans.decision, ans.challenge
 		return out
 	}

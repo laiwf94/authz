@@ -57,6 +57,8 @@ type bearerApp struct {
 	// introspect, when set, is asked about every token that is not an
 	// RFC 9068 JWT (bearer.introspect).
 	introspect *provider
+	// dpop is how DPoP proofs are checked (bearer.dpop).
+	dpop dpopSettings
 }
 
 // bearerCredential reads the request's Bearer credential. present is false
@@ -64,13 +66,19 @@ type bearerApp struct {
 // set when the header is present but not exactly one well-formed Bearer
 // credential.
 func bearerCredential(r *http.Request) (token string, present, bad bool) {
+	return schemeCredential(r, "Bearer")
+}
+
+// schemeCredential is bearerCredential for the Bearer or the DPoP scheme
+// (RFC 9449 section 7.1), whose credential has the same syntax.
+func schemeCredential(r *http.Request, want string) (token string, present, bad bool) {
 	vals := r.Header.Values("Authorization")
 	if len(vals) == 0 {
 		return "", false, false
 	}
 	isBearer := func(v string) bool {
 		scheme, _, _ := strings.Cut(v, " ")
-		return strings.EqualFold(scheme, "Bearer")
+		return strings.EqualFold(scheme, want)
 	}
 	if len(vals) > 1 {
 		for _, v := range vals {
@@ -122,11 +130,38 @@ type bearerResult struct {
 	// introspected is set when the provider was asked about the token;
 	// cached when its answer was reused.
 	introspected, cached bool
+	// dpop says the answer is in the DPoP scheme: the token came as a
+	// DPoP credential, or the app takes DPoP-bound tokens only.
+	dpop bool
 }
 
-// verifyBearer checks a Bearer credential for an app. It changes nothing:
-// the caller counts and logs the result.
-func (s *Server) verifyBearer(ctx context.Context, a *app, raw string, bad bool) bearerResult {
+// verifyBearer checks a Bearer or DPoP credential for an app, a DPoP one
+// with its proof for request rq. It changes nothing but the DPoP replay
+// cache: the caller counts and logs the result.
+func (s *Server) verifyBearer(ctx context.Context, a *app, c accessCred, rq proofRequest) bearerResult {
+	res := s.verifyToken(ctx, a, c.token, c.bad)
+	res.dpop = c.dpop || a.bearer.dpop.required
+	if res.token == nil {
+		return res
+	}
+	cnf := res.token.Claims.Confirmation
+	reason := ""
+	switch {
+	case c.dpop:
+		reason = s.checkDPoP(a, c, cnf, rq)
+	case cnf != nil:
+		reason = ReasonBearerBound
+	case a.bearer.dpop.required:
+		reason = ReasonBearerDPoPRequired
+	}
+	if reason != "" {
+		res.token, res.reason, res.outage = nil, reason, reason == ReasonDPoPReplayFull
+	}
+	return res
+}
+
+// verifyToken checks the access token of a credential.
+func (s *Server) verifyToken(ctx context.Context, a *app, raw string, bad bool) bearerResult {
 	if bad {
 		return bearerResult{reason: ReasonBearerRequest}
 	}
@@ -167,9 +202,6 @@ func checkedBearer(p *provider, at *oidc.AccessToken, err error) bearerResult {
 		res.outage = res.reason == oidc.ReasonJWKS || res.reason == oidc.ReasonDiscovery || res.reason == oidc.ReasonIntrospection
 		return res
 	}
-	if at.Claims.Confirmation != nil {
-		return bearerResult{provider: p.id, reason: ReasonBearerBound}
-	}
 	return bearerResult{token: at, provider: p.id}
 }
 
@@ -181,7 +213,23 @@ func tokenRequester(at *oidc.AccessToken) requester {
 
 // bearerChallenge is the WWW-Authenticate value for a token caller.
 func bearerChallenge(code, desc, extra string) string {
-	c := `Bearer realm="wicket"`
+	return schemeChallenge("Bearer", code, desc, extra)
+}
+
+// tokenChallenge is the challenge for a token caller of app a, in the
+// DPoP scheme with the proof algorithms the app accepts when dpop is set.
+func tokenChallenge(a *app, dpop bool, code, desc, extra string) string {
+	if !dpop {
+		return bearerChallenge(code, desc, extra)
+	}
+	if extra != "" {
+		extra += ", "
+	}
+	return schemeChallenge("DPoP", code, desc, extra+a.bearer.dpop.algsParam)
+}
+
+func schemeChallenge(scheme, code, desc, extra string) string {
+	c := scheme + ` realm="wicket"`
 	if code != "" {
 		c += `, error="` + code + `"`
 	}
@@ -201,49 +249,65 @@ type bearerAnswer struct {
 	status    int
 	decision  string
 	challenge string
+	// nonce asks for a DPoP-Nonce header with a fresh nonce.
+	nonce bool
 }
 
 // refusedBearer answers a token that failed verification.
-func refusedBearer(res bearerResult) bearerAnswer {
+func refusedBearer(a *app, res bearerResult) bearerAnswer {
+	ch := func(code, desc string) string { return tokenChallenge(a, res.dpop, code, desc, "") }
 	switch {
 	case res.outage:
-		return bearerAnswer{http.StatusServiceUnavailable, "unavailable", ""}
+		return bearerAnswer{status: http.StatusServiceUnavailable, decision: "unavailable"}
 	case res.reason == ReasonBearerRequest:
-		return bearerAnswer{http.StatusUnauthorized, "unauthenticated",
-			bearerChallenge("invalid_request", "the Authorization header must hold one Bearer token", "")}
+		desc := "the Authorization header must hold one Bearer token"
+		if res.dpop {
+			desc = "the Authorization header must hold one DPoP token"
+		}
+		return bearerAnswer{status: http.StatusUnauthorized, decision: "unauthenticated", challenge: ch("invalid_request", desc)}
+	case jose.IsDPoPNonceReason(res.reason):
+		// RFC 9449 section 9: the client retries with the nonce in the
+		// DPoP-Nonce header.
+		return bearerAnswer{status: http.StatusUnauthorized, decision: "unauthenticated",
+			challenge: ch("use_dpop_nonce", "the DPoP proof must carry the nonce in the DPoP-Nonce header: "+res.reason), nonce: true}
+	case jose.IsDPoPReason(res.reason):
+		return bearerAnswer{status: http.StatusUnauthorized, decision: "unauthenticated",
+			challenge: ch("invalid_dpop_proof", "the DPoP proof was refused: "+res.reason)}
 	}
-	return bearerAnswer{http.StatusUnauthorized, "unauthenticated",
-		bearerChallenge("invalid_token", "the access token was refused: "+res.reason, "")}
+	return bearerAnswer{status: http.StatusUnauthorized, decision: "unauthenticated",
+		challenge: ch("invalid_token", "the access token was refused: "+res.reason)}
 }
 
-// decidedBearer answers a verified token the policy decided.
-func decidedBearer(a *app, m *policy.Match, d policy.Decision) bearerAnswer {
+// decidedBearer answers a verified token the policy decided, in the DPoP
+// scheme when dpop is set.
+func decidedBearer(a *app, m *policy.Match, d policy.Decision, dpop bool) bearerAnswer {
 	switch {
 	case d.Allowed:
-		return bearerAnswer{http.StatusOK, "allowed", ""}
+		return bearerAnswer{status: http.StatusOK, decision: "allowed"}
 	case policy.IsStepUp(d.Reason):
 		// RFC 9470: the client gets a new token from a fresher or stronger
 		// sign-in with these parameters.
-		return bearerAnswer{http.StatusUnauthorized, "step_up", bearerChallenge("insufficient_user_authentication",
-			"a more recent or stronger sign-in is required", d.StepUp.Challenge())}
+		return bearerAnswer{status: http.StatusUnauthorized, decision: "step_up", challenge: tokenChallenge(a, dpop,
+			"insufficient_user_authentication", "a more recent or stronger sign-in is required", d.StepUp.Challenge())}
 	case d.Reason == policy.CheckUnavailable:
-		return bearerAnswer{http.StatusServiceUnavailable, "unavailable", ""}
+		return bearerAnswer{status: http.StatusServiceUnavailable, decision: "unavailable"}
 	case d.Reason == policy.DeniedScope:
 		extra := ""
 		if sc := a.policy.RuleScopes(m); len(sc) > 0 {
 			extra = `scope="` + strings.Join(sc, " ") + `"`
 		}
-		return bearerAnswer{http.StatusForbidden, "forbidden", bearerChallenge("insufficient_scope",
-			"the access token lacks a scope this request needs", extra)}
+		return bearerAnswer{status: http.StatusForbidden, decision: "forbidden", challenge: tokenChallenge(a, dpop,
+			"insufficient_scope", "the access token lacks a scope this request needs", extra)}
 	}
-	return bearerAnswer{http.StatusForbidden, "forbidden", ""}
+	return bearerAnswer{status: http.StatusForbidden, decision: "forbidden"}
 }
 
-// forwardBearer is forwardAuth for a request with a Bearer credential on
-// an app that accepts tokens.
-func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, raw string, bad bool) {
+// forwardBearer is forwardAuth for a request with a Bearer or DPoP
+// credential on an app that accepts tokens.
+func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, c accessCred, rq proofRequest) {
 	ctx := r.Context()
-	res := s.verifyBearer(ctx, a, raw, bad)
+	res := s.verifyBearer(ctx, a, c, rq)
+	raw := c.token
 	result := res.reason
 	if result == "" {
 		result = ReasonBearerValid
@@ -269,7 +333,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		return
 	}
 	if res.token == nil {
-		ans := refusedBearer(res)
+		ans := refusedBearer(a, res)
 		s.decision(ans.decision)
 		attrs := []slog.Attr{slog.String("reason", res.reason), slog.String("app", a.id),
 			slog.String("request_id", requestIDFrom(ctx))}
@@ -281,7 +345,10 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		}
 		if ans.status == http.StatusServiceUnavailable {
 			msg := "access token keys unavailable"
-			if res.introspected {
+			switch {
+			case res.reason == ReasonDPoPReplayFull:
+				msg = "DPoP replay cache full"
+			case res.introspected:
 				msg = "access token introspection unavailable"
 			}
 			s.log.LogAttrs(ctx, slog.LevelError, msg, attrs...)
@@ -290,6 +357,9 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		}
 		s.log.LogAttrs(ctx, slog.LevelInfo, "access token refused", attrs...)
 		w.Header().Set("WWW-Authenticate", ans.challenge)
+		if ans.nonce {
+			w.Header().Set("DPoP-Nonce", s.newDPoPNonce())
+		}
 		writeError(w, r, ans.status, "unauthenticated", "the access token was refused")
 		return
 	}
@@ -300,7 +370,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		s.allowBearer(w, r, rt, a, raw, at)
 		return
 	}
-	ans := decidedBearer(a, m, d)
+	ans := decidedBearer(a, m, d, res.dpop)
 	s.decision(ans.decision)
 	id := &at.Identity
 	attrs := []slog.Attr{slog.String("reason", d.Reason), slog.String("app", a.id),

@@ -148,8 +148,8 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		return
 	}
 	if a.bearer != nil {
-		if raw, present, bad := bearerCredential(r); present {
-			s.forwardBearer(w, r, rt, a, &m, raw, bad)
+		if c, present := readAccessCredential(r); present {
+			s.forwardBearer(w, r, rt, a, &m, c, requestFor(r, orig))
 			return
 		}
 	}
@@ -182,8 +182,12 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		}
 		w.Header().Set("WWW-Authenticate", `Cookie realm="wicket"`)
 		if a.bearer != nil {
-			// An API client learns it may send a token instead.
-			w.Header().Add("WWW-Authenticate", bearerChallenge("", "", ""))
+			// An API client learns it may send a token instead, as a
+			// DPoP-bound one with a proof signed with these algorithms.
+			if !a.bearer.dpop.required {
+				w.Header().Add("WWW-Authenticate", bearerChallenge("", "", ""))
+			}
+			w.Header().Add("WWW-Authenticate", tokenChallenge(a, true, "", "", ""))
 		}
 		writeError(w, r, http.StatusUnauthorized, "unauthenticated", "sign in at the URL in the X-Auth-Redirect header")
 		return

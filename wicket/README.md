@@ -81,6 +81,24 @@ cached:
  "bearer": {"audiences": ["https://api.example.com"], "introspect": "corp"}}
 ```
 
+DPoP-bound tokens (RFC 9449) come as `Authorization: DPoP <token>` with a
+`DPoP` header holding the client's proof for this one request. The proof
+must be signed by the key the token's `cnf.jkt` names, for the request's
+method and URL (without the query), for this token (`ath`), and made
+within `bearer.dpop.max_age` (1m). Its `jti` is remembered until it would
+be stale, so it cannot be used twice. A refused proof gets a 401
+`invalid_dpop_proof` challenge naming the reason. `bearer.dpop.nonce`
+makes every proof carry a nonce the gateway handed out in a `DPoP-Nonce`
+header with a 401 `use_dpop_nonce` (valid for `nonce_lifetime`, 5m).
+`bearer.dpop.required` refuses tokens that are not DPoP-bound, and
+`bearer.dpop.algorithms` narrows the proof algorithms. The proxy must pass
+the `DPoP` header to forward-auth and `DPoP-Nonce` back on a 401:
+
+```json
+"bearer": {"audiences": ["https://api.example.com"],
+           "dpop": {"required": true, "nonce": true, "algorithms": ["ES256", "EdDSA"]}}
+```
+
 Each app lists the identity providers it accepts and who may use it (exact
 emails, email domains, groups, or anyone from those providers). Nothing is
 allowed by default. One config can mix providers of both kinds.

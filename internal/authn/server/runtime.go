@@ -115,8 +115,10 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 	for i, ac := range cfg.Apps {
 		a := &app{id: ac.ID, providers: ac.Providers, defaultURL: ac.DefaultURL, policy: pols[i]}
 		if ac.Bearer.Enabled() {
+			dp := ac.Bearer.DPoP
 			a.bearer = &bearerApp{opts: oidc.AccessOptions{Audiences: ac.Bearer.Audiences,
-				MaxLifetime: time.Duration(ac.Bearer.MaxLifetime)}, byIssuer: map[string]*provider{}}
+				MaxLifetime: time.Duration(ac.Bearer.MaxLifetime)}, byIssuer: map[string]*provider{},
+				dpop: newDPoPSettings(dp.Required, dp.Nonce, time.Duration(dp.NonceLifetime), time.Duration(dp.MaxAge), skew, dp.Algorithms)}
 			for _, pid := range ac.Providers {
 				if p := rt.providers[pid]; p != nil && p.oidc != nil {
 					if _, dup := a.bearer.byIssuer[p.oidc.Issuer()]; !dup {
