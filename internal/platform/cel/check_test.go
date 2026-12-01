@@ -34,7 +34,7 @@ func TestCheckTypes(t *testing.T) {
 		{"true", "bool"}, {"null", "null_type"},
 		{"i + 1", "int"}, {"u * 2u", "uint"}, {"d / 2.0", "double"}, {"i % 2", "int"},
 		{"u % 2u", "uint"}, {"-i", "int"}, {"-d", "double"}, {"!b", "bool"},
-		{"s + 'x'", "string"}, {"li + [1]", "list<int>"}, {"li + []", "list<dyn>"},
+		{"s + 'x'", "string"}, {"li + [1]", "list<int>"}, {"li + []", "list<dyn>"}, {"ls + x", "list<dyn>"}, {"x + ls", "list<dyn>"},
 		{"t + dur", "timestamp"}, {"dur + t", "timestamp"}, {"dur + dur", "duration"},
 		{"t - t", "duration"}, {"t - dur", "timestamp"}, {"dur - dur", "duration"},
 		{"i - 1", "int"}, {"u - 1u", "uint"}, {"d - 1.0", "double"},

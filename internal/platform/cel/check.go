@@ -430,7 +430,8 @@ func describeCall(n *Node, args []*Type) string {
 }
 
 // unify matches the argument type a against the parameter type p, binding
-// type parameters in b. Dyn matches anything; a parameter bound twice to
+// type parameters in b. Dyn matches anything, and binds the parameters of
+// a list or map type it matches to dyn; a parameter bound twice to
 // different types is bound to dyn when either is dyn, and fails otherwise.
 func unify(p, a *Type, b map[string]*Type) bool {
 	switch p.kind {
@@ -447,12 +448,15 @@ func unify(p, a *Type, b map[string]*Type) bool {
 		return true
 	case KindList:
 		if a.kind == KindDyn {
-			return true
+			// A dyn list may hold anything, so its element type
+			// parameter is bound to dyn: list<string> + dyn is a
+			// list<dyn>, not a list<string>.
+			return unify(p.elem, Dyn, b)
 		}
 		return a.kind == KindList && unify(p.elem, a.elem, b)
 	case KindMap:
 		if a.kind == KindDyn {
-			return true
+			return unify(p.key, Dyn, b) && unify(p.elem, Dyn, b)
 		}
 		return a.kind == KindMap && unify(p.key, a.key, b) && unify(p.elem, a.elem, b)
 	}
