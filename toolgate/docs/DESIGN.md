@@ -378,6 +378,26 @@ denial was accepted or count one person twice; `TestQuorumUnderConcurrency`
 races five approvers, a denier and four waiting calls hundreds of times
 under the race detector.
 
+Expiry races with all of it. Every deadline is read from the store's clock
+under the store's lock, and the clock only moves forward, so a decision or
+a use that succeeded must have started before the deadline it was held to.
+`TestExpiryRacesDecisionsAndUse` checks exactly that while two approvers, a
+denier, three callers using the grant and two waiters race a clock that
+runs past the request's pending TTL and the grant's TTL, starting anywhere
+in the request's life; afterwards the request is gone and the same call
+opens a new one. `TestBeginUnderConcurrency` opens one request for 32
+identical calls and never more than the per-agent and total limits for 64
+different ones. `TestConcurrentLogRestart` runs openers, deciders (denials,
+quorums, half-approved requests) and pairs of callers racing for each grant
+against `approvals.wal` while it compacts, restarts, and finds exactly what
+memory held: no grant used before the restart is usable after it, an
+unused one is usable once, and denials and partial approvals stand.
+Through the gateway, `TestApprovalRacesThroughTheGateway` races the admin
+API's approvals against a denial, the request lapsing and the grant
+lapsing while identical calls wait and race to use the grant, and checks
+the upstream's call count against the decisions accepted and the audit
+log against both.
+
 The administrator sees the exact canonical arguments
 (`GET /admin/approvals/{id}`) and approves with a TTL (capped by
 `max_grant_ttl_seconds`). Approvals use the admin token, a separate credential
