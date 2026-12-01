@@ -21,19 +21,20 @@ import (
 // Keycloak is the identity provider of the sign-in benchmark, set up
 // through its admin REST API: a realm holding the dataset's sign-in
 // population (datasets.User) with their groups, and a confidential OpenID
-// Connect client for oauth2-proxy whose tokens carry a groups claim, so
-// that the groups a provider asserts and the graph's relationships agree.
+// Connect client for oauth2-proxy and authz gateway whose tokens carry a
+// groups claim, so that the groups a provider asserts and the graph's
+// relationships agree.
 type Keycloak struct {
 	Client *http.Client
-	URL    string // base URL, such as http://127.0.0.1:18180
+	URL    string // base URL, such as https://127.0.0.1:18180
 	// AdminUser and AdminPassword sign in to the master realm's admin-cli
 	// client (the bootstrap admin of compose.yaml).
 	AdminUser, AdminPassword string
 	// Realm is the benchmark's realm (default "bench").
 	Realm string
 	// ClientID (default "bench-proxy") and ClientSecret are the client
-	// oauth2-proxy signs in with; RedirectURIs are the addresses a sign-in
-	// may return to.
+	// oauth2-proxy and authz gateway sign in with; RedirectURIs are the
+	// addresses a sign-in may return to.
 	ClientID, ClientSecret string
 	RedirectURIs           []string
 

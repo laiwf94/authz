@@ -5,7 +5,8 @@
 #   docker compose -f bench/products/compose.yaml --profile spicedb up -d
 #
 # Profiles: authz, spicedb, openfga (authorization), keycloak (Keycloak
-# with oauth2-proxy in front of it, for sign-ins and forward-auth),
+# with oauth2-proxy and authz gateway in front of it, for sign-ins and
+# forward-auth),
 # zitadel (sign-ins), mcp (authz mcp, agentgateway and Kong in front of
 # one MCP fake, for tool calls) and registry (a local registry that
 # authz's own image is measured from). Every
@@ -153,10 +154,13 @@ services:
 
   # Keycloak, the identity provider of the sign-in benchmark, on its own
   # PostgreSQL, from the optimized image keycloak/Dockerfile builds. Its
-  # issuer is the address the benchmark's browser uses (127.0.0.1:18180);
-  # services inside this network reach it as keycloak:8080, which the
-  # dynamic backchannel allows. 9000 is the management port (health and
-  # metrics), not the API.
+  # issuer is the address the benchmark's browser uses, over TLS
+  # (https://127.0.0.1:18180), with the certificate verify-identity.sh
+  # makes in tls/ (authz fakeidp gencert): an OpenID Connect relying party
+  # such as authz gateway insists on an https issuer. Services inside this
+  # network reach it as keycloak:8080, plain HTTP, which the dynamic
+  # backchannel allows. 9000 is the management port (health and metrics),
+  # kept on HTTP, not the API.
   keycloak-postgres:
     <<: *postgres
     profiles: [keycloak]
@@ -178,19 +182,24 @@ services:
       - --db-pool-min-size=20
       - --db-pool-initial-size=20
       - --db-pool-max-size=40
-      - --hostname=http://127.0.0.1:18180
+      - --hostname=https://127.0.0.1:18180
       - --hostname-backchannel-dynamic=true
+      - --https-certificate-file=/etc/bench-tls/tls.pem
+      - --https-certificate-key-file=/etc/bench-tls/tls-key.pem
       - --http-enabled=true
+      - --http-management-scheme=http
       - --proxy-headers=xforwarded
       - --log-level=warn
       - --log-console-output=json
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: bench-admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-bench-keycloak-admin-0123456789}
+    volumes:
+      - ./tls:/etc/bench-tls:ro
     depends_on:
       keycloak-postgres: {condition: service_healthy}
     ports:
-      - 127.0.0.1:18180:8080
+      - 127.0.0.1:18180:8443
       - 127.0.0.1:19000:9000
 
   # oauth2-proxy in front of an app, signing in through Keycloak: the
@@ -208,9 +217,9 @@ services:
       - --provider=keycloak-oidc
       - --client-id=bench-proxy
       - --client-secret=${KEYCLOAK_CLIENT_SECRET:-bench-keycloak-client-0123456789}
-      - --oidc-issuer-url=http://127.0.0.1:18180/realms/bench
+      - --oidc-issuer-url=https://127.0.0.1:18180/realms/bench
       - --skip-oidc-discovery=true
-      - --login-url=http://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth
+      - --login-url=https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth
       - --redeem-url=http://keycloak:8080/realms/bench/protocol/openid-connect/token
       - --oidc-jwks-url=http://keycloak:8080/realms/bench/protocol/openid-connect/certs
       - --redirect-url=http://127.0.0.1:14180/oauth2/callback
@@ -232,6 +241,49 @@ services:
       oauth2-proxy-redis: {condition: service_healthy}
     ports:
       - 127.0.0.1:14180:4180
+
+  # authz gateway, the forward-auth product the benchmark measures beside
+  # oauth2-proxy, signing in through the same Keycloak client. It runs in
+  # the host's network: it discovers Keycloak at its issuer,
+  # https://127.0.0.1:18180, which inside a container of its own would be
+  # the container itself (oauth2-proxy skips discovery and names
+  # keycloak:8080 instead, which the gateway does not offer). It serves
+  # forward-auth and its login on 127.0.0.1:14181, over TLS because its
+  # cookies are Secure and its public_url must be https, and the admin API
+  # (/readyz, metrics) on 127.0.0.1:14182. Sessions are kept in its
+  # append-only log on a volume, as in production; gateway/gateway.json
+  # holds the provider and the app, and README.md says why each setting
+  # is set.
+  authz-gateway:
+    <<: *limits
+    profiles: [keycloak]
+    build:
+      context: ../..
+    image: authz:bench
+    command: [gateway]
+    network_mode: host
+    environment:
+      WICKET_CONFIG: /etc/authz/gateway.json
+      WICKET_ADDR: 127.0.0.1:14181
+      WICKET_ADMIN_ADDR: 127.0.0.1:14182
+      WICKET_ADMIN_TOKEN: ${AUTHZ_GATEWAY_ADMIN_TOKEN:-bench-authz-gateway-admin-0123456789}
+      WICKET_COOKIE_KEYS: ${AUTHZ_GATEWAY_COOKIE_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      WICKET_SESSION_FILE: /data/sessions.log
+      WICKET_SIGNING_KEYS: /etc/bench-tls/upstream-signing.pem
+      WICKET_TLS_CERT: /etc/bench-tls/tls.pem
+      WICKET_TLS_KEY: /etc/bench-tls/tls-key.pem
+      # Every sign-in of the benchmark comes from one address; the default
+      # (30 a minute per address) is for browsers, not a load generator.
+      # This is the highest it takes, about 800 sign-ins a second (each is
+      # a login and a callback request).
+      WICKET_LOGIN_RATE: "100000"
+      WICKET_LOG_LEVEL: warn
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-bench-keycloak-client-0123456789}
+    volumes:
+      - ./gateway/gateway.json:/etc/authz/gateway.json:ro
+      - ./tls:/etc/bench-tls:ro
+      - authz-gateway-data:/data
+    depends_on: [keycloak]
 
   # oauth2-proxy's session store. Its documentation recommends Redis once
   # sessions hold an OIDC provider's tokens: in cookies they pass the 4 KB
@@ -455,3 +507,4 @@ volumes:
   zitadel-pg:
   zitadel-bootstrap:
   authz-mcp-data:
+  authz-gateway-data:

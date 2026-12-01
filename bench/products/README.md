@@ -5,9 +5,9 @@ version with its recommended production settings, all taking the same
 seeded dataset (`bench/datasets`) and answering the same checks.
 
 This directory holds the authorization products (authz, SpiceDB and
-OpenFGA), the identity products (Keycloak, oauth2-proxy signing in
-through it, and Zitadel), which the gateway's sign-ins and forward-auth
-decisions are compared with, and the MCP gateways (authz mcp,
+OpenFGA), the identity products (Keycloak, with oauth2-proxy and authz
+gateway each signing in through it, and Zitadel), on which sign-ins and
+forward-auth decisions are compared, and the MCP gateways (authz mcp,
 agentgateway and Kong), each in front of the same MCP fake, which tool
 calls are compared on.
 
@@ -15,8 +15,10 @@ calls are compared on.
 | --- | --- |
 | `compose.yaml` | Every product and its database, pinned by version and digest, on the same limits |
 | `verify.sh` | Brings the authorization products up, loads one dataset into each and fails on any differing answer |
-| `verify-identity.sh` | Brings Keycloak, oauth2-proxy and Zitadel up, imports the sign-in population and proves sign-ins and forward-auth on them |
+| `verify-identity.sh` | Makes the TLS certificates, brings Keycloak, oauth2-proxy, authz gateway and Zitadel up, imports the sign-in population and proves sign-ins and forward-auth on them |
 | `verify-mcp.sh` | Brings the MCP fake and the three MCP gateways up, checks each one's key, tool listing and refusals, and runs tool calls through each |
+| `gateway/gateway.json` | authz gateway's provider (Keycloak) and app |
+| `tls/` | Made by `verify-identity.sh`, not committed: the benchmark's CA, the certificate Keycloak and authz gateway serve, and the gateway's token signing key |
 | `mcp/` | The MCP gateways' configurations: `authz-mcp.json` and `authz-mcp-policy.json`, `agentgateway.yaml`, `kong.yaml` |
 | `keycloak/Dockerfile` | Keycloak's optimized production image, built from the pinned release |
 | `keycloak.go` | The realm, client and user import through Keycloak's admin API |
@@ -37,6 +39,7 @@ calls are compared on.
 | Keycloak | `keycloak/keycloak:26.8.2`, built into `authz-bench-keycloak:26.8.2` | PostgreSQL | sign-in |
 | oauth2-proxy | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` | Redis, for sessions | sign-in through Keycloak, forward-auth |
 | Redis | `redis:8.12.0-alpine` | | oauth2-proxy's session store |
+| authz gateway | `authz:bench`, running `authz gateway` | its session log on a volume | sign-in through Keycloak, forward-auth |
 | Zitadel | `ghcr.io/zitadel/zitadel:v4.20.6` | PostgreSQL | sign-in |
 | MCP fake | `authz:bench`, running `authz mcpfake` | | the upstream of every MCP gateway, and the baseline |
 | authz mcp | `authz:bench`, running `authz mcp` | its audit log and tool pins on a volume | tool calls |
@@ -63,11 +66,13 @@ its one container holds what SpiceDB and OpenFGA split between their server
 and a PostgreSQL container: the comparison gives the competitors twice the
 resources, and the report says so next to each number. The same holds for
 sign-ins: Keycloak and Zitadel each run with their own PostgreSQL, and
-oauth2-proxy with its own Redis. Each MCP gateway and the MCP fake behind
+oauth2-proxy with its own Redis, while authz gateway keeps its sessions in
+its own process. Each MCP gateway and the MCP fake behind
 them get the same limits too. Ports are bound to 127.0.0.1 only: 18080
 authz, 18443 SpiceDB's HTTP gateway, 18081 OpenFGA's HTTP API, 18180
-Keycloak (19000 its management port, with health and metrics), 14180
-oauth2-proxy, 18280 Zitadel, 19100 the MCP fake, 18380 authz mcp, 13000
+Keycloak over TLS (19000 its management port, with health and metrics),
+14180 oauth2-proxy, 14181 authz gateway over TLS (14182 its admin API),
+18280 Zitadel, 19100 the MCP fake, 18380 authz mcp, 13000
 agentgateway and 18000 Kong.
 
 ## Production settings
@@ -150,13 +155,20 @@ ships.
   the guide recommends a fixed pool (equal initial and minimum sizes), so
   that connections are not opened under load, and a maximum sized for the
   concurrency, here the same 40 as SpiceDB's read pool.
-- `--hostname=http://127.0.0.1:18180 --hostname-backchannel-dynamic=true`:
+- `--hostname=https://127.0.0.1:18180 --hostname-backchannel-dynamic=true`:
   the issuer is the address the benchmark's browser uses, and services in
   the compose network (oauth2-proxy) reach the token and keys endpoints at
   `keycloak:8080`, as a backchannel inside a cluster does.
-- `--http-enabled=true --proxy-headers=xforwarded`: plain HTTP behind a
-  TLS-terminating proxy, the guide's edge setup; the benchmark measures
-  every product without TLS.
+- `--https-certificate-file` and `--https-certificate-key-file`: Keycloak
+  serves TLS itself at the issuer, with the certificate
+  `verify-identity.sh` makes (`authz fakeidp gencert`, for 127.0.0.1,
+  localhost and keycloak). The issuer must be https for an OpenID Connect
+  relying party that follows the specification, as authz gateway does; a
+  TLS-terminating proxy in front would add a hop to every sign-in.
+- `--http-enabled=true --proxy-headers=xforwarded`: plain HTTP stays on
+  for the backchannel inside the network. `--http-management-scheme=http`
+  keeps the management port (health, metrics) on HTTP, as a probe inside
+  the cluster reads it.
 - `--log-level=warn --log-console-output=json`: structured logs, none per
   request.
 - The heap stays at Keycloak's container default, 70% of the memory limit
@@ -191,6 +203,41 @@ ships.
   request carries all of them. The session cookie then holds only a ticket.
 - `--request-logging=false --auth-logging=false --standard-logging=false`:
   no log line for each request.
+
+**authz gateway** (`authz gateway`), from `gateway/gateway.json` and the
+`WICKET_` variables:
+
+- One OpenID Connect provider, the realm as issuer, the same client as
+  oauth2-proxy (`bench-proxy`, with the gateway's callback among its
+  redirect URIs) and the benchmark's CA as `ca_file`. The gateway uses
+  discovery, the authorization code flow with PKCE and checks every ID
+  token as OpenID Connect Core says a relying party must, as in
+  production.
+- It runs in the host's network (`network_mode: host`, with the same
+  limits): it reaches Keycloak at the issuer, as the browser does, which a
+  container of its own could not, since 127.0.0.1 there is the container.
+  oauth2-proxy gets round this by skipping discovery and naming
+  `keycloak:8080`; the gateway has no such setting.
+- One app, `app.bench.example`, that lets in any user Keycloak signs in
+  (`allow.any_user`), as oauth2-proxy's `--email-domain=*` does. Its
+  `default_url`, where a sign-in started without `rd` returns, is the
+  gateway's own `/healthz`, so the benchmark's browser ends on a page that
+  answers.
+- Its public listener (forward-auth, login, callback) on 127.0.0.1:14181
+  serves TLS with the certificate Keycloak serves (`WICKET_TLS_CERT`): its
+  cookies are Secure and its `public_url` must be https. The
+  `public_url` has no path, because no proxy strips a prefix in front of
+  it here. The forward-auth requests of the benchmark come over the same
+  TLS listener, which oauth2-proxy's plain HTTP is spared.
+- `WICKET_SESSION_FILE` on a volume: sessions survive a restart, as in
+  production, where oauth2-proxy needs Redis for the same.
+  `WICKET_SIGNING_KEYS` names a key made by `verify-identity.sh`, so the
+  tokens it hands the app verify across restarts.
+- `WICKET_LOGIN_RATE=100000`, the most it takes: the default, 30 sign-in
+  requests a minute per client address, is for browsers, and every
+  sign-in of the benchmark comes from one address. oauth2-proxy and
+  Keycloak have no such limit by default.
+- `WICKET_LOG_LEVEL=warn`: no log line per request.
 
 **Zitadel** (`zitadel`), configured by environment variables as its
 self-hosting guide does, following its production checklist where it
@@ -423,7 +470,7 @@ that is missing or differs from the graph.
 export AUTHZBENCH_KEYCLOAK_ADMIN_PASSWORD=bench-keycloak-admin-0123456789
 export AUTHZBENCH_KEYCLOAK_CLIENT_SECRET=bench-keycloak-client-0123456789
 docker compose -f bench/products/compose.yaml --profile keycloak up -d --build
-./authzdata import -size 1m -n 5000 -api http://127.0.0.1:18180
+./authzdata import -size 1m -n 5000 -api https://127.0.0.1:18180 -cacert bench/products/tls/ca.pem
 ./authzdata users -size 1m -n 5000 -format credentials -o credentials
 ./authzbench -mix oidc_login=1 -rate 20 -login-credentials @credentials \
   -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy
@@ -463,21 +510,27 @@ bench/products/verify-identity.sh                # SIZE=100k USERS=500
 SIZE=1m USERS=5000 bench/products/verify-identity.sh
 ```
 
-It starts Keycloak, oauth2-proxy and Zitadel on fresh volumes, imports
+It makes a CA, a certificate for 127.0.0.1, localhost and keycloak, and
+the gateway's token signing key in `tls/`, starts Keycloak, oauth2-proxy,
+authz gateway and Zitadel on fresh volumes, imports
 `USERS` users into Keycloak and into Zitadel, imports them again (every
 user, group and role must be skipped) and reads every one back. Then it
 signs `u0` in through oauth2-proxy with curl and checks that
 `/oauth2/auth` accepts the session and asserts the user's email and
-exactly the user's groups in the graph, and signs 5 users in through
+exactly the user's groups in the graph; signs `u1` in through authz
+gateway the same way, after checking that `/auth` refuses a request with
+no session (401), and checks that the sign-in returns to the app's
+default URL and that `/auth` answers 200 with the user's email and groups
+and an `X-Auth-Token`; and signs 5 users in through
 Zitadel with `authzdata signin`, which checks the same of each ID token.
 Last it runs `authzbench` with no error allowed: sign-ins straight at
 Keycloak (which end at its account page with the `KEYCLOAK_IDENTITY`
-cookie set), through oauth2-proxy (ending with its session cookie) and
-straight at Zitadel (ending at the redirect with the code, `-login-done`),
-each at `LOGIN_RATE` (10 a second), and
-forward-auth decisions of oauth2-proxy at `BENCH_RATE` (200 a second) with
-20 signed-in sessions (202) and with none (401), each for `BENCH_DURATION`
-(10 s). A run on the 4 vCPU container, everything in Docker at 2 CPUs a
+cookie set), through oauth2-proxy and through authz gateway (each ending
+with its session cookie) and straight at Zitadel (ending at the redirect
+with the code, `-login-done`), each at `LOGIN_RATE` (10 a second), and
+forward-auth decisions of oauth2-proxy and authz gateway at `BENCH_RATE`
+(200 a second) with 20 signed-in sessions (202 and 200) and with none
+(401), each for `BENCH_DURATION` (10 s). A run on the 4 vCPU container, everything in Docker at 2 CPUs a
 container, at 100k with 500 users:
 
 | Step | Result |
@@ -493,7 +546,21 @@ container, at 100k with 500 users:
 Afterwards Keycloak held 715 MB, its PostgreSQL 126 MB, oauth2-proxy 9 MB
 and Redis 6 MB. Zitadel's image cannot be pulled where that run was made,
 so its part of the script is proved by the bench-products workflow, which
-runs the whole script on every change to these setups. As for the authorization products, these runs prove the
+runs the whole script on every change to these setups.
+
+The gateway's part was first run on 2026-12-01 in a container that could
+pull neither oauth2-proxy's nor Zitadel's image, against Keycloak alone
+(2 CPUs a container, 100k with 500 users), with every check above
+passing:
+
+| Step | Result |
+| --- | --- |
+| first import | 500 users and 46 groups in 10.9 s, 46 users/s |
+| `u1` through authz gateway | `/auth` 401 without a session, 200 with it, groups g19,g30 and the email as in the graph |
+| sign-in at Keycloak (TLS) | 100, 0 errors, p50 46 ms, p99 68 ms |
+| sign-in through authz gateway | 100, 0 errors, p50 49 ms, p99 72 ms |
+| forward-auth through authz gateway, signed in (200) | 2,000, 0 errors, p50 0.96 ms, p99 1.6 ms |
+| forward-auth through authz gateway, no session (401) | 2,000, 0 errors, p50 1.0 ms, p99 1.6 ms | As for the authorization products, these runs prove the
 setups; the measured numbers come from the collection and report tasks.
 
 ## verify-mcp.sh

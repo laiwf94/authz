@@ -339,13 +339,14 @@ func load(ctx context.Context, args []string, getenv func(string) string, stdout
 }
 
 // The identity providers' defaults are compose.yaml's: Keycloak's
-// bootstrap admin, and the addresses oauth2-proxy and Keycloak's own
-// account page answer at; Zitadel's address (the instance is found by its
+// bootstrap admin, and the addresses oauth2-proxy, authz gateway and
+// Keycloak's own account page answer at (Keycloak and the gateway over
+// TLS, with the certificates verify-identity.sh makes); Zitadel's address (the instance is found by its
 // host, localhost) and a redirect URI nothing answers at, for sign-ins that
 // end at the code (authzbench -login-done).
 const (
 	keycloakAdmin    = "bench-admin"
-	keycloakRedirect = "http://127.0.0.1:14180/oauth2/callback,http://127.0.0.1:18180/realms/bench/account/*"
+	keycloakRedirect = "http://127.0.0.1:14180/oauth2/callback,https://127.0.0.1:14181/callback/keycloak,https://127.0.0.1:18180/realms/bench/account/*"
 	zitadelRedirect  = "http://127.0.0.1:18089/callback"
 )
 
@@ -357,18 +358,19 @@ type provider struct {
 
 // providerFlags are the flags of import and signin.
 type providerFlags struct {
-	name, api, admin, realm, client, project, redirects *string
+	name, api, admin, realm, client, project, redirects, cacert *string
 }
 
 func newProviderFlags(f *flags) providerFlags {
 	return providerFlags{
 		name:      f.fs.String("target", "keycloak", "the identity provider at -api: keycloak or zitadel"),
-		api:       f.fs.String("api", "", "base URL, such as http://127.0.0.1:18180 (Keycloak) or http://localhost:18280 (Zitadel)"),
+		api:       f.fs.String("api", "", "base URL, such as https://127.0.0.1:18180 (Keycloak, with -cacert) or http://localhost:18280 (Zitadel)"),
 		admin:     f.fs.String("admin", keycloakAdmin, "keycloak: admin user of the master realm; its password is read from AUTHZBENCH_KEYCLOAK_ADMIN_PASSWORD"),
 		realm:     f.fs.String("realm", "bench", "keycloak: realm to create or update"),
 		client:    f.fs.String("client", "", "OpenID Connect client to create or update (default bench-proxy for keycloak, whose secret is read from AUTHZBENCH_KEYCLOAK_CLIENT_SECRET, and the application bench-login for zitadel)"),
 		project:   f.fs.String("project", "bench", "zitadel: project that holds the groups as roles; the token is read from AUTHZBENCH_ZITADEL_TOKEN"),
 		redirects: f.fs.String("redirect-uris", "", "comma-separated redirect URIs of the client (default "+keycloakRedirect+" for keycloak, "+zitadelRedirect+" for zitadel)"),
+		cacert:    f.fs.String("cacert", "", "PEM file of extra CA certificates to trust at -api"),
 	}
 }
 
@@ -380,16 +382,20 @@ func (p providerFlags) provider(getenv func(string) string) (provider, error) {
 		}
 		return strings.Split(*p.redirects, ",")
 	}
+	client, err := ops.NewClient(1, *p.cacert)
+	if err != nil {
+		return provider{}, err
+	}
 	switch *p.name {
 	case "keycloak":
-		kc := &products.Keycloak{URL: *p.api, AdminUser: *p.admin, AdminPassword: getenv("AUTHZBENCH_KEYCLOAK_ADMIN_PASSWORD"),
+		kc := &products.Keycloak{Client: client, URL: *p.api, AdminUser: *p.admin, AdminPassword: getenv("AUTHZBENCH_KEYCLOAK_ADMIN_PASSWORD"),
 			Realm: *p.realm, ClientID: *p.client, ClientSecret: getenv("AUTHZBENCH_KEYCLOAK_CLIENT_SECRET"), RedirectURIs: uris(keycloakRedirect)}
 		if *p.api == "" || kc.AdminPassword == "" || kc.ClientSecret == "" {
 			return provider{}, usageError{errors.New("keycloak needs -api, AUTHZBENCH_KEYCLOAK_ADMIN_PASSWORD and AUTHZBENCH_KEYCLOAK_CLIENT_SECRET")}
 		}
 		return provider{kc: kc}, nil
 	case "zitadel":
-		z := &products.Zitadel{URL: *p.api, Token: strings.TrimSpace(getenv("AUTHZBENCH_ZITADEL_TOKEN")), Project: *p.project,
+		z := &products.Zitadel{Client: client, URL: *p.api, Token: strings.TrimSpace(getenv("AUTHZBENCH_ZITADEL_TOKEN")), Project: *p.project,
 			App: *p.client, RedirectURIs: uris(zitadelRedirect)}
 		if *p.api == "" || z.Token == "" {
 			return provider{}, usageError{errors.New("zitadel needs -api and AUTHZBENCH_ZITADEL_TOKEN")}
@@ -503,7 +509,7 @@ func signIn(ctx context.Context, args []string, getenv func(string) string, stdo
 	if err := p.setup(ctx, stdout); err != nil {
 		return err
 	}
-	client, err := ops.NewClient(1, "")
+	client, err := ops.NewClient(1, *pf.cacert)
 	if err != nil {
 		return err
 	}

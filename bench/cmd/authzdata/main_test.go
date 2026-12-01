@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -261,6 +262,28 @@ func TestLoadTargetsAndCrossCheck(t *testing.T) {
 	}
 }
 
+// import reaches a provider served over TLS by a CA of its own only when
+// -cacert names that CA.
+func TestImportCACert(t *testing.T) {
+	fake := &productstest.Keycloak{AdminUser: "bench-admin", AdminPassword: key}
+	srv := httptest.NewTLSServer(fake)
+	defer srv.Close()
+	if code, out, errOut := runCmd(t, "import", "-size", "100k", "-n", "10", "-api", srv.URL, "-verify", "0"); code == 0 {
+		t.Fatalf("import trusted an unknown CA: %s %s", out, errOut)
+	}
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runCmd(t, "import", "-size", "100k", "-n", "10", "-api", srv.URL, "-verify", "-1", "-cacert", ca)
+	if code != 0 || !strings.Contains(out, "verified 10 users") {
+		t.Fatalf("import with -cacert: %d %s %s", code, out, errOut)
+	}
+	if code, _, errOut := runCmd(t, "import", "-size", "100k", "-n", "10", "-api", srv.URL, "-cacert", filepath.Join(t.TempDir(), "none.pem")); code == 0 {
+		t.Errorf("a missing -cacert file was accepted: %s", errOut)
+	}
+}
+
 // import sets Keycloak up, imports the population, reads it back, and a
 // second run skips everything.
 func TestImport(t *testing.T) {
@@ -280,7 +303,7 @@ func TestImport(t *testing.T) {
 		t.Fatalf("realm after import: %d users, clients %v", len(realm.Users), realm.Clients)
 	}
 	uris, _ := realm.Clients["bench-proxy"]["redirectUris"].([]any)
-	if len(uris) != 2 || uris[0] != "http://127.0.0.1:14180/oauth2/callback" {
+	if len(uris) != 3 || uris[0] != "http://127.0.0.1:14180/oauth2/callback" || uris[1] != "https://127.0.0.1:14181/callback/keycloak" {
 		t.Errorf("redirect URIs %v", uris)
 	}
 	code, out, _ = runCmd(t, "import", "-size", "100k", "-n", "120", "-api", srv.URL, "-verify", "0")
