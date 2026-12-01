@@ -25,6 +25,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
@@ -272,11 +275,35 @@ func New(cfg Config) *Store {
 // cut only means the agent asks again. A decision and the use of a grant are
 // fsynced before they take effect, and that fsync also covers every record
 // before them.
+//
+// A log Open creates has its directory fsynced before Open returns, so the
+// name of the file cannot vanish in a power cut with the decisions fsynced
+// into it later. A log that holds more than the live requests (an expired
+// request, a used grant, a request superseded by its decision) is rewritten
+// at once as a snapshot of them: written to a temporary file, fsynced,
+// renamed over the log and the directory fsynced, so a crash at any point
+// leaves either the old log or the new one. Expired requests, and the
+// arguments they carried, leave the disk when the store opens rather than
+// at the next compaction. A snapshot that cannot be written does not stop
+// the store from opening: the old log still holds its state, and the next
+// write tries the snapshot again.
 func Open(path string, cfg Config) (*Store, error) { return open(path, cfg, nil) }
+
+// syncDir fsyncs a directory; a variable for fault injection in tests.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
 
 // open is Open with the stream's OpenFile, for fault injection in tests.
 func open(path string, cfg Config, openFile func(string, int) (wal.File, error)) (*Store, error) {
 	s := New(cfg)
+	_, err := os.Lstat(path)
+	created := errors.Is(err, fs.ErrNotExist)
 	opts := wal.Options[record]{Codec: wal.JSON[record]{Strict: true}, Sync: wal.SyncNever,
 		MaxRecord: maxRecord, Validate: validRecord, OpenFile: openFile}
 	l, err := wal.Open(path, opts, s.replay)
@@ -284,7 +311,16 @@ func open(path string, cfg Config, openFile func(string, int) (wal.File, error))
 		return nil, fmt.Errorf("approval: %w", err)
 	}
 	s.log = l
+	if created {
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			l.Close()
+			return nil, fmt.Errorf("approval: fsync the directory of a new log: %w", err)
+		}
+	}
 	s.sweepLocked(s.cfg.Now())
+	if l.Records() > len(s.byID) {
+		_ = s.snapshotLocked() // sets resync on failure
+	}
 	return s, nil
 }
 

@@ -385,8 +385,14 @@ from any agent's, so an agent cannot approve itself. Open requests are bounded
 (16 per agent, 1024 in total). With `TOOLGATE_STATE_DIR` set they are kept in
 `approvals.wal`: one record when a request opens, one when it is decided and
 one when its grant is used, compacted into a snapshot of the live requests as
-the file grows. A restart keeps pending requests under the same id, grants
-and denials. A decision is fsynced before the administrator gets an answer,
+the file grows and again whenever the gateway starts. A snapshot is written to
+`approvals.wal.tmp`, fsynced, renamed over the log and the directory fsynced,
+so a crash at any point leaves the old log or the new one; a new log has its
+directory fsynced before the gateway starts. A restart keeps pending requests
+under the same id, with the approvals they have gathered, grants and denials,
+and drops whatever expired while the gateway was down: a grant that lapsed is
+gone and the call asks again, and the arguments of expired requests leave the
+disk with them. A decision is fsynced before the administrator gets an answer,
 and the use of a grant is fsynced before the call goes to the upstream, so a
 grant can never run twice, whenever the gateway is killed; a kill between
 the fsync and the upstream call uses the grant up without the call, and the
@@ -556,6 +562,7 @@ interactive request the agent never agreed to.
 | Crash mid-append | Torn last line removed on start; it was never acknowledged |
 | Gateway killed (SIGKILL) under load | Every call the upstream saw has a durable `started` record and every answered call its records; the restart cuts a torn tail, verifies the log and keeps the pins. `TestMCPSurvivesSIGKILL` kills `authz mcp serve` at random points eight times per run |
 | Gateway killed between an approval and its use | The grant survives and lets the call through once; a used grant never comes back, a denial stays a denial. `TestMCPApprovalSurvivesSIGKILL` kills `authz mcp serve` between asking, deciding and using, and while identical calls race for one grant |
+| Gateway killed during a two-person approval | Partial approvals survive and the same approver still cannot approve twice; the second approval completes the request, the grant runs once, a denial after one approval stands, and a grant that lapsed while the gateway was down is gone. `TestMCPTwoPersonApprovalSurvivesSIGKILL` kills `authz mcp serve` after each approval, after the use, while it is down past the grant's TTL, and while both approvers approve at once as identical calls race for the grant |
 | Pin store cannot be written | New tools not trusted; quarantines still enforced in memory, and written with the next change |
 | Approval log cannot be written | New requests refused (503 `-31004`), decisions fail, a grant that cannot be marked used does not run |
 | Upstream down | Its last good tool list is still used (pins still checked); a never-reached upstream lists nothing; calls get 502 `-31007` |
