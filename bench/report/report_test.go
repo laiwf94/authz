@@ -507,3 +507,30 @@ func TestCharts(t *testing.T) {
 		t.Errorf("the last point is not at the right edge:\n%s", ps)
 	}
 }
+
+// authzcollect image writes references in full (docker.io/...); a
+// manifest names an image as compose.yaml does, and the two match.
+func TestImageReferenceInFull(t *testing.T) {
+	dir := t.TempDir()
+	abs, _ := filepath.Abs("testdata/run/check/openfga.json")
+	short := "openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02"
+	sizes := []collect.ImageSize{{Reference: "docker.io/" + short, Digest: "sha256:cc33", Platform: "linux/amd64",
+		LayerBytes: []int64{28000000}, CompressedBytes: 28017772}}
+	b, _ := json.Marshal(sizes)
+	os.WriteFile(filepath.Join(dir, "images.json"), b, 0o644)
+	run := Run{Title: "t", Date: "2026-12-02", Commit: "abc", Hardware: Hardware{CPU: "x", VCPUs: 2}, Limits: Limits{CPUs: 1},
+		Images:    "images.json",
+		Scenarios: []Scenario{{Key: "c", Title: "C", Products: []Product{{Name: "OpenFGA", Version: "v1.23.0", Image: short, Load: abs}}}}}
+	b, _ = json.Marshal(run)
+	os.WriteFile(filepath.Join(dir, "run.json"), b, 0o644)
+	d, err := Read(filepath.Join(dir, "run.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := d.Scenarios[0].Products[0]; p.Image == nil || p.Image.CompressedBytes != 28017772 {
+		t.Errorf("image not matched: %+v", p.Image)
+	}
+	if imageKey("not a reference!") != "not a reference!" || imageKey("redis:8") != "docker.io/library/redis:8" {
+		t.Errorf("imageKey: %q, %q", imageKey("not a reference!"), imageKey("redis:8"))
+	}
+}

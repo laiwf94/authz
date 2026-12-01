@@ -18,6 +18,7 @@ report.
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
 | `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
+| `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
 | `image-baseline.json` | Image size baseline for the CI image gate (week 1) |
 
@@ -392,3 +393,67 @@ and never appear). The output depends on the files alone, byte for byte,
 so `-check` holds a committed BENCHMARKS.md to its results.
 `bench/report/testdata` has a complete example run and the report it
 gives.
+
+## Publishing a run
+
+```
+make bench-publish                                   # the plan in publish.json, as published
+make bench-publish BENCH_FLAGS='-size 100k -duration 10s -sweep-duration 5s -cold-runs 3'   # a trial
+make bench-check                                     # BENCHMARKS.md is what bench/results gives
+```
+
+`make bench-publish` runs `authzpublish` with `publish.json`, the plan of
+the published run, and is the one command for the quarterly re-runs. It
+needs docker with compose, jq, curl and go, and ports 5000, 13000, 18000,
+18080, 18081, 18380, 18443 and 19100 on 127.0.0.1. In order, it:
+
+1. builds `authzbench` and `authzcollect` from the checkout;
+2. runs the plan's setup: a local registry, then `products/verify.sh`
+   (authz, SpiceDB and OpenFGA up on fresh volumes with the dataset loaded
+   into each and their answers cross-checked) and `products/verify-mcp.sh`
+   (the MCP fake and the three gateways up and checked), both with
+   `KEEP=1` so the proved setups stay up to be measured, and pushes
+   `authz:bench` to the local registry so its size is read from a
+   manifest like every other image's;
+3. measures each scenario's products one at a time, every product at the
+   same rate and with the same authzbench flags: idle memory, a load run
+   at the scenario's `rate` with memory sampled from the product's
+   container beside it, a sweep at the rising `sweep` rates that stops at
+   the first run that fails or misses `slo_p99_ms`, and cold starts
+   (stop the service, then `authzcollect coldstart` of `docker compose up`
+   in the foreground until the health URL answers, `cold_runs` times, then
+   bring it back up);
+4. measures every image from its registry;
+5. writes `bench/results/run.json` with the machine (CPU, vCPUs, memory,
+   OS, kernel, cgroup version, docker and go, read from `/proc`,
+   `/etc/os-release` and the tools; `-machine` or `BENCH_MACHINE` names the
+   runner), the commit (`-dirty` when the tree has changes), the dataset
+   and the setup commands, then renders BENCHMARKS.md and the charts from
+   it, as `authzreport` does;
+6. tears the products down (not with `-keep`), whether the run succeeded
+   or not.
+
+A run first removes the previous `bench/results` and charts, so nothing
+stale is published beside it. Every measurement is a separate authzbench
+or authzcollect process, so each result file records the exact command
+that made it and the report's method section prints it. The plan names
+everything a run measures: scenarios, products, their flags and keys,
+containers and cold start commands, images and the roadmap targets;
+variables `${SIZE}`, `${SEED}`, `${COMMIT}`, `${BENCH_CPUS}` and
+`${BENCH_MEMORY}` are filled in, `${KEYSPACE}` stands for the dataset's
+authzbench keyspace flags, and an unknown variable is an error rather than
+an empty string. A test checks that every image in the plan is the one
+`products/compose.yaml` runs and every container a compose service.
+
+`-size`, `-only`, `-warmup`, `-duration`, `-sweep-duration`, `-idle` and
+`-cold-runs` change a run for a trial; the published numbers come from
+the plan's own settings. The exit status is 0 when the report was
+written, 1 when a step failed and 2 for bad flags or a bad plan.
+
+**Memory and cold start compare containers.** Memory is the product's
+server container: SpiceDB's and OpenFGA's PostgreSQL are not counted,
+while authz holds its store in its own process, so the comparison is in
+the competitors' favour. A cold start is `docker compose up` of an
+existing, stopped container to its first 200, so it includes docker's own
+start and, for authz, replaying its write-ahead log with the dataset in
+it; it is the same for every product.

@@ -175,7 +175,7 @@ func Read(path string) (*Data, error) {
 			return nil, err
 		}
 		for _, s := range sizes {
-			d.Images[s.Reference] = s
+			d.Images[imageKey(s.Reference)] = s
 		}
 	}
 	for _, sc := range run.Scenarios {
@@ -324,7 +324,7 @@ func (d *Data) readProduct(sc Scenario, p Product) (*ProductData, error) {
 		pd.ColdStart = &c
 	}
 	if p.Image != "" {
-		s, ok := d.Images[p.Image]
+		s, ok := d.Images[imageKey(p.Image)]
 		if !ok {
 			return nil, fmt.Errorf("image %s is not in %s", p.Image, d.Run.Images)
 		}
@@ -359,4 +359,15 @@ func (s *ScenarioData) product(name string) *ProductData {
 		return nil
 	}
 	return s.Products[i]
+}
+
+// imageKey is a reference written out in full, as authzcollect image
+// records it (docker.io/authzed/spicedb for authzed/spicedb), so a
+// manifest may name an image as compose.yaml does. A reference that does
+// not parse is its own key.
+func imageKey(ref string) string {
+	if r, err := collect.ParseReference(ref); err == nil {
+		return r.String()
+	}
+	return ref
 }

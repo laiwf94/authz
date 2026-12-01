@@ -1,0 +1,128 @@
+{
+ "title": "authz against SpiceDB and OpenFGA on checks, and authz mcp against agentgateway and Kong on MCP tool calls",
+ "dataset": {"size": "1m", "seed": 1},
+ "limits": {"cpus": 2, "memory": "4g"},
+ "defaults": {"warmup": "5s", "duration": "30s", "sweep_duration": "15s", "idle": "10s", "cold_runs": 10},
+ "setup": [
+  {"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "registry", "up", "-d", "--quiet-pull", "registry"],
+   "wait": "http://127.0.0.1:5000/v2/"},
+  {"run": ["bench/products/verify.sh"], "env": {"KEEP": "1", "SIZE": "${SIZE}", "N": "2000"}},
+  {"run": ["bench/products/verify-mcp.sh"], "env": {"KEEP": "1", "NO_BUILD": "1"}},
+  {"run": ["docker", "tag", "authz:bench", "localhost:5000/authz:bench"]},
+  {"run": ["docker", "push", "-q", "localhost:5000/authz:bench"]}
+ ],
+ "teardown": [
+  {"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "authz", "--profile", "spicedb", "--profile", "openfga",
+   "--profile", "mcp", "--profile", "registry", "down", "-v", "--remove-orphans"]}
+ ],
+ "images": [
+  "localhost:5000/authz:bench",
+  "authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
+  "openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
+  "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
+  "kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466"
+ ],
+ "scenarios": [
+  {
+   "key": "check",
+   "title": "Permission checks",
+   "about": "Nine checks to one bulk check of ten over the document-sharing graph, keys drawn Zipf 1.1 so a few documents and users are hot, each product asked through its own API at minimize-latency consistency. The memory figures are the server's container: SpiceDB's and OpenFGA's PostgreSQL is not counted, while authz holds its store in its own process.",
+   "op": "check",
+   "slo_p99_ms": 10,
+   "rate": 500,
+   "sweep": [1000, 2000, 4000, 8000],
+   "bench": ["${KEYSPACE}", "-zipf", "1.1", "-mix", "check=90,bulk_check=10", "-workers", "64"],
+   "products": [
+    {
+     "key": "authz", "name": "authz", "version": "${COMMIT}", "image": "localhost:5000/authz:bench",
+     "container": "authz-bench-authz-1",
+     "bench": ["-api", "http://127.0.0.1:18080"],
+     "env": {"AUTHZBENCH_API_KEY": "bench-authz-key-0123456789"},
+     "cold_start": {
+      "url": "http://127.0.0.1:18080/readyz",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "authz", "up", "--no-deps", "--no-log-prefix", "authz"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "authz", "stop", "authz"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "authz", "up", "-d", "--no-deps", "authz"],
+                 "wait": "http://127.0.0.1:18080/readyz"}]
+     }
+    },
+    {
+     "key": "spicedb", "name": "SpiceDB", "version": "v1.57.1",
+     "image": "authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
+     "container": "authz-bench-spicedb-1",
+     "bench": ["-target", "spicedb", "-api", "http://127.0.0.1:18443"],
+     "env": {"AUTHZBENCH_SPICEDB_KEY": "bench-spicedb-key-0123456789"},
+     "cold_start": {
+      "url": "http://127.0.0.1:18443/healthz",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "spicedb", "up", "--no-deps", "--no-log-prefix", "spicedb"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "spicedb", "stop", "spicedb"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "spicedb", "up", "-d", "--no-deps", "spicedb"],
+                 "wait": "http://127.0.0.1:18443/healthz"}]
+     }
+    },
+    {
+     "key": "openfga", "name": "OpenFGA", "version": "v1.23.0",
+     "image": "openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
+     "container": "authz-bench-openfga-1",
+     "bench": ["-target", "openfga", "-api", "http://127.0.0.1:18081", "-openfga-store", "authz-bench"],
+     "env": {"AUTHZBENCH_OPENFGA_KEY": "bench-openfga-key-0123456789"},
+     "cold_start": {
+      "url": "http://127.0.0.1:18081/healthz",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "openfga", "up", "--no-deps", "--no-log-prefix", "openfga"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "openfga", "stop", "openfga"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "openfga", "up", "-d", "--no-deps", "openfga"],
+                 "wait": "http://127.0.0.1:18081/healthz"}]
+     }
+    }
+   ]
+  },
+  {
+   "key": "mcp",
+   "title": "MCP tool calls",
+   "about": "tools/call of echo and translate in the 2026-07-28 revision, with the agent's key, through each gateway to the same MCP fake, and straight at the fake for the baseline the added latency is taken from. Each gateway checks the key and its tool rule on every call.",
+   "op": "mcp_call",
+   "slo_p99_ms": 10,
+   "baseline": "upstream alone",
+   "rate": 200,
+   "sweep": [500, 1000, 2000, 4000],
+   "bench": ["-mix", "mcp_call=1", "-mcp-protocol", "2026-07-28", "-workers", "64"],
+   "products": [
+    {
+     "key": "fake", "name": "upstream alone", "version": "${COMMIT}",
+     "bench": ["-mcp-url", "http://127.0.0.1:19100/mcp",
+      "-mcp-tools", "[{\"name\":\"echo\",\"arguments\":{\"text\":\"hello\"}},{\"name\":\"translate\",\"arguments\":{\"text\":\"hello\",\"language\":\"de\"}}]"]
+    },
+    {
+     "key": "authz", "name": "authz", "version": "${COMMIT}", "image": "localhost:5000/authz:bench",
+     "container": "authz-bench-authz-mcp-1",
+     "bench": ["-mcp-url", "http://127.0.0.1:18380/mcp",
+      "-mcp-tools", "[{\"name\":\"fake.echo\",\"arguments\":{\"text\":\"hello\"}},{\"name\":\"fake.translate\",\"arguments\":{\"text\":\"hello\",\"language\":\"de\"}}]"],
+     "env": {"AUTHZBENCH_MCP_KEY": "bench-mcp-key-0123456789abcdefghij"}
+    },
+    {
+     "key": "agentgateway", "name": "agentgateway", "version": "v1.7.0",
+     "image": "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
+     "container": "authz-bench-agentgateway-1",
+     "bench": ["-mcp-url", "http://127.0.0.1:13000/mcp",
+      "-mcp-tools", "[{\"name\":\"echo\",\"arguments\":{\"text\":\"hello\"}},{\"name\":\"translate\",\"arguments\":{\"text\":\"hello\",\"language\":\"de\"}}]"],
+     "env": {"AUTHZBENCH_MCP_KEY": "bench-mcp-key-0123456789abcdefghij"}
+    },
+    {
+     "key": "kong", "name": "Kong", "version": "3.15.0.9",
+     "image": "kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466",
+     "container": "authz-bench-kong-1",
+     "bench": ["-mcp-url", "http://127.0.0.1:18000/mcp", "-mcp-key-header", "apikey",
+      "-mcp-tools", "[{\"name\":\"echo\",\"arguments\":{\"text\":\"hello\"}},{\"name\":\"translate\",\"arguments\":{\"text\":\"hello\",\"language\":\"de\"}}]"],
+     "env": {"AUTHZBENCH_MCP_KEY": "bench-mcp-key-0123456789abcdefghij"}
+    }
+   ]
+  }
+ ],
+ "targets": [
+  {"name": "check p99 under 5 ms", "scenario": "check", "product": "authz", "metric": "p99", "max": 5},
+  {"name": "MCP added p99 under 1 ms", "scenario": "mcp", "product": "authz", "metric": "added_p99", "max": 1},
+  {"name": "idle memory under 30 MB", "scenario": "check", "product": "authz", "metric": "memory_idle", "max": 30},
+  {"name": "cold start under 100 ms", "scenario": "check", "product": "authz", "metric": "cold_start", "max": 100},
+  {"name": "image under 25 MB", "scenario": "check", "product": "authz", "metric": "image", "max": 25}
+ ]
+}

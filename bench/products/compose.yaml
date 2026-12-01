@@ -6,8 +6,9 @@
 #
 # Profiles: authz, spicedb, openfga (authorization), keycloak (Keycloak
 # with oauth2-proxy in front of it, for sign-ins and forward-auth),
-# zitadel (sign-ins) and mcp (authz mcp, agentgateway and Kong in front of
-# one MCP fake, for tool calls). Every
+# zitadel (sign-ins), mcp (authz mcp, agentgateway and Kong in front of
+# one MCP fake, for tool calls) and registry (a local registry that
+# authz's own image is measured from). Every
 # image is pinned by tag and digest, and an image built here is built
 # from pinned images; products_test.go fails on an image without both. Ports are bound
 # to 127.0.0.1 only. The keys below are the benchmark's own, public on
@@ -429,6 +430,16 @@ services:
     depends_on: [mcpfake]
     ports:
       - 127.0.0.1:18000:8000
+
+  # A local registry for the published run (make bench-publish): authz's
+  # image is built here, not pulled, so authzpublish pushes authz:bench to
+  # this registry and authzcollect reads its size from the manifest as it
+  # does every other product's. Plain HTTP on 127.0.0.1 only.
+  registry:
+    profiles: [registry]
+    image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+    ports:
+      - 127.0.0.1:5000:5000
 
   # The OpenFGA CLI, for verify.sh to turn the dataset's model into the
   # JSON in openfga-model.json: docker compose run --rm openfga-cli ...

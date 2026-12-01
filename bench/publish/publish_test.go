@@ -1,0 +1,514 @@
+package publish
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/laiwf94/authz/bench/report"
+)
+
+const fixtures = "../report/testdata/run"
+
+// fake is an Executor that records every command and writes, for each
+// authzbench and authzcollect command, a result file copied from the
+// report's example run, so the report can be rendered from them.
+type fake struct {
+	t  *testing.T
+	mu sync.Mutex
+	// cmds are the commands run, in order, as quoted lines with the
+	// added environment first.
+	cmds []string
+	// failRate makes authzbench at this rate or above write a result
+	// that did not pass and exit 1.
+	failRate float64
+	// exit makes a command whose line contains the key exit with the
+	// value; err makes it fail to start.
+	exit map[string]int
+	err  map[string]error
+	out  map[string]string // Output by first argument
+}
+
+func (f *fake) record(c Cmd) string {
+	line := quoteArgs(append(slices.Clone(c.Env), c.Args...))
+	f.mu.Lock()
+	f.cmds = append(f.cmds, line)
+	f.mu.Unlock()
+	return line
+}
+
+func (f *fake) Run(ctx context.Context, c Cmd) (int, error) {
+	line := f.record(c)
+	for k, err := range f.err {
+		if strings.Contains(line, k) {
+			return 0, err
+		}
+	}
+	for k, code := range f.exit {
+		if strings.Contains(line, k) {
+			return code, nil
+		}
+	}
+	return f.result(c)
+}
+
+func (f *fake) result(c Cmd) (int, error) {
+	tool := filepath.Base(c.Args[0])
+	arg := func(name string) string {
+		if i := slices.Index(c.Args, name); i >= 0 && i+1 < len(c.Args) {
+			return c.Args[i+1]
+		}
+		return ""
+	}
+	switch {
+	case tool == "authzbench":
+		src := "check/authz.json"
+		if slices.Contains(c.Args, "mcp_call=1") {
+			src = "mcp/fake.json"
+		}
+		rate, _ := strconv.ParseFloat(arg("-rate"), 64)
+		if f.failRate > 0 && rate >= f.failRate {
+			f.copy(src, arg("-out"), func(m map[string]any) { m["pass"] = false })
+			return 1, nil
+		}
+		f.copy(src, arg("-out"), nil)
+	case tool == "authzcollect" && c.Args[1] == "memory":
+		f.copy("check/authz-idle.json", arg("-o"), nil)
+	case tool == "authzcollect" && c.Args[1] == "coldstart":
+		f.copy("check/authz-cold.json", arg("-o"), nil)
+	case tool == "authzcollect" && c.Args[1] == "image":
+		var sizes []map[string]any
+		for _, ref := range c.Args[4:] {
+			sizes = append(sizes, map[string]any{"reference": ref, "manifest_digest": "sha256:aa11",
+				"media_type": "application/vnd.oci.image.manifest.v1+json", "platform": "linux/amd64",
+				"config_bytes": 1200, "layer_bytes": []int64{5680000}, "compressed_bytes": 5681200})
+		}
+		f.write(arg("-o"), sizes)
+	}
+	return 0, nil
+}
+
+func (f *fake) copy(src, dst string, edit func(map[string]any)) {
+	b, err := os.ReadFile(filepath.Join(fixtures, src))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		f.t.Fatal(err)
+	}
+	if edit != nil {
+		edit(m)
+	}
+	f.write(dst, m)
+}
+
+func (f *fake) write(path string, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+type fakeProc struct {
+	code int
+	err  error
+}
+
+func (p fakeProc) Wait() (int, error) { return p.code, p.err }
+
+func (f *fake) Start(ctx context.Context, c Cmd) (Proc, error) {
+	code, err := f.Run(ctx, c)
+	return fakeProc{code: code}, err
+}
+
+func (f *fake) Output(ctx context.Context, c Cmd) ([]byte, error) {
+	f.record(c)
+	if v, ok := f.out[c.Args[0]]; ok {
+		return []byte(v), nil
+	}
+	return nil, fmt.Errorf("%s: not faked", c.Args[0])
+}
+
+// index is the position of the first command containing s, or -1.
+func (f *fake) index(s string) int {
+	return slices.IndexFunc(f.cmds, func(c string) bool { return strings.Contains(c, s) })
+}
+
+func (f *fake) count(s string) int {
+	n := 0
+	for _, c := range f.cmds {
+		if strings.Contains(c, s) {
+			n++
+		}
+	}
+	return n
+}
+
+// testPlan is a plan of two scenarios, the second with a baseline.
+func testPlan(readyURL string) *Plan {
+	return &Plan{
+		Title:    "test run",
+		Dataset:  PlanDataset{Size: "100k", Seed: 1},
+		Limits:   PlanLimits{CPUs: 2, Memory: "4g"},
+		Defaults: PlanMeasurements{Warmup: "1s", Duration: "5s", SweepDuration: "3s", Idle: "2s", ColdRuns: 3},
+		Setup: []Step{
+			{Run: []string{"setup-products"}, Env: map[string]string{"SIZE": "${SIZE}", "KEEP": "1"}},
+			{Run: []string{"docker", "push", "localhost:5000/authz:bench"}},
+		},
+		Teardown: []Step{{Run: []string{"teardown-products"}}},
+		Images:   []string{"localhost:5000/authz:bench", "example/other:v1@sha256:00"},
+		Scenarios: []PlanScenario{
+			{
+				Key: "check", Title: "Checks", About: "checks", Op: "check", SLO: 10, Rate: 500,
+				Sweep: []float64{1000, 2000, 4000, 8000},
+				Bench: []string{"${KEYSPACE}", "-mix", "check=90,bulk_check=10"},
+				Products: []PlanProduct{
+					{Key: "authz", Name: "authz", Version: "${COMMIT}", Image: "localhost:5000/authz:bench",
+						Container: "c-authz", Bench: []string{"-api", "http://a"}, Env: map[string]string{"AUTHZBENCH_API_KEY": "k"},
+						ColdStart: &PlanColdStart{URL: "http://a/readyz", Command: []string{"start-authz"},
+							Before: []Step{{Run: []string{"stop-authz"}}},
+							After:  []Step{{Run: []string{"restart-authz"}, Wait: readyURL}}}},
+					{Key: "other", Name: "Other", Version: "v1", Image: "example/other:v1@sha256:00",
+						Bench: []string{"-target", "other"}},
+				},
+			},
+			{
+				Key: "mcp", Title: "MCP", Op: "mcp_call", Baseline: "upstream", Rate: 200,
+				PlanMeasurements: PlanMeasurements{Duration: "7s"},
+				Bench:            []string{"-mix", "mcp_call=1"},
+				Products: []PlanProduct{
+					{Key: "fake", Name: "upstream", Version: "${COMMIT}", Bench: []string{"-mcp-url", "http://f"}},
+					{Key: "authz", Name: "authz", Version: "${COMMIT}", Image: "localhost:5000/authz:bench",
+						Container: "c-mcp", Bench: []string{"-mcp-url", "http://m"}},
+				},
+			},
+		},
+		Targets: []report.Target{
+			{Name: "check p99", Scenario: "check", Product: "authz", Metric: "p99", Max: 5},
+			{Name: "added p99", Scenario: "mcp", Product: "authz", Metric: "added_p99", Max: 1},
+		},
+	}
+}
+
+func ready(t *testing.T) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func newPublisher(t *testing.T, plan *Plan, x Executor) *Publisher {
+	dir := t.TempDir()
+	return &Publisher{
+		Plan: plan, Exec: x, Log: &strings.Builder{},
+		Results: filepath.Join(dir, "results"), Report: filepath.Join(dir, "BENCHMARKS.md"),
+		Charts: filepath.Join(dir, "results", "charts"), Tools: filepath.Join(dir, "tools"),
+		Hardware: report.Hardware{Machine: "test", CPU: "cpu", VCPUs: 4, Memory: "16 GB", OS: "os", Kernel: "k",
+			Docker: "29", Cgroup: "v2", Go: "go1.27.4"},
+		Commit: "abc123", Date: "2026-12-01",
+	}
+}
+
+func TestRun(t *testing.T) {
+	x := &fake{t: t, failRate: 4000}
+	p := newPublisher(t, testPlan(ready(t)), x)
+	// A stale file from an earlier run is removed.
+	if err := os.MkdirAll(filepath.Join(p.Results, "old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v\n%s", err, strings.Join(x.cmds, "\n"))
+	}
+	if _, err := os.Stat(filepath.Join(p.Results, "old")); !os.IsNotExist(err) {
+		t.Errorf("the previous run's files were left: %v", err)
+	}
+
+	var run report.Run
+	b, err := os.ReadFile(filepath.Join(p.Results, "run.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Commit != "abc123" || run.Date != "2026-12-01" || run.Limits.Memory != "4 GB" || run.Limits.CPUs != 2 ||
+		run.Dataset.Relationships != 99997 || run.Dataset.Users != 2346 || run.Images != "images.json" || len(run.Targets) != 2 {
+		t.Errorf("run.json: %+v", run)
+	}
+	if want := []string{"KEEP=1 SIZE=100k setup-products", "docker push localhost:5000/authz:bench"}; !slices.Equal(run.Setup, want) {
+		t.Errorf("setup = %q, want %q", run.Setup, want)
+	}
+	check := run.Scenarios[0].Products[0]
+	if check.Version != "abc123" || check.Load != "check/authz.json" || check.MemoryIdle != "check/authz-idle.json" ||
+		check.MemoryLoad != "check/authz-load.json" || check.ColdStart != "check/authz-cold.json" {
+		t.Errorf("authz in check: %+v", check)
+	}
+	// The sweep stops at the first run that fails: 4000 is kept, 8000
+	// never runs.
+	if want := []string{"check/authz-1000.json", "check/authz-2000.json", "check/authz-4000.json"}; !slices.Equal(check.Sweep, want) {
+		t.Errorf("sweep = %q, want %q", check.Sweep, want)
+	}
+	if x.count("-rate 8000") != 0 {
+		t.Error("the sweep went on after a failed run")
+	}
+	other := run.Scenarios[0].Products[1]
+	if other.MemoryIdle != "" || other.MemoryLoad != "" || other.ColdStart != "" {
+		t.Errorf("a product with no container or cold start got files: %+v", other)
+	}
+	if run.Scenarios[1].Baseline != "upstream" || len(run.Scenarios[1].Products[0].Sweep) != 0 {
+		t.Errorf("mcp scenario: %+v", run.Scenarios[1])
+	}
+
+	// The commands, in order: tools, setup, measurements, images,
+	// teardown.
+	order := []string{"go build -o", "KEEP=1 SIZE=100k setup-products", "authzcollect memory -container c-authz -interval 100ms -duration 2s",
+		"authzcollect memory -container c-authz -interval 100ms -duration 6s", "AUTHZBENCH_API_KEY=k", "stop-authz",
+		"authzcollect coldstart -url http://a/readyz -runs 3", "restart-authz", "-target other", "-mcp-url http://f",
+		"authzcollect image", "teardown-products"}
+	last := -1
+	for _, s := range order {
+		i := x.index(s)
+		if i <= last {
+			t.Errorf("%q at %d, want after %d:\n%s", s, i, last, strings.Join(x.cmds, "\n"))
+		}
+		last = i
+	}
+	load := x.cmds[x.index("AUTHZBENCH_API_KEY=k")]
+	for _, want := range []string{"-resource-type doc -resource-prefix d -resources 23466", "-mix check=90,bulk_check=10 -api http://a",
+		"-rate 500 -warmup 1s -duration 5s -label check-authz-500"} {
+		if !strings.Contains(load, want) {
+			t.Errorf("load command %q lacks %q", load, want)
+		}
+	}
+	if x.index("BENCH_CPUS=2 BENCH_MEMORY=4g KEEP=1") < 0 || x.index("BENCH_CPUS=2 BENCH_MEMORY=4g start-authz") > 0 {
+		t.Errorf("limits are not passed to the setup steps:\n%s", strings.Join(x.cmds, "\n"))
+	}
+	if i := x.index("-label mcp-authz-200"); i < 0 || !strings.Contains(x.cmds[i], "-duration 7s") {
+		t.Error("the scenario's own duration was not used")
+	}
+	if img := x.cmds[x.index("authzcollect image")]; !strings.HasSuffix(img, "localhost:5000/authz:bench example/other:v1@sha256:00") {
+		t.Errorf("image command %q", img)
+	}
+
+	md, err := os.ReadFile(p.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"test run.", "check p99", "upstream"} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("BENCHMARKS.md lacks %q", want)
+		}
+	}
+	charts, _ := os.ReadDir(p.Charts)
+	if len(charts) == 0 {
+		t.Error("no charts written")
+	}
+}
+
+func TestRunOnly(t *testing.T) {
+	x := &fake{t: t}
+	p := newPublisher(t, testPlan(ready(t)), x)
+	p.Only = []string{"mcp"}
+	p.Keep = true
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var run report.Run
+	b, _ := os.ReadFile(filepath.Join(p.Results, "run.json"))
+	if err := json.Unmarshal(b, &run); err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Scenarios) != 1 || run.Scenarios[0].Key != "mcp" {
+		t.Errorf("scenarios: %+v", run.Scenarios)
+	}
+	if len(run.Targets) != 1 || run.Targets[0].Scenario != "mcp" {
+		t.Errorf("targets on scenarios not run were kept: %+v", run.Targets)
+	}
+	if x.index("teardown-products") >= 0 {
+		t.Error("the teardown ran with Keep")
+	}
+	if x.index("example/other") >= 0 {
+		t.Error("an image no measured product uses was measured")
+	}
+}
+
+func TestRunFailures(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name     string
+		x        *fake
+		want     string
+		teardown bool
+		after    bool // the cold start's after step ran
+	}{
+		{"build", &fake{exit: map[string]int{"go build": 1}}, "build authzbench: go exited 1", false, false},
+		{"setup", &fake{exit: map[string]int{"setup-products": 2}}, "setup: setup-products exited 2", true, false},
+		{"setup start", &fake{err: map[string]error{"setup-products": boom}}, "setup: boom", true, false},
+		{"idle memory", &fake{exit: map[string]int{"-duration 2s": 1}}, "scenario check: authz: idle memory", true, false},
+		{"load", &fake{exit: map[string]int{"-label check-authz-500": 1}}, "load at 500/s: authzbench exited 1", true, false},
+		{"memory under load", &fake{exit: map[string]int{"-duration 6s": 1}}, "memory under load exited 1", true, false},
+		{"sweep setup", &fake{exit: map[string]int{"-rate 2000": 2}}, "sweep at 2000/s: authzbench exited 2", true, false},
+		{"sweep start", &fake{err: map[string]error{"-rate 1000": boom}}, "boom", true, false},
+		{"cold before", &fake{exit: map[string]int{"stop-authz": 1}}, "cold start, before", true, false},
+		{"cold start", &fake{exit: map[string]int{"coldstart": 1}}, "cold start: authzcollect exited 1", true, true},
+		{"cold after", &fake{exit: map[string]int{"restart-authz": 1}}, "cold start, after", true, true},
+		{"images", &fake{exit: map[string]int{"authzcollect image": 1}}, "image sizes", true, true},
+		{"teardown", &fake{exit: map[string]int{"teardown-products": 1}}, "teardown: teardown-products exited 1", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.x.t = t
+			p := newPublisher(t, testPlan(ready(t)), tc.x)
+			err := p.Run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if got := tc.x.index("teardown-products") >= 0; got != tc.teardown {
+				t.Errorf("teardown ran: %v, want %v", got, tc.teardown)
+			}
+			if got := tc.x.index("restart-authz") >= 0; got != tc.after {
+				t.Errorf("cold start after step ran: %v, want %v", got, tc.after)
+			}
+		})
+	}
+}
+
+func TestRunBadPlanValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Plan)
+		want string
+	}{
+		{"size", func(p *Plan) { p.Dataset.Size = "huge" }, "huge"},
+		{"setup variable", func(p *Plan) { p.Setup[0].Env["X"] = "${NOPE}" }, "unknown variable NOPE"},
+		{"setup keyspace", func(p *Plan) { p.Setup[0].Run = []string{"${KEYSPACE}"} }, "only for authzbench"},
+		{"bench variable", func(p *Plan) { p.Scenarios[0].Bench = []string{"${NOPE}"} }, "unknown variable NOPE"},
+		{"product bench", func(p *Plan) { p.Scenarios[0].Products[0].Bench = []string{"${NOPE}"} }, "NOPE"},
+		{"product env", func(p *Plan) { p.Scenarios[0].Products[0].Env["X"] = "${NOPE}" }, "NOPE"},
+		{"version", func(p *Plan) { p.Scenarios[0].Products[0].Version = "${NOPE}" }, "NOPE"},
+		{"cold url", func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.URL = "${NOPE}" }, "NOPE"},
+		{"cold command", func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.Command = []string{"${NOPE}"} }, "NOPE"},
+		{"wait url", func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.After[0].Wait = "${NOPE}" }, "NOPE"},
+		{"step env", func(p *Plan) {
+			p.Scenarios[0].Products[0].ColdStart.Before[0].Env = map[string]string{"X": "${NOPE}"}
+		}, "NOPE"},
+		{"warmup", func(p *Plan) { p.Defaults.Warmup = "soon" }, "warmup"},
+		{"duration", func(p *Plan) { p.Defaults.Duration = "soon" }, "duration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := testPlan(ready(t))
+			tc.edit(plan)
+			x := &fake{t: t}
+			err := newPublisher(t, plan, x).Run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestClean(t *testing.T) {
+	for _, tc := range []struct{ results, charts string }{{"", "c"}, {".", "c"}, {"r", ""}, {"r", "./"}} {
+		p := &Publisher{Results: tc.results, Charts: tc.charts}
+		if err := p.clean(); err == nil {
+			t.Errorf("clean(%q, %q): no error", tc.results, tc.charts)
+		}
+	}
+}
+
+func TestWait(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	p := &Publisher{WaitFor: 5 * time.Second}
+	if err := p.wait(context.Background(), srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Errorf("%d requests, want 3", calls.Load())
+	}
+
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	p.WaitFor = 500 * time.Millisecond
+	if err := p.wait(context.Background(), down.URL); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("err = %v, want the last status", err)
+	}
+	if err := p.wait(context.Background(), "http://127.0.0.1:1/"); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("err = %v, want the connection error", err)
+	}
+	if err := p.wait(context.Background(), "http://bad host/"); err == nil {
+		t.Error("a bad URL: no error")
+	}
+}
+
+func TestWithinSLO(t *testing.T) {
+	dir := t.TempDir()
+	x := &fake{t: t}
+	path := filepath.Join(dir, "r.json")
+	x.copy("check/authz.json", path, nil) // check p99 2.36 ms
+	for _, tc := range []struct {
+		op   string
+		slo  float64
+		want bool
+	}{{"check", 10, true}, {"check", 2, false}, {"", 100, true}, {"all", 0.001, false}} {
+		got, err := withinSLO(path, tc.op, tc.slo)
+		if err != nil || got != tc.want {
+			t.Errorf("withinSLO(%q, %v) = %v, %v; want %v", tc.op, tc.slo, got, err, tc.want)
+		}
+	}
+	if _, err := withinSLO(path, "lookup", 10); err == nil {
+		t.Error("a missing operation: no error")
+	}
+	x.copy("check/authz.json", path, func(m map[string]any) { m["pass"] = false })
+	if ok, err := withinSLO(path, "check", 100); ok || err != nil {
+		t.Errorf("a failed run: %v, %v", ok, err)
+	}
+	os.WriteFile(path, []byte("{"), 0o644)
+	if _, err := withinSLO(path, "check", 10); err == nil {
+		t.Error("bad JSON: no error")
+	}
+	if _, err := withinSLO(filepath.Join(dir, "none"), "check", 10); err == nil {
+		t.Error("a missing file: no error")
+	}
+}
+
+func TestQuoteArgs(t *testing.T) {
+	got := quoteArgs([]string{"KEEP=1", "a b", "", "it's", "-mix", "check=90,bulk_check=10", `[{"x":1}]`})
+	want := `KEEP=1 'a b' '' 'it'\''s' -mix check=90,bulk_check=10 '[{"x":1}]'`
+	if got != want {
+		t.Errorf("got %s\nwant %s", got, want)
+	}
+}
+
+func TestSum(t *testing.T) {
+	if s, err := sum("5s", "30s"); err != nil || s != "35s" {
+		t.Errorf("sum = %s, %v", s, err)
+	}
+	if _, err := sum("x", "1s"); err == nil {
+		t.Error("bad warmup: no error")
+	}
+	if _, err := sum("1s", "x"); err == nil {
+		t.Error("bad duration: no error")
+	}
+}

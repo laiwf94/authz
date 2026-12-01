@@ -42,11 +42,12 @@ calls are compared on.
 | authz mcp | `authz:bench`, running `authz mcp` | its audit log and tool pins on a volume | tool calls |
 | agentgateway | `ghcr.io/agentgateway/agentgateway:v1.7.0` | | tool calls |
 | Kong Gateway | `kong/kong-gateway:3.15.0.9` | none (DB-less) | tool calls |
+| Registry | `registry:3.0.0` | | holds `authz:bench` for `make bench-publish`, so its image size is read from a manifest like the others' |
 
 Each image is pinned by tag and digest in `compose.yaml` (the digest of the
 multi-platform index, read from the registry on 2026-11-22, and on
 2026-11-28 for Keycloak, oauth2-proxy, Redis and Zitadel, and on 2026-11-29
-for agentgateway and Kong). Keycloak is run from an
+for agentgateway and Kong, and on 2026-12-01 for the registry). Keycloak is run from an
 image built by `keycloak/Dockerfile`, whose every `FROM` is pinned the same
 way. A test fails when an image there is not pinned that way or this table
 does not name its version. The versions were each product's newest release
