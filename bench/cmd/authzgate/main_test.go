@@ -26,10 +26,16 @@ func module(t *testing.T, n int) string {
 	return dir
 }
 
+// thresholds gates a toy benchmark. Each run is 10,000 iterations (about
+// 35 ms), so a burst on a shared runner is averaged out, and its floor is
+// 300%: the A/A cases compare runs taken at different times while other
+// test packages load the machine, which moved identical code 80% at 2,000
+// iterations (#269). The slow tree is ten times slower, well past the
+// threshold of four times the base.
 const thresholds = `{
-  "settings": {"baseline_runs": 5, "compare_rounds": 5, "band_k": 3, "alpha": 0.01, "benchtime": "2000x", "serve": {}},
+  "settings": {"baseline_runs": 5, "compare_rounds": 5, "band_k": 3, "alpha": 0.01, "benchtime": "10000x", "serve": {}},
   "metrics": [
-    {"name": "work ns/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "ns/op", "floor": 0.5},
+    {"name": "work ns/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "ns/op", "floor": 3},
     {"name": "work allocs/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "allocs/op", "slack": 0.5, "limit": 0}
   ]
 }`
