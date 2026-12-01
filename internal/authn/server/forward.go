@@ -149,6 +149,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	}
 	if a.bearer != nil {
 		if c, present := readAccessCredential(r); present {
+			c.cert = s.forwardedCert(r, a)
 			s.forwardBearer(w, r, rt, a, &m, c, requestFor(r, orig))
 			return
 		}

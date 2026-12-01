@@ -271,3 +271,12 @@ func BenchmarkVerifyAccessTokenES256(b *testing.B) {
 		}
 	}
 }
+
+// TestCertificateThumbprint: the x5t#S256 of RFC 8705 section 3.1 is the
+// unpadded base64url SHA-256 of the DER bytes.
+func TestCertificateThumbprint(t *testing.T) {
+	// SHA-256("abc"), RFC 6234's first test vector.
+	if got := CertificateThumbprint([]byte("abc")); got != "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0" {
+		t.Fatal(got)
+	}
+}

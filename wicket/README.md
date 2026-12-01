@@ -99,6 +99,39 @@ the `DPoP` header to forward-auth and `DPoP-Nonce` back on a 401:
            "dpop": {"required": true, "nonce": true, "algorithms": ["ES256", "EdDSA"]}}
 ```
 
+Certificate-bound tokens (RFC 8705) come as `Authorization: Bearer` over
+a TLS connection on which the client presented the certificate the
+token's `cnf.x5t#S256` names. That connection ends at the proxy, so an
+app that takes them sets `bearer.mtls.format` to how the proxy forwards
+the client certificate to forward-auth, and `bearer.mtls.header` when it
+is not the format's usual header:
+
+| `format` | default `header` | proxy |
+| --- | --- | --- |
+| `rfc9440` | `Client-Cert` | any proxy that sets the RFC 9440 header |
+| `escaped-pem` | `X-SSL-Client-Cert` | nginx: `proxy_set_header X-SSL-Client-Cert $ssl_client_escaped_cert;` in the auth location |
+| `base64-der` | `X-Forwarded-Tls-Client-Cert` | Traefik: the `passTLSClientCert` middleware with `pem: true`, before forward-auth |
+| `xfcc` | `X-Forwarded-Client-Cert` | Envoy: `forward_client_cert_details: SANITIZE_SET` with `set_current_client_cert_details: {cert: true}` |
+
+The gateway compares the certificate's SHA-256 with the token's. Another
+certificate is `mtls_certificate_mismatch`, none is
+`mtls_certificate_missing`, and an unreadable one, or the header twice, is
+`mtls_certificate_malformed`, each a 401 `invalid_token`. The header is
+believed only on forward-auth requests from `trusted_proxies`
+(`mtls_untrusted_proxy` otherwise), and the proxy must set it on every
+request, replacing any the client sent: a certificate is not secret, so a
+header the client could write proves nothing. The proxy asks for the
+client certificate (`ssl_verify_client optional_no_ca` in nginx for
+self-signed ones) and checks it as it sees fit; the gateway only compares
+hashes. `bearer.mtls.required` refuses tokens that are not
+certificate-bound. A token bound to a DPoP key as well comes as DPoP and
+needs both. Without `bearer.mtls`, certificate-bound tokens are refused as
+`access_token_sender_constrained`:
+
+```json
+"bearer": {"audiences": ["https://api.example.com"], "mtls": {"format": "escaped-pem", "required": true}}
+```
+
 Each app lists the identity providers it accepts and who may use it (exact
 emails, email domains, groups, or anyone from those providers). Nothing is
 allowed by default. One config can mix providers of both kinds.

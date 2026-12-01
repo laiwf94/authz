@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -221,6 +222,100 @@ type Bearer struct {
 	MaxLifetime Duration `json:"max_lifetime"`
 	Introspect  string   `json:"introspect"`
 	DPoP        DPoP     `json:"dpop"`
+	MTLS        MTLS     `json:"mtls"`
+}
+
+// MTLS says how an app checks certificate-bound tokens (RFC 8705). The
+// client's TLS connection ends at the proxy, which must put the client
+// certificate it verified in Header, in Format, on every forward-auth
+// request, replacing any the client sent; the header is believed only
+// from the gateway's trusted proxies. Without Format, certificate-bound
+// tokens are refused. Required refuses tokens that are not
+// certificate-bound.
+type MTLS struct {
+	Format   string `json:"format"`
+	Header   string `json:"header"`
+	Required bool   `json:"required"`
+}
+
+// Formats of a forwarded client certificate.
+const (
+	// MTLSFormatRFC9440 is the Client-Cert header of RFC 9440: the DER
+	// certificate as a structured-field byte sequence, :base64:.
+	MTLSFormatRFC9440 = "rfc9440"
+	// MTLSFormatEscapedPEM is a URL-escaped PEM certificate, as nginx's
+	// $ssl_client_escaped_cert.
+	MTLSFormatEscapedPEM = "escaped-pem"
+	// MTLSFormatBase64DER is base64 DER, URL-escaped or not, the leaf
+	// first when a comma-separated chain follows, as Traefik's
+	// passTLSClientCert with pem set and HAProxy's ssl_c_der,base64.
+	MTLSFormatBase64DER = "base64-der"
+	// MTLSFormatXFCC is Envoy's x-forwarded-client-cert with one element
+	// (forward_client_cert_details SANITIZE_SET), read for its Hash or
+	// its Cert.
+	MTLSFormatXFCC = "xfcc"
+)
+
+// MTLSFormats are the formats a forwarded certificate may come in.
+var MTLSFormats = []string{MTLSFormatRFC9440, MTLSFormatEscapedPEM, MTLSFormatBase64DER, MTLSFormatXFCC}
+
+// DefaultMTLSHeader is the header a format comes in when mtls.header is
+// not set.
+func DefaultMTLSHeader(format string) string {
+	switch format {
+	case MTLSFormatEscapedPEM:
+		return "X-SSL-Client-Cert"
+	case MTLSFormatBase64DER:
+		return "X-Forwarded-Tls-Client-Cert"
+	case MTLSFormatXFCC:
+		return "X-Forwarded-Client-Cert"
+	}
+	return "Client-Cert"
+}
+
+// set says whether any mTLS setting is given.
+func (m MTLS) set() bool { return m.Format != "" || m.Header != "" || m.Required }
+
+// reservedMTLSHeaders are request headers forward-auth reads for
+// something else, so a certificate cannot come in them.
+var reservedMTLSHeaders = []string{"Authorization", "Cookie", "Dpop", "Host", "X-Forwarded-For",
+	"X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Uri", "X-Forwarded-Method", "X-Original-Url", "X-Original-Method"}
+
+func (m MTLS) validate(path string, pc *Result) {
+	if m.Format == "" {
+		if m.Header != "" || m.Required {
+			pc.Errorf(path+".format", "is required: name the format the proxy forwards the client certificate in (%s)", strings.Join(MTLSFormats, ", "))
+		}
+		return
+	}
+	if !slices.Contains(MTLSFormats, m.Format) {
+		pc.Errorf(path+".format", "%q is not a certificate format (use one of %s)", m.Format, strings.Join(MTLSFormats, ", "))
+	}
+	if m.Header == "" {
+		return
+	}
+	if !isHeaderName(m.Header) {
+		pc.Errorf(path+".header", "%q is not an HTTP header name", m.Header)
+	} else if slices.Contains(reservedMTLSHeaders, http.CanonicalHeaderKey(m.Header)) {
+		pc.Errorf(path+".header", "%s carries something else to forward-auth; name the header the proxy puts the client certificate in", m.Header)
+	}
+}
+
+// isHeaderName reports whether s is an RFC 9110 field name (a token).
+func isHeaderName(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // DPoP says how an app checks DPoP proofs (RFC 9449). Every app that
@@ -655,12 +750,16 @@ func validateBearer(pc *Result, path string, a *App, providers map[string]int, a
 			}
 		}
 		b.DPoP.validate(bp+".dpop", pc)
+		b.MTLS.validate(bp+".mtls", pc)
 	} else {
 		if b.MaxLifetime != 0 {
 			pc.Warnf(bp+".max_lifetime", "has no effect without bearer.audiences")
 		}
 		if b.DPoP.set() {
 			pc.Warnf(bp+".dpop", "has no effect without bearer.audiences")
+		}
+		if b.MTLS.set() {
+			pc.Warnf(bp+".mtls", "has no effect without bearer.audiences")
 		}
 		if b.Introspect != "" {
 			pc.Warnf(bp+".introspect", "has no effect without bearer.audiences")

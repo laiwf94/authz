@@ -1,6 +1,8 @@
 package jose
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +63,13 @@ type AccessExpect struct {
 type Confirmation struct {
 	JKT     string `json:"jkt,omitempty"`
 	X5TS256 string `json:"x5t#S256,omitempty"`
+}
+
+// CertificateThumbprint is the x5t#S256 of a DER certificate (RFC 8705
+// section 3.1): its SHA-256, base64url without padding.
+func CertificateThumbprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // AccessClaims is a verified access token.

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -438,7 +439,7 @@ func TestReadAccessCredential(t *testing.T) {
 			r.Header.Add("DPoP", v)
 		}
 		got, present := readAccessCredential(r)
-		if got != c.want || present != c.present {
+		if !reflect.DeepEqual(got, c.want) || present != c.present {
 			t.Errorf("%q %d proofs: %+v %v, want %+v %v", c.authz, len(c.proofs), got, present, c.want, c.present)
 		}
 	}

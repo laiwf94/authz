@@ -37,9 +37,11 @@ const (
 	// ReasonBearerIssuer is a token whose iss names none of the app's
 	// OpenID Connect providers.
 	ReasonBearerIssuer = oidc.ReasonAccessTokenPrefix + "unknown_issuer"
-	// ReasonBearerBound is a sender-constrained token (one with cnf)
-	// presented as a plain bearer token: without the DPoP proof or the
-	// client certificate it is bound to, it could be a stolen one.
+	// ReasonBearerBound is a DPoP-bound token presented as a plain
+	// bearer token, or a certificate-bound one on an app that is not
+	// forwarded client certificates (no bearer.mtls): without the DPoP
+	// proof or the client certificate it is bound to, it could be a
+	// stolen one.
 	ReasonBearerBound = oidc.ReasonAccessTokenPrefix + "sender_constrained"
 	// ReasonBearerValid is the bearer metric's result for a verified token.
 	ReasonBearerValid = "valid"
@@ -59,6 +61,8 @@ type bearerApp struct {
 	introspect *provider
 	// dpop is how DPoP proofs are checked (bearer.dpop).
 	dpop dpopSettings
+	// mtls is how certificate-bound tokens are checked (bearer.mtls).
+	mtls mtlsSettings
 }
 
 // bearerCredential reads the request's Bearer credential. present is false
@@ -149,10 +153,12 @@ func (s *Server) verifyBearer(ctx context.Context, a *app, c accessCred, rq proo
 	switch {
 	case c.dpop:
 		reason = s.checkDPoP(a, c, cnf, rq)
-	case cnf != nil:
+	case cnf != nil && cnf.JKT != "":
 		reason = ReasonBearerBound
 	case a.bearer.dpop.required:
 		reason = ReasonBearerDPoPRequired
+	default:
+		reason = checkCertificate(a, cnf, c.cert)
 	}
 	if reason != "" {
 		res.token, res.reason, res.outage = nil, reason, reason == ReasonDPoPReplayFull

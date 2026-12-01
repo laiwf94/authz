@@ -628,7 +628,7 @@ a token minted for another API is refused; `exp`, `nbf`, `iat` and
 `bearer.max_lifetime` (24 hours by default); and `sub`, `client_id` and
 `jti`, which RFC 9068 requires. `scope` must be RFC 6749 scope tokens
 separated by single spaces, and `cnf` (RFC 7800) a `jkt` or `x5t#S256`
-SHA-256 thumbprint, kept for the DPoP and mTLS checks that come next.
+SHA-256 thumbprint, kept for the DPoP and certificate checks below.
 Every refusal has a stable reason (`wrong_token_type`, `wrong_audience`,
 `algorithm_not_allowed`, `lifetime_too_long`...). `oidc.Provider.VerifyAccessToken`
 uses the provider's JWKS cache, with the same once-a-minute refetch for an
@@ -667,8 +667,10 @@ when none does), whose `VerifyAccessToken` then checks everything,
 refused as `access_token_sender_constrained`: without the DPoP proof or
 the client certificate it is bound to, it may be a stolen one (RFC 9449
 section 7.2). A DPoP-bound token comes as a DPoP credential instead (see
-DPoP below); a certificate-bound one is refused the same way until the
-mTLS check lands.
+DPoP below). A certificate-bound one comes as Bearer, and is checked
+against the client certificate the proxy forwards on an app with
+`bearer.mtls` (see Certificate-bound tokens below); on any other app it is
+refused the same way.
 
 A verified token is decided by `decide`, the function sessions go
 through, with the token's identity and its `auth_time` and `acr` for
@@ -828,6 +830,54 @@ forward-auth would. On ES256 the proof check costs about 80 µs, much of
 it the signature (`BenchmarkVerifyDPoPProofES256`). A whole DPoP request,
 token and proof and replay cache, costs about 130 µs
 (`BenchmarkForwardDPoP`).
+
+**Certificate-bound tokens.** A token whose `cnf` has an `x5t#S256`
+(RFC 8705) is good only over a TLS connection on which the client proved
+it holds that certificate's key
+([internal/authn/server/mtls.go](../internal/authn/server/mtls.go)). The
+connection ends at the proxy, so the proxy forwards the certificate it
+saw in a header of the forward-auth request, in the format
+`bearer.mtls.format` names: `rfc9440` (`Client-Cert: :base64 DER:`),
+`escaped-pem` (nginx's `$ssl_client_escaped_cert`), `base64-der`
+(Traefik's `passTLSClientCert`, the leaf first) or `xfcc` (Envoy's
+`x-forwarded-client-cert` with exactly one element, read for its `Hash`
+or its `Cert`, which must agree when both are there; a second element
+means a proxy chain whose client is ambiguous and is refused). The
+gateway reads nothing else of the certificate: the bytes must be one DER
+SEQUENCE, and their SHA-256 must equal the token's thumbprint, compared in
+constant time. Chain, expiry and key usage are the proxy's to check when
+it asks for the certificate; RFC 8705 section 3 makes the binding the
+hash alone, which is what lets self-signed client certificates work.
+
+The header is the weak point, so it is treated as one. It is read only
+for a certificate-bound token, only on an app with `bearer.mtls`, and
+believed only when the forward-auth request comes straight from one of
+the gateway's `trusted_proxies` (`mtls_untrusted_proxy` otherwise, even
+with the right certificate in it). nginx's `auth_request` copies the
+client's headers into the subrequest, so the proxy must set the header
+itself on every request, which replaces a client's copy; a certificate is
+public, so a header a client could write proves nothing. More than one
+header is `mtls_certificate_malformed`, as is anything that does not
+decode to a certificate in the app's format or is over 32 KiB. A request
+without one is `mtls_certificate_missing`, and another certificate is
+`mtls_certificate_mismatch`: a stolen token sent over the thief's own
+connection. Each is a 401 `invalid_token` in the Bearer scheme naming the
+reason (section 3). A token bound to a DPoP key as well comes as DPoP and
+needs both: the certificate is checked after the proof's key and before
+the proof's `jti` takes a place in the replay cache, so a request refused
+for its certificate costs the cache nothing. Sent as Bearer it is refused
+as `access_token_sender_constrained`, as any DPoP-bound token is.
+Introspection answers with a `cnf` bind the same way. On an app without
+`bearer.mtls` a certificate-bound token is refused as
+`access_token_sender_constrained`, and `bearer.mtls.required` refuses
+every token that is not certificate-bound as
+`access_token_not_certificate_bound`. Explain has no certificate, so it
+says a certificate-bound token would be refused as
+`mtls_certificate_missing`, as forward-auth says of a request without
+one. Reading and hashing the certificate costs about 1.3 µs in the
+`rfc9440` format and 10 µs in `xfcc` (`BenchmarkForwardedThumbprint`); a
+whole check of a certificate-bound ES256 token costs about 65 µs
+(`BenchmarkForwardMTLS`), nearly all of it the token's signature.
 
 ### Key rings in the gateway
 

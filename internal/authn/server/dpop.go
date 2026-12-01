@@ -19,8 +19,9 @@ import (
 // as a Bearer token is; then the proof (jose.VerifyDPoPProof) against the
 // original request's method and URL, the token's hash and, on an app with
 // bearer.dpop.nonce, a nonce the gateway gave out; then that the proof's
-// key is the one the token's cnf.jkt names; and last that the proof's jti
-// was not seen before. Only a request that passed every other check uses
+// key is the one the token's cnf.jkt names; then, for a token bound to a
+// client certificate as well, that certificate (mtls.go); and last that
+// the proof's jti was not seen before. Only a request that passed every other check uses
 // up a place in the replay cache.
 
 // Reasons for DPoP requests, beside jose's ReasonDPoP reasons.
@@ -96,6 +97,9 @@ type accessCred struct {
 	dpop     bool
 	proof    string
 	proofBad bool
+	// cert is the client certificate the proxy forwarded, for a token
+	// bound to one (bearer.mtls).
+	cert clientCert
 }
 
 // readAccessCredential reads a Bearer or DPoP credential. present is false
@@ -142,10 +146,6 @@ func (s *Server) checkDPoP(a *app, c accessCred, cnf *jose.Confirmation, rq proo
 	if cnf == nil || cnf.JKT == "" {
 		return ReasonBearerNotBound
 	}
-	if cnf.X5TS256 != "" {
-		// Bound to a certificate as well, which is not checked here.
-		return ReasonBearerBound
-	}
 	if c.proofBad {
 		return ReasonDPoPProofHeader
 	}
@@ -162,6 +162,11 @@ func (s *Server) checkDPoP(a *app, c accessCred, cnf *jose.Confirmation, rq proo
 	}
 	if p.JKT != cnf.JKT {
 		return ReasonDPoPKeyMismatch
+	}
+	// A token bound to a certificate as well needs it too, checked
+	// before the proof takes a place in the replay cache.
+	if r := checkCertificate(a, cnf, c.cert); r != "" {
+		return r
 	}
 	sum := sha256.Sum256([]byte(p.JKT + "\x00" + p.JTI))
 	switch fresh, full := s.dpopSeen.claim(sum, p.Expires, now); {
