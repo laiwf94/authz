@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
@@ -54,11 +53,14 @@ func (i *IdP) discovery(w http.ResponseWriter, _ *http.Request) {
 		"jwks_uri":                              iss + "/jwks",
 		"userinfo_endpoint":                     iss + "/userinfo",
 		"end_session_endpoint":                  iss + "/logout",
+		"device_authorization_endpoint":         iss + "/device_authorization",
+		"revocation_endpoint":                   iss + "/revoke",
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"code_challenge_methods_supported":      []string{"S256"},
-		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post", "none"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token", DeviceCodeGrant},
 		"scopes_supported":                      []string{"openid", "email", "profile", "groups"},
 		"acr_values_supported":                  []string{ACRPassword, ACRMFA},
 		"backchannel_logout_supported":          true,
@@ -104,7 +106,7 @@ func (i *IdP) checkAuthorize(q url.Values) (string, int) {
 	if c == nil {
 		return "unknown client_id", http.StatusBadRequest
 	}
-	if !contains(c.RedirectURIs, q.Get("redirect_uri")) {
+	if !redirectAllowed(c, q.Get("redirect_uri")) {
 		return "redirect_uri is not registered for this client", http.StatusBadRequest
 	}
 	if q.Get("response_type") != "code" {
@@ -203,15 +205,8 @@ func (i *IdP) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
-	clientID, secret, basic := r.BasicAuth()
-	if basic {
-		clientID, _ = url.QueryUnescape(clientID)
-		secret, _ = url.QueryUnescape(secret)
-	} else {
-		clientID, secret = f.Get("client_id"), f.Get("client_secret")
-	}
-	c := i.client(clientID)
-	if c == nil || subtle.ConstantTimeCompare([]byte(c.Secret), []byte(secret)) != 1 {
+	clientID, ok := i.clientAuth(r)
+	if !ok {
 		tokenError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
 		return
 	}
@@ -224,8 +219,11 @@ func (i *IdP) token(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		i.refreshGrant(w, clientID, f.Get("refresh_token"))
 		return
+	case DeviceCodeGrant:
+		i.deviceToken(w, clientID, f.Get("device_code"))
+		return
 	default:
-		tokenError(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token")
+		tokenError(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code, refresh_token and device_code")
 		return
 	}
 	i.mu.Lock()
@@ -241,27 +239,37 @@ func (i *IdP) token(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
 	}
+	i.issueTokens(w, clientID, g.user, g.sid, g.nonce, g.authTime, g.acr)
+}
+
+// issueTokens answers a grant with an access token, an ID token and a
+// refresh token for u in a new provider session sid. nonce is left out of
+// the ID token when empty (a device grant has none).
+func (i *IdP) issueTokens(w http.ResponseWriter, clientID string, u *User, sid, nonce string, authTime time.Time, acr string) {
 	access := randomString()
 	now := i.cfg.Now()
 	i.mu.Lock()
-	i.tokens[access] = &grant{client: clientID, user: g.user, expires: now.Add(tokenTTL)}
-	i.sessions[g.sid] = &grant{client: clientID, user: g.user, sid: g.sid}
+	i.tokens[access] = &grant{client: clientID, user: u, expires: now.Add(tokenTTL)}
+	i.sessions[sid] = &grant{client: clientID, user: u, sid: sid}
 	i.mu.Unlock()
 	atHash := sha256.Sum256([]byte(access))
 	claims := map[string]any{
-		"iss": i.cfg.Issuer, "sub": g.user.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
-		"iat": now.Unix(), "nonce": g.nonce, "sid": g.sid, "email": g.user.Email, "email_verified": true,
-		"name": g.user.Name, "groups": g.user.Groups, "auth_time": g.authTime.Unix(), "acr": g.acr,
+		"iss": i.cfg.Issuer, "sub": u.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
+		"iat": now.Unix(), "sid": sid, "email": u.Email, "email_verified": true,
+		"name": u.Name, "groups": u.Groups, "auth_time": authTime.Unix(), "acr": acr,
 		"at_hash": base64.RawURLEncoding.EncodeToString(atHash[:16]),
 	}
-	addClaims(claims, g.user.Claims)
+	if nonce != "" {
+		claims["nonce"] = nonce
+	}
+	addClaims(claims, u.Claims)
 	idToken, err := i.SignJWT(claims)
 	if err != nil {
 		tokenError(w, http.StatusInternalServerError, "server_error", "signing failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer",
-		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(clientID, g.user, g.sid)})
+		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(clientID, u, sid)})
 }
 
 // SignJWT signs claims with the IdP's RSA key (RS256).

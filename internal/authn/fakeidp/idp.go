@@ -1,6 +1,7 @@
 // Package fakeidp is a small identity provider for tests and the demo. It
 // speaks OpenID Connect (discovery, authorize with PKCE, token, JWKS,
-// userinfo, end-session, back-channel logout) and SAML 2.0 (metadata, HTTP-Redirect SSO, signed
+// userinfo, end-session, back-channel logout, the device grant, loopback
+// redirects for native clients, revocation) and SAML 2.0 (metadata, HTTP-Redirect SSO, signed
 // and optionally encrypted HTTP-POST responses, single logout over
 // HTTP-Redirect and HTTP-POST) for a fixed list of users.
 //
@@ -124,6 +125,9 @@ type Config struct {
 	// it never asks for the OTP and always reports ACRPassword (SAML:
 	// PasswordProtectedTransport).
 	IgnoreACR bool
+	// DeviceInterval is the polling interval the device authorization
+	// endpoint gives clients; zero is DeviceInterval (five seconds).
+	DeviceInterval time.Duration
 }
 
 // IdP is the identity provider. It is safe for concurrent use.
@@ -152,6 +156,10 @@ type IdP struct {
 	opaque         map[string]*opaque
 	introspections int
 	introDown      bool
+
+	// Native clients (device.go).
+	devices     map[string]*deviceGrant // by device code
+	revocations int
 
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
@@ -192,6 +200,10 @@ func New(cfg Config) (*IdP, error) {
 	i.mux.HandleFunc("GET /userinfo", i.userinfo)
 	i.mux.HandleFunc("POST /introspect", i.introspect)
 	i.mux.HandleFunc("GET /logout", i.endSession)
+	i.mux.HandleFunc("POST /device_authorization", i.deviceAuthorization)
+	i.mux.HandleFunc("GET /device", i.deviceForm)
+	i.mux.HandleFunc("POST /device", i.deviceSubmit)
+	i.mux.HandleFunc("POST /revoke", i.revoke)
 	i.mux.HandleFunc("GET /saml/metadata", i.samlMetadata)
 	i.mux.HandleFunc("GET /saml/sso", i.samlForm)
 	i.mux.HandleFunc("POST /saml/sso", i.samlSubmit)

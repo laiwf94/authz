@@ -294,6 +294,18 @@ the new session is made, so a provider that ignores the request gets a
 403 page, not a redirect loop
 ([internal/authn/policy](internal/authn/policy/stepup.go)).
 
+For APIs, an app with `bearer.audiences` takes access tokens: JWTs
+(RFC 9068), opaque tokens through introspection, and tokens bound to a
+DPoP key or a client certificate. `authz login` gives a developer such a
+token on the command line, through the browser or, over SSH, a device
+code, and keeps it in the system keychain where there is one
+([docs/DESIGN.md](docs/DESIGN.md#developer-tokens-authz-login-85)):
+
+```console
+$ authz login -issuer https://idp.example -client-id authz-cli
+$ curl -H "Authorization: Bearer $(authz login token)" https://api.example/
+```
+
 `POST /admin/explain` on the gateway's admin listener says why a request
 would be allowed or denied, without making it:
 `{"url": "https://wiki.example.com/docs/plan", "method": "PUT", "session": "<id>"}`
@@ -675,6 +687,7 @@ internal/authz/api          HTTP API, auth, errors, logging, metrics wiring
 internal/authz/golden       end-to-end transcript of the API, recorded from grantd
 cmd/authz/internal/gateway  authz gateway (formerly wicket): environment, startup, check
 cmd/authz/internal/fakeidp  authz fakeidp: test OIDC and SAML identity provider
+cmd/authz/internal/login    authz login: developer sign-in, tokens for CLI use, keychain storage
 internal/authn/...          sign-on: forward-auth server, OIDC, SAML, sessions, policy
 internal/authn/golden/e2e   the gateway's end-to-end golden transcripts
 cmd/authz/internal/mcp      authz mcp (formerly toolgate): config, serve, audit verify, policy test and explain, tokens

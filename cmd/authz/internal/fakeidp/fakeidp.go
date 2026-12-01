@@ -8,7 +8,8 @@
 //
 // The config file lists the issuer URL, OpenID Connect clients and SAML
 // service providers; see examples/fakeidp.json. Client secrets come from
-// the environment variable named by secret_env. The demo users are alice,
+// the environment variable named by secret_env; a client marked "public"
+// has none. The demo users are alice,
 // bob and carol (passwords alice-pass, bob-pass, carol-pass).
 //
 // gencert writes a throwaway CA (ca.pem), a TLS certificate for the hosts
@@ -86,8 +87,11 @@ func Run(ctx context.Context, args []string, getenv func(string) string, _ io.Re
 type fileConfig struct {
 	Issuer  string `json:"issuer"`
 	Clients []struct {
-		ID                     string   `json:"id"`
-		SecretEnv              string   `json:"secret_env"`
+		ID        string `json:"id"`
+		SecretEnv string `json:"secret_env"`
+		// Public registers a client without a secret, as a native or
+		// command-line client is ("authz login"); it has no secret_env.
+		Public                 bool     `json:"public"`
 		RedirectURIs           []string `json:"redirect_uris"`
 		PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
 	} `json:"clients"`
@@ -115,9 +119,14 @@ func loadConfig(path string, getenv func(string) string) (fakeidp.Config, error)
 	}
 	cfg.Issuer = fc.Issuer
 	for _, c := range fc.Clients {
-		secret := getenv(c.SecretEnv)
-		if secret == "" {
-			return cfg, fmt.Errorf("client %s: environment variable %q is empty", c.ID, c.SecretEnv)
+		secret := ""
+		switch {
+		case c.Public && c.SecretEnv != "":
+			return cfg, fmt.Errorf("client %s: a public client has no secret_env", c.ID)
+		case !c.Public:
+			if secret = getenv(c.SecretEnv); secret == "" {
+				return cfg, fmt.Errorf("client %s: environment variable %q is empty", c.ID, c.SecretEnv)
+			}
 		}
 		cfg.Clients = append(cfg.Clients, fakeidp.Client{ID: c.ID, Secret: secret, RedirectURIs: c.RedirectURIs,
 			PostLogoutRedirectURIs: c.PostLogoutRedirectURIs})

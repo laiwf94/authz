@@ -24,8 +24,9 @@ func TestGencertAndServeTLS(t *testing.T) {
 		}
 	}
 	cfg := map[string]any{
-		"issuer":  "https://127.0.0.1",
-		"clients": []any{map[string]any{"id": "c", "secret_env": "FAKE_SECRET", "redirect_uris": []string{"https://gw/cb"}}},
+		"issuer": "https://127.0.0.1",
+		"clients": []any{map[string]any{"id": "c", "secret_env": "FAKE_SECRET", "redirect_uris": []string{"https://gw/cb"}},
+			map[string]any{"id": "cli", "public": true, "redirect_uris": []string{"http://127.0.0.1/callback"}}},
 		"service_providers": []any{map[string]any{"entity_id": "https://gw/md", "acs_url": "https://gw/acs", "sign_assertion": true,
 			"encrypt_cert_file": filepath.Join(dir, "sp.pem"), "request_cert_file": filepath.Join(dir, "sp.pem")}},
 	}
@@ -94,6 +95,7 @@ func TestServePlainAndErrors(t *testing.T) {
 		"missing file":   {"-config", filepath.Join(dir, "missing.json")},
 		"bad json":       {"-config", write("bad.json", "{")},
 		"empty secret":   {"-config", write("sec.json", `{"issuer":"http://x","clients":[{"id":"c","secret_env":"NOPE"}]}`)},
+		"public secret":  {"-config", write("pub.json", `{"issuer":"http://x","clients":[{"id":"c","public":true,"secret_env":"HOME"}]}`)},
 		"bad issuer":     {"-config", write("iss.json", `{"issuer":"nope"}`)},
 		"missing cert":   {"-config", write("cert.json", `{"issuer":"http://x","service_providers":[{"entity_id":"e","encrypt_cert_file":"/missing"}]}`)},
 		"bad cert":       {"-config", write("badcert.json", `{"issuer":"http://x","service_providers":[{"entity_id":"e","request_cert_file":"`+write("x.pem", "x")+`"}]}`)},

@@ -879,6 +879,81 @@ one. Reading and hashing the certificate costs about 1.3 µs in the
 whole check of a certificate-bound ES256 token costs about 65 µs
 (`BenchmarkForwardMTLS`), nearly all of it the token's signature.
 
+### Developer tokens: authz login (#85)
+
+`authz login` gives a developer an access token for the command line,
+for an API that `authz gateway` protects with bearer tokens or any other
+([internal/authn/devlogin](../internal/authn/devlogin),
+[cmd/authz/internal/login](../cmd/authz/internal/login/login.go)):
+
+```console
+$ authz login -issuer https://idp.example -client-id authz-cli
+$ curl -H "Authorization: Bearer $(authz login token)" https://api.example/
+$ authz login status
+$ authz login logout
+```
+
+It is an OAuth native client (RFC 8252), public unless
+`-client-secret-env` names the variable holding a secret, which is read
+at each use and never stored. Register it at the provider with the
+redirect URI `http://127.0.0.1/callback` (any port) and the device code
+grant.
+
+**Two flows.** The loopback flow is the authorization code flow with
+PKCE (S256) through the system browser. It listens on `127.0.0.1` (never
+`localhost`, which can resolve elsewhere) on a port it picks and takes the
+first redirect carrying the login's `state`. A redirect with another
+state, or with an RFC 9207 `iss` naming another provider, gets a 400 page
+and the login keeps waiting for the real one; a provider that advertises
+`authorization_response_iss_parameter_supported` must send `iss`. The
+browser is started without a shell (`open`, `xdg-open` or `rundll32`), so
+nothing in the URL is interpreted, and the URL is printed in case it does
+not start. The device flow (RFC 8628) prints the code and the
+verification URI, which must be https since a person opens it, and polls
+at the provider's interval. `slow_down` adds five seconds to every later
+poll, an answer that is no OAuth error (an outage) doubles the wait, and
+`access_denied`, `expired_token` or the code's own lifetime ends it.
+`-flow auto` takes the device flow over SSH, on Linux and the BSDs
+without `DISPLAY` or `WAYLAND_DISPLAY`, or with `-no-browser`, when the
+provider has it, and the loopback flow otherwise.
+
+**What is checked.** Discovery must name the issuer asked for, and every
+endpoint must be https. The ID token is verified with the provider's keys
+(fetched once more for an unknown `kid`), then `iss`, `aud`, `azp`,
+`exp`, `iat`, `sub`, the login's `nonce` and `at_hash` when present. A
+refreshed ID token must have the same `sub` (Core 12.2). `-resource`
+sends RFC 8707 resource indicators on the authorization, device and token
+requests, so the provider can mint a token whose audience is the API's
+`bearer.audiences`.
+
+**Where tokens are kept.** In the macOS login keychain through
+`security`, or the Secret Service (GNOME Keyring, KWallet) through
+`secret-tool` when a session bus is there, so authz links no platform
+library. The secret goes in on standard input, never on a command line
+where the process list would show it, hex encoded, and it is read back
+after every save. With `-store auto` (the default) a keychain that refuses
+the login hands it to the file store, with a message. The file store is
+`$AUTHZ_LOGIN_DIR` or `authz/logins` under the user's configuration
+directory: a 0700 directory, one 0600 file per profile, written through a
+rename. A file others can read is refused, as ssh refuses such a key.
+Windows has no tool that reads a credential back, so it uses the file.
+`-profile` (or `AUTHZ_PROFILE`) keeps several logins apart.
+
+**Renewal and logout.** `authz login token` prints the access token, and
+first renews it with the refresh token when it expires within
+`-min-valid` (a minute by default). If the provider rotated the refresh
+token for another `authz login token` running at the same time, the
+login that one stored is used. A refused refresh exits 3 (run `authz
+login` again) and an outage exits 1, so scripts can tell them apart.
+`authz login logout` revokes the refresh token and then the access token
+at the provider's revocation endpoint (RFC 7009) and forgets the login.
+If revocation fails the login is still forgotten and the exit code is 1.
+
+`authz fakeidp` speaks all of this for tests and demos: the device grant
+with its user codes, slow-down and expiry, loopback redirects on any port
+for a client registered without one, public clients (`"public": true`)
+and revocation.
+
 ### Key rings in the gateway
 
 Without a keys file the gateway keeps wicket's two key lists.

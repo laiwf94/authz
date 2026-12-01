@@ -5,6 +5,7 @@
 //	authz gateway    the single sign-on gateway (formerly wicket)
 //	authz check      validate configuration and schema files without starting anything
 //	authz ctl        talk to a running authz serve: schema, relationships and checks
+//	authz login      sign in to an OpenID provider and get an access token for CLI use
 //	authz mcp        the MCP gateway for AI agents (formerly toolgate)
 //	authz audit      verify the platform's audit log across its segments
 //	authz version    print the build's version
@@ -41,6 +42,7 @@ import (
 	"github.com/laiwf94/authz/cmd/authz/internal/ctl"
 	"github.com/laiwf94/authz/cmd/authz/internal/fakeidp"
 	"github.com/laiwf94/authz/cmd/authz/internal/gateway"
+	"github.com/laiwf94/authz/cmd/authz/internal/login"
 	"github.com/laiwf94/authz/cmd/authz/internal/mcp"
 	"github.com/laiwf94/authz/cmd/authz/internal/mcpfake"
 	"github.com/laiwf94/authz/cmd/authz/internal/runcmd"
@@ -69,6 +71,7 @@ var commands = []command{
 	{name: "check", summary: checkcmd.Summary, run: checkcmd.Run},
 	{name: "run", summary: runcmd.Summary, run: runcmd.Run},
 	{name: "ctl", summary: ctl.Summary, run: ctl.Run},
+	{name: "login", summary: login.Summary, run: login.Run},
 	{name: "mcp", summary: mcp.Summary, run: mcp.Run},
 	{name: "audit", summary: auditcmd.Summary, run: auditcmd.Run},
 	{name: "mcpfake", summary: mcpfake.Summary, hidden: true, run: mcpfake.Run},
