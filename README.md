@@ -452,6 +452,18 @@ policy language, approvals, pinning, both MCP eras and the move from the
 toolgate binary are in [toolgate/README.md](toolgate/README.md) and
 [toolgate/docs/DESIGN.md](toolgate/docs/DESIGN.md).
 
+A rule can hold a call for human approval: approvers named in the rule or
+found through the authorization engine (the repository's owners, the
+on-call group), each with their own admin credential and role, and with
+`approvals_required` more than one of them, any denial winning. Requests,
+partial approvals and grants live in the state directory, so a gateway
+restarted or killed while a call waits keeps them, and a grant runs once.
+Each event is posted to webhooks signed the Standard Webhooks way;
+[examples/approvalhook](examples/approvalhook) is a receiver that checks
+the signatures with the standard library only. A production deploy that
+needs two approvers across a gateway restart, with every event verified by
+a receiver, is `TestMCPDeployNeedsTwoApproversAcrossRestart`.
+
 `TOOLGATE_KEYS_FILE` (or `keys_file` in the mcp section) moves the agent
 token signing keys onto a rotating `agent` key ring in the process's key
 ring file, which the first start fills from `TOOLGATE_SIGNING_KEYS` so no

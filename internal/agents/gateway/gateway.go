@@ -112,6 +112,12 @@ type Gateway struct {
 	upNames   []string
 	server    *mcp.Server
 	static    *keys.StaticStore
+
+	// waits ends when the gateway is stopping (EndWaits): calls waiting
+	// for an approval answer "pending" at once instead of holding up the
+	// drain, and calls that arrive after it do not wait.
+	waits    context.Context
+	endWaits context.CancelFunc
 }
 
 type upstream struct {
@@ -185,6 +191,7 @@ func New(opt Options) (*Gateway, error) {
 		approvals: approvals,
 		ups:       map[string]*upstream{},
 	}
+	g.waits, g.endWaits = context.WithCancel(context.Background())
 	res, err := c.NewResource()
 	if err != nil {
 		return nil, err
@@ -230,10 +237,19 @@ func New(opt Options) (*Gateway, error) {
 	return g, nil
 }
 
+// EndWaits is called when the gateway begins to stop, before its
+// listeners drain. Calls waiting for an approval decision (wait_seconds)
+// return at once with the pending answer, which tells the agent to call
+// again; the request and its approvals so far stay in the approval log
+// for the gateway that answers next. Calls that arrive later do not wait.
+// Without it, one waiting call holds the drain up for its whole wait.
+func (g *Gateway) EndWaits() { g.endWaits() }
+
 // Close delivers the approval events still queued, for up to five
 // seconds, and closes the approval log. The gateway must not serve calls
 // after it.
 func (g *Gateway) Close() error {
+	g.endWaits()
 	return errors.Join(g.stopWebhooks(), g.approvals.Close())
 }
 
@@ -841,8 +857,12 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 		g.notify(approval.EventRequested, req, "")
 	}
 	if out == approval.OutcomeOpened || out == approval.OutcomePending {
-		if wait := time.Duration(g.cfg.Approvals.WaitSeconds) * time.Second; wait > 0 {
-			out = g.approvals.Wait(ctx, req.ID, wait)
+		if wait := time.Duration(g.cfg.Approvals.WaitSeconds) * time.Second; wait > 0 && g.waits.Err() == nil {
+			wctx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(g.waits, cancel)
+			out = g.approvals.Wait(wctx, req.ID, wait)
+			stop()
+			cancel()
 		}
 	}
 	switch out {

@@ -235,8 +235,12 @@ writes no audit record and moves no tool call metric.
 Rules marked `requires_approval` park the call until an administrator approves
 or denies it on a separate admin API. A grant is bound to the agent, the tool
 and the SHA-256 of the exact arguments, works once and expires. The agent's
-request either waits for a configured time or gets a "pending" error and
-retries the same call.
+request either waits for a configured time (`approvals.wait_seconds`, up to
+60) or gets a "pending" error and retries the same call. A gateway that is
+stopping answers its waiting calls "pending" at once rather than holding its
+drain; the request and the approvals it has gathered are kept in the state
+directory, so the agent's retry on the restarted gateway carries on where it
+left off.
 
 A rule can say who may approve it with `approvers`: administrator IDs in
 `users`, a `relationship` in the authorization engine, or both, and an
@@ -292,7 +296,11 @@ the request's `arguments` are sent only with `include_arguments`, and its
 `arguments_sha256` always. Deliveries carry the Standard Webhooks headers
 `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256
 of "<id>.<timestamp>.<raw body>">` under the secret in `secret_env` (at least
-32 bytes); `approval.Verify` checks one in Go. To rotate, set
+32 bytes); `approval.Verify` checks one in Go, and
+[`examples/approvalhook`](../examples/approvalhook) is a receiver that checks
+them with the standard library only (the timestamp within five minutes, the
+HMAC over the raw body in constant time, a retried `webhook-id` handled once),
+a model for one in any language. To rotate, set
 `previous_secret_env` to the old secret's variable: each delivery is then
 signed with both. Failed deliveries are retried with backoff and the same
 `webhook-id`, redirects are never followed, and the URL must be https and, as

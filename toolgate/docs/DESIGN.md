@@ -366,6 +366,13 @@ the agent id, the namespaced tool and the SHA-256 of the canonical arguments
   none comes it returns `-31004` with the request id and expiry, and the agent
   retries the same call later. Retrying is the poll: no separate status
   endpoint is needed, and the retry goes through every other check again.
+  When the gateway is told to stop (SIGTERM or SIGINT), every waiting call
+  is answered with that same `-31004` at once, before the listeners drain,
+  and calls that arrive during the drain do not wait. The request and its
+  approvals so far are in the approval log, so the agent's retry on the
+  next gateway joins the same request; without this, one waiting call would
+  hold the drain for its whole wait (up to 60 s, past the 20 s drain
+  timeout) and then lose its connection.
 
 A rule with `approvals_required` above one needs that many approvals, each
 from a different administrator, before the grant exists. The store keeps the
@@ -443,6 +450,27 @@ or a decision never waits for a webhook: an event that finds the queue full is
 dropped and counted, and the decision itself is in the approval log and the
 audit log either way. On shutdown the gateway delivers what is queued for up
 to five seconds.
+
+`examples/approvalhook` is a receiver written against the standard library
+only, as a reference for receivers in other languages: it checks the
+timestamp and every `v1` signature over the raw bytes before parsing the
+body, answers 401 (which the gateway does not retry) to anything else, and
+handles a retried `webhook-id` once, forgetting ids once their deliveries
+would be stale anyway. Its tests feed it deliveries signed by the
+gateway's own code and by the notifier over TLS through the egress guard,
+and check fourteen kinds of wrong delivery.
+
+`TestMCPDeployNeedsTwoApproversAcrossRestart` (`cmd/authz`) puts it
+together through the binary: a production deploy needs carol and dave;
+the agent's call waits; carol approves; the gateway gets SIGTERM while the
+call waits and answers it "pending, one approval" within the drain; the
+agent calls again on the restarted gateway, which still holds carol's
+approval and refuses her a second one; dave approves while that call
+waits, and the deploy runs, once, on the upstream. A TLS receiver behind
+`private_networks` and `ca_file` verifies every delivery and sees
+requested, partially approved by carol, approved by carol and dave, and
+the next call's new request, each once, across the restart; a captured
+delivery altered in transit, or replayed under a new timestamp, is refused.
 
 ## Pinning tool definitions
 
@@ -591,6 +619,7 @@ interactive request the agent never agreed to.
 | Upstream redirects | Not followed (the credential would go along), 502 |
 | Upstream at concurrency limit | Waits up to 1 s, then 429 `-31009` with `Retry-After` |
 | Gateway restart | Pins, approvals and audit chain persist; rate buckets, quotas and sessions reset |
+| Gateway stopped while calls wait for approval | Each waiting call is answered `-31004` pending at once and the drain is not held up; the agent's retry joins the same request on the next gateway. `TestMCPDeployNeedsTwoApproversAcrossRestart` |
 
 ## Limits
 

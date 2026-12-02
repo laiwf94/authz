@@ -627,6 +627,9 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
+	// Calls waiting for an approval answer "pending" now, so the drain
+	// is not held up by a wait the agent can resume on the next gateway.
+	gw.EndWaits()
 	stop()
 	return <-done
 }

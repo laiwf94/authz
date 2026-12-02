@@ -47,7 +47,7 @@ jobs:
           m=github.com/laiwf94/authz
           go run scripts/coverage-floor.go -min 93.5 -rest authz \
             -group authn=$m/internal/authn,$m/internal/platform/jose,$m/internal/platform/seal,$m/internal/platform/config,$m/cmd/authz/internal/gateway,$m/cmd/authz/internal/fakeidp,$m/cmd/authz/internal/login,$m/examples/whoami \
-            -group agents=$m/internal/agents,$m/cmd/authz/internal/mcp,$m/cmd/authz/internal/mcpfake \
+            -group agents=$m/internal/agents,$m/cmd/authz/internal/mcp,$m/cmd/authz/internal/mcpfake,$m/examples/approvalhook \
             coverage.out
       # Absolute limits on single operations, a floor for every runner:
       # a gateway decision in an app with 1,000 path and claim rules under
