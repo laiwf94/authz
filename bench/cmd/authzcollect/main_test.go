@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,16 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			os.Exit(4)
 		}
-		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+		if os.Getenv("AUTHZCOLLECT_TLS") != "" {
+			// httptest's certificate, which the test trusts with -cacert.
+			srv := httptest.NewUnstartedServer(h)
+			srv.Listener.Close()
+			srv.Listener = ln
+			srv.StartTLS()
+			select {}
+		}
+		http.Serve(ln, h)
 		return
 	}
 	os.Exit(m.Run())
@@ -153,6 +163,42 @@ func TestColdStart(t *testing.T) {
 	t.Setenv("AUTHZCOLLECT_SERVE", "")
 	if code, _, stderr := runCmd(t, "coldstart", "-url", "http://"+addr+"/", "-runs", "1", "-timeout", "2s", "--", "false"); code != 1 || !strings.Contains(stderr, "exited before answering") {
 		t.Errorf("failing product: %d %q", code, stderr)
+	}
+}
+
+// -cacert makes an https URL served with a certificate of the
+// benchmark's own CA count as up.
+func TestColdStartCACert(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	dir := t.TempDir()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+	ca := filepath.Join(dir, "ca.pem")
+	write(t, ca, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+	t.Setenv("AUTHZCOLLECT_SERVE", addr)
+	t.Setenv("AUTHZCOLLECT_TLS", "1")
+	code, out, stderr := runCmd(t, "coldstart", "-url", "https://"+addr+"/", "-runs", "1", "-timeout", "5s",
+		"-cacert", ca, "--", os.Args[0], "-test.run=^$")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	var rep collect.ColdStartReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || len(rep.Runs) != 1 {
+		t.Fatalf("%v %+v", err, rep)
+	}
+	if code, _, stderr := runCmd(t, "coldstart", "-url", "https://"+addr+"/", "-runs", "1", "-timeout", "1s",
+		"--", os.Args[0], "-test.run=^$"); code != 1 || !strings.Contains(stderr, "no 200") {
+		t.Errorf("without -cacert: %d %q", code, stderr)
+	}
+	write(t, filepath.Join(dir, "empty.pem"), "nothing")
+	if code, _, stderr := runCmd(t, "coldstart", "-url", "https://"+addr+"/", "-cacert", filepath.Join(dir, "empty.pem"),
+		"--", "true"); code != 2 || !strings.Contains(stderr, "no PEM certificate") {
+		t.Errorf("a CA file with no certificate: %d %q", code, stderr)
 	}
 }
 

@@ -240,7 +240,10 @@ starting does not count. Each of `-runs` starts is stopped with SIGTERM
 answer at `-url` before a start, so a product left running never passes
 for a fast one. For a container the command is `docker run --rm ...`,
 which counts docker's own start too; the binary's own figure is the
-command run directly.
+command run directly. An https `-url` is checked against the system's CAs, or with
+`-cacert` against a CA of the benchmark's own, such as the one authz
+gateway's admin port serves a certificate of; a certificate that does not
+verify counts as not up yet.
 
 **Image size** is read from the registry manifest, anonymously, with the
 bearer token a registry asks for (Docker Hub, ghcr.io). From an index the
@@ -404,16 +407,22 @@ make bench-check                                     # BENCHMARKS.md is what ben
 
 `make bench-publish` runs `authzpublish` with `publish.json`, the plan of
 the published run, and is the one command for the quarterly re-runs. It
-needs docker with compose, jq, curl and go, and ports 5000, 13000, 18000,
-18080, 18081, 18380, 18443 and 19100 on 127.0.0.1. In order, it:
+needs docker with compose, jq, curl and go, and ports 5000, 13000, 14180,
+14181, 14182, 18000, 18080, 18081, 18180, 18280, 18380, 18443, 19000 and
+19100 on 127.0.0.1. In order, it:
 
 1. builds `authzbench` and `authzcollect` from the checkout;
 2. runs the plan's setup: a local registry, then `products/verify.sh`
    (authz, SpiceDB and OpenFGA up on fresh volumes with the dataset loaded
-   into each and their answers cross-checked) and `products/verify-mcp.sh`
-   (the MCP fake and the three gateways up and checked), both with
-   `KEEP=1` so the proved setups stay up to be measured, and pushes
-   `authz:bench` to the local registry so its size is read from a
+   into each and their answers cross-checked), `products/verify-mcp.sh`
+   (the MCP fake and the three gateways up and checked) and
+   `products/verify-identity.sh` (Keycloak, oauth2-proxy, authz gateway
+   and Zitadel up with the sign-in population imported, and sign-ins and
+   forward-auth proved on each), all with `KEEP=1` so the proved setups
+   stay up to be measured; reads the URL of a sign-in straight at Zitadel,
+   which names the client ID Zitadel assigned, from the state
+   verify-identity.sh keeps; and pushes `authz:bench` and the optimized
+   Keycloak image to the local registry so their sizes are read from a
    manifest like every other image's;
 3. measures each scenario's products one at a time, every product at the
    same rate and with the same authzbench flags: idle memory, a load run
@@ -422,7 +431,11 @@ needs docker with compose, jq, curl and go, and ports 5000, 13000, 18000,
    the first run that fails or misses `slo_p99_ms`, and cold starts
    (stop the service, then `authzcollect coldstart` of `docker compose up`
    in the foreground until the health URL answers, `cold_runs` times, then
-   bring it back up);
+   bring it back up). The scenarios are checks (authz, SpiceDB, OpenFGA),
+   forward-auth decisions (authz gateway, oauth2-proxy), OIDC sign-ins
+   (authz gateway and oauth2-proxy through Keycloak, Keycloak and Zitadel
+   on their own) and MCP tool calls (agentgateway, Kong and authz against
+   the upstream alone);
 4. measures every image from its registry;
 5. writes `bench/results/run.json` with the machine (CPU, vCPUs, memory,
    OS, kernel, cgroup version, docker and go, read from `/proc`,
@@ -439,11 +452,23 @@ or authzcollect process, so each result file records the exact command
 that made it and the report's method section prints it. The plan names
 everything a run measures: scenarios, products, their flags and keys,
 containers and cold start commands, images and the roadmap targets;
-variables `${SIZE}`, `${SEED}`, `${COMMIT}`, `${BENCH_CPUS}` and
-`${BENCH_MEMORY}` are filled in, `${KEYSPACE}` stands for the dataset's
-authzbench keyspace flags, and an unknown variable is an error rather than
-an empty string. A test checks that every image in the plan is the one
-`products/compose.yaml` runs and every container a compose service.
+variables `${SIZE}`, `${SEED}`, `${COMMIT}`, `${BENCH_CPUS}`,
+`${BENCH_MEMORY}` and `${CA}` are filled in, `${KEYSPACE}` stands for the
+dataset's authzbench keyspace flags, and an unknown variable is an error
+rather than an empty string. A setup step with `capture` keeps its
+command's trimmed output (which must not be empty) in a variable of that
+name for the steps and scenarios after it, and the method section shows
+it as `NAME=$(command)`. `ca` names the PEM file of the CA Keycloak and
+authz gateway serve certificates of (`products/tls/ca.pem`, made by
+verify-identity.sh): every wait checks an https URL against it, every cold
+start passes it to `authzcollect coldstart -cacert`, and the scenarios
+give it to authzbench as `-cacert ${CA}`. A cold start's `timeout`
+bounds one start (30 s if not set), two minutes for Keycloak and
+Zitadel. A test checks that every image in the plan is the one
+`products/compose.yaml` runs (a locally built one pushed by a setup step)
+and every container a compose service, and another runs the whole plan
+with commands faked, so a variable it names but never sets fails the
+build.
 
 `-size`, `-only`, `-warmup`, `-duration`, `-sweep-duration`, `-idle` and
 `-cold-runs` change a run for a trial; the published numbers come from

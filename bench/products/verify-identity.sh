@@ -21,7 +21,12 @@
 #   bench/products/verify-identity.sh             # SIZE=100k USERS=500
 #   SIZE=1m USERS=5000 bench/products/verify-identity.sh
 #
-# KEEP=1 leaves the containers and volumes up afterwards. Needs docker
+# KEEP=1 leaves the containers and volumes up afterwards, and writes what
+# the benchmark needs to measure them to state/ beside this script: the
+# imported users' credentials (state/credentials, one USER:PASSWORD a
+# line, for authzbench -login-credentials) and the URL a sign-in straight
+# at Zitadel starts at (state/zitadel-login-start), which names the
+# client ID Zitadel assigned. `make bench-publish` reads both. Needs docker
 # with compose, jq, curl and go. Uses ports 14180, 14181, 14182, 18180,
 # 18280 and 19000 on 127.0.0.1.
 set -euo pipefail
@@ -42,6 +47,8 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
+state="$DIR/state"
+rm -rf "$state"
 
 go build -o "$WORK/authzdata" "$REPO/bench/cmd/authzdata"
 go build -o "$WORK/authzbench" "$REPO/bench/cmd/authzbench"
@@ -185,6 +192,13 @@ bench gateway-auth -mix forward_auth=1 -rate "${BENCH_RATE:-200}" -forward-url "
   -forward-host app.bench.example -sessions 20 -login-start "$glogin"
 bench gateway-deny -mix forward_auth=1 -rate "${BENCH_RATE:-200}" -forward-url "$gateway/auth" \
   -forward-host app.bench.example -forward-expect 401
+
+if [[ ${KEEP:-0} == 1 ]]; then
+  mkdir -p "$state"
+  cp "$WORK/credentials" "$state/credentials"
+  printf '%s\n' "$zdirect" >"$state/zitadel-login-start"
+  echo "== kept: credentials and Zitadel's sign-in URL in $state"
+fi
 
 echo "== memory after the import"
 docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' \

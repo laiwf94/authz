@@ -1,5 +1,5 @@
 {
- "title": "authz against SpiceDB and OpenFGA on checks, and authz mcp against agentgateway and Kong on MCP tool calls",
+ "title": "authz against SpiceDB and OpenFGA on checks, authz gateway against oauth2-proxy, Keycloak and Zitadel on forward-auth and sign-in, and authz mcp against agentgateway and Kong on MCP tool calls",
  "dataset": {"size": "1m", "seed": 1},
  "limits": {"cpus": 2, "memory": "4g"},
  "defaults": {"warmup": "5s", "duration": "30s", "sweep_duration": "15s", "idle": "10s", "cold_runs": 10},
@@ -8,15 +8,24 @@
    "wait": "http://127.0.0.1:5000/v2/"},
   {"run": ["bench/products/verify.sh"], "env": {"KEEP": "1", "SIZE": "${SIZE}", "N": "2000"}},
   {"run": ["bench/products/verify-mcp.sh"], "env": {"KEEP": "1", "NO_BUILD": "1"}},
+  {"run": ["bench/products/verify-identity.sh"], "env": {"KEEP": "1", "SIZE": "${SIZE}", "USERS": "500"}},
+  {"run": ["cat", "bench/products/state/zitadel-login-start"], "capture": "ZITADEL_LOGIN_START"},
   {"run": ["docker", "tag", "authz:bench", "localhost:5000/authz:bench"]},
-  {"run": ["docker", "push", "-q", "localhost:5000/authz:bench"]}
+  {"run": ["docker", "push", "-q", "localhost:5000/authz:bench"]},
+  {"run": ["docker", "tag", "authz-bench-keycloak:26.8.2", "localhost:5000/authz-bench-keycloak:26.8.2"]},
+  {"run": ["docker", "push", "-q", "localhost:5000/authz-bench-keycloak:26.8.2"]}
  ],
  "teardown": [
   {"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "authz", "--profile", "spicedb", "--profile", "openfga",
-   "--profile", "mcp", "--profile", "registry", "down", "-v", "--remove-orphans"]}
+   "--profile", "mcp", "--profile", "keycloak", "--profile", "zitadel", "--profile", "registry", "down", "-v", "--remove-orphans"]},
+  {"run": ["rm", "-rf", "bench/products/state"]}
  ],
+ "ca": "bench/products/tls/ca.pem",
  "images": [
   "localhost:5000/authz:bench",
+  "localhost:5000/authz-bench-keycloak:26.8.2",
+  "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+  "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
   "authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
   "openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
   "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
@@ -77,6 +86,96 @@
    ]
   },
   {
+   "key": "forward-auth",
+   "title": "Forward-auth decisions",
+   "about": "The question a reverse proxy asks before passing a request on, for app.bench.example with the session cookie of one of twenty users signed in through Keycloak before the run: authz gateway answers 200 with the user's identity headers and a signed token, oauth2-proxy 202 with its X-Auth-Request headers. Both keep their sessions as in production, the gateway in its own log and oauth2-proxy in Redis, whose memory is not counted.",
+   "op": "forward_auth",
+   "slo_p99_ms": 10,
+   "rate": 1000,
+   "sweep": [2000, 4000, 8000, 16000],
+   "bench": ["-mix", "forward_auth=1", "-forward-host", "app.bench.example", "-sessions", "20",
+    "-cacert", "${CA}", "-login-credentials", "@bench/products/state/credentials", "-workers", "64"],
+   "products": [
+    {
+     "key": "authz", "name": "authz gateway", "version": "${COMMIT}", "image": "localhost:5000/authz:bench",
+     "container": "authz-bench-authz-gateway-1",
+     "bench": ["-forward-url", "https://127.0.0.1:14181/auth", "-login-start", "https://127.0.0.1:14181/login?app=bench&provider=keycloak"],
+     "cold_start": {
+      "url": "https://127.0.0.1:14182/readyz",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "--no-deps", "--no-log-prefix", "authz-gateway"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "stop", "authz-gateway"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "-d", "--no-deps", "authz-gateway"],
+                 "wait": "https://127.0.0.1:14182/readyz"}]
+     }
+    },
+    {
+     "key": "oauth2-proxy", "name": "oauth2-proxy", "version": "v7.15.6",
+     "image": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+     "container": "authz-bench-oauth2-proxy-1",
+     "bench": ["-forward-url", "http://127.0.0.1:14180/oauth2/auth", "-forward-expect", "202",
+      "-login-start", "http://127.0.0.1:14180/oauth2/start?rd=%2F", "-login-cookie", "_oauth2_proxy"],
+     "cold_start": {
+      "url": "http://127.0.0.1:14180/ping",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "--no-deps", "--no-log-prefix", "oauth2-proxy"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "stop", "oauth2-proxy"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "-d", "--no-deps", "oauth2-proxy"],
+                 "wait": "http://127.0.0.1:14180/ping"}]
+     }
+    }
+   ]
+  },
+  {
+   "key": "login",
+   "title": "OIDC sign-ins",
+   "about": "A whole browser sign-in with a user's name and password, from the first request to the session cookie, users drawn from the imported sign-in population. Through authz gateway and oauth2-proxy it includes Keycloak's login and the code exchange; straight at Keycloak and at Zitadel it ends at the redirect with the code. Each product's memory is its own container's: Keycloak's in the sign-ins through the gateway and oauth2-proxy is not counted, nor any product's PostgreSQL.",
+   "op": "oidc_login",
+   "slo_p99_ms": 1000,
+   "rate": 10,
+   "sweep": [20, 40, 80, 160],
+   "bench": ["-mix", "oidc_login=1", "-cacert", "${CA}", "-login-credentials", "@bench/products/state/credentials", "-workers", "64"],
+   "products": [
+    {
+     "key": "authz", "name": "authz gateway", "version": "${COMMIT}", "image": "localhost:5000/authz:bench",
+     "container": "authz-bench-authz-gateway-1",
+     "bench": ["-login-start", "https://127.0.0.1:14181/login?app=bench&provider=keycloak"]
+    },
+    {
+     "key": "oauth2-proxy", "name": "oauth2-proxy", "version": "v7.15.6",
+     "image": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+     "container": "authz-bench-oauth2-proxy-1",
+     "bench": ["-login-start", "http://127.0.0.1:14180/oauth2/start?rd=%2F", "-login-cookie", "_oauth2_proxy"]
+    },
+    {
+     "key": "keycloak", "name": "Keycloak", "version": "26.8.2", "image": "localhost:5000/authz-bench-keycloak:26.8.2",
+     "container": "authz-bench-keycloak-1",
+     "bench": ["-login-start", "https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth?client_id=bench-proxy&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2F127.0.0.1%3A18180%2Frealms%2Fbench%2Faccount%2F",
+      "-login-cookie", "KEYCLOAK_IDENTITY"],
+     "cold_start": {
+      "url": "http://127.0.0.1:19000/health/ready",
+      "timeout": "2m",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "--no-deps", "--no-log-prefix", "keycloak"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "stop", "keycloak"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "keycloak", "up", "-d", "--no-deps", "keycloak"],
+                 "wait": "http://127.0.0.1:19000/health/ready"}]
+     }
+    },
+    {
+     "key": "zitadel", "name": "Zitadel", "version": "v4.20.6",
+     "image": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+     "container": "authz-bench-zitadel-1",
+     "bench": ["-login-start", "${ZITADEL_LOGIN_START}", "-login-user-field", "loginName", "-login-done", "http://127.0.0.1:18089/callback"],
+     "cold_start": {
+      "url": "http://localhost:18280/.well-known/openid-configuration",
+      "timeout": "2m",
+      "command": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "zitadel", "up", "--no-deps", "--no-log-prefix", "zitadel"],
+      "before": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "zitadel", "stop", "zitadel"]}],
+      "after": [{"run": ["docker", "compose", "-f", "bench/products/compose.yaml", "--profile", "zitadel", "up", "-d", "--no-deps", "zitadel"],
+                 "wait": "http://localhost:18280/.well-known/openid-configuration"}]
+     }
+    }
+   ]
+  },
+  {
    "key": "mcp",
    "title": "MCP tool calls",
    "about": "tools/call of echo and translate in the 2026-07-28 revision, with the agent's key, through each gateway to the same MCP fake, and straight at the fake for the baseline the added latency is taken from. Each gateway checks the key and its tool rule on every call.",
@@ -120,6 +219,7 @@
  ],
  "targets": [
   {"name": "check p99 under 5 ms", "scenario": "check", "product": "authz", "metric": "p99", "max": 5},
+  {"name": "forward-auth p99 under 1 ms", "scenario": "forward-auth", "product": "authz gateway", "metric": "p99", "max": 1},
   {"name": "MCP added p99 under 1 ms", "scenario": "mcp", "product": "authz", "metric": "added_p99", "max": 1},
   {"name": "idle memory under 30 MB", "scenario": "check", "product": "authz", "metric": "memory_idle", "max": 30},
   {"name": "cold start under 100 ms", "scenario": "check", "product": "authz", "metric": "cold_start", "max": 100},

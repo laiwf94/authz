@@ -1,7 +1,9 @@
 package publish
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laiwf94/authz/bench/collect"
 	"github.com/laiwf94/authz/bench/datasets"
 	"github.com/laiwf94/authz/bench/report"
 )
@@ -60,7 +63,8 @@ type Publisher struct {
 	Keep bool
 	// Only, if set, limits the run to these scenario keys.
 	Only []string
-	// HTTP polls the steps' wait URLs; WaitFor bounds each wait.
+	// HTTP polls the steps' wait URLs (by default a client trusting the
+	// plan's CA as well); WaitFor bounds each wait.
 	HTTP    *http.Client
 	WaitFor time.Duration
 }
@@ -285,8 +289,14 @@ func (p *Publisher) coldStart(ctx context.Context, c *PlanColdStart, runs int, o
 	if err != nil {
 		return err
 	}
-	args := append([]string{p.tool(toolCollect), "coldstart", "-url", url, "-runs", strconv.Itoa(runs),
-		"-o", filepath.Join(p.Results, out), "--"}, command...)
+	args := []string{p.tool(toolCollect), "coldstart", "-url", url, "-runs", strconv.Itoa(runs)}
+	if c.Timeout != "" {
+		args = append(args, "-timeout", c.Timeout)
+	}
+	if p.Plan.CA != "" {
+		args = append(args, "-cacert", p.Plan.CA)
+	}
+	args = append(append(args, "-o", filepath.Join(p.Results, out), "--"), command...)
 	return p.must(ctx, "cold start", Cmd{Args: args, Env: p.limitsEnv()})
 }
 
@@ -305,7 +315,11 @@ func (p *Publisher) step(ctx context.Context, what string, s Step, vars map[stri
 	if err != nil {
 		return err
 	}
-	if err := p.must(ctx, what, Cmd{Args: args, Env: append(p.limitsEnv(), env...)}); err != nil {
+	c := Cmd{Args: args, Env: append(p.limitsEnv(), env...)}
+	if s.Capture != "" {
+		return p.capture(ctx, what, s.Capture, c, vars)
+	}
+	if err := p.must(ctx, what, c); err != nil {
 		return err
 	}
 	if s.Wait == "" {
@@ -318,11 +332,47 @@ func (p *Publisher) step(ctx context.Context, what string, s Step, vars map[stri
 	return p.wait(ctx, url)
 }
 
+// capture runs c and keeps its trimmed standard output in vars[name].
+func (p *Publisher) capture(ctx context.Context, what, name string, c Cmd, vars map[string]string) error {
+	fmt.Fprintf(p.Log, "-- %s: %s=$(%s)\n", what, name, quoteArgs(c.Args))
+	out, err := p.Exec.Output(ctx, c)
+	if err != nil {
+		return fmt.Errorf("%s: %s: %w", what, name, err)
+	}
+	v := string(bytes.TrimSpace(out))
+	if v == "" {
+		return fmt.Errorf("%s: %s: %s printed nothing", what, name, filepath.Base(c.Args[0]))
+	}
+	vars[name] = v
+	return nil
+}
+
+// client is the HTTP client the waits use: p.HTTP, or one that checks
+// https URLs against the plan's CA, when it has one, instead of the
+// system's. The CA is read at each wait, as a setup step makes it.
+func (p *Publisher) client() (*http.Client, error) {
+	if p.HTTP != nil {
+		return p.HTTP, nil
+	}
+	c := &http.Client{Timeout: 2 * time.Second}
+	if p.Plan == nil || p.Plan.CA == "" {
+		return c, nil
+	}
+	pool, err := collect.CertPool(p.Plan.CA)
+	if err != nil {
+		return nil, fmt.Errorf("the plan's CA: %w", err)
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	c.Transport = t
+	return c, nil
+}
+
 // wait polls url until it answers 200 or WaitFor passes.
 func (p *Publisher) wait(ctx context.Context, url string) error {
-	client := p.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
+	client, err := p.client()
+	if err != nil {
+		return err
 	}
 	limit := p.WaitFor
 	if limit <= 0 {
@@ -395,7 +445,7 @@ func (p *Publisher) vars() map[string]string {
 	}
 	return map[string]string{
 		"SIZE": p.Plan.Dataset.Size, "SEED": strconv.FormatUint(seed, 10), "COMMIT": p.Commit,
-		"BENCH_CPUS": num(p.Plan.Limits.CPUs), "BENCH_MEMORY": p.Plan.Limits.Memory,
+		"BENCH_CPUS": num(p.Plan.Limits.CPUs), "BENCH_MEMORY": p.Plan.Limits.Memory, "CA": p.Plan.CA,
 	}
 }
 
@@ -540,7 +590,11 @@ func (s Step) display(vars map[string]string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return quoteArgs(append(env, args...)), nil
+	line := quoteArgs(append(env, args...))
+	if s.Capture != "" {
+		line = s.Capture + "=$(" + line + ")"
+	}
+	return line, nil
 }
 
 func sortedKeys(m map[string]string) []string {

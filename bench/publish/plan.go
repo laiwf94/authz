@@ -37,7 +37,13 @@ type Plan struct {
 	Teardown []Step `json:"teardown,omitempty"`
 	// Images are measured from their registries; a locally built image
 	// is pushed to a local registry by a setup step first.
-	Images    []string         `json:"images"`
+	Images []string `json:"images"`
+	// CA, if set, is a PEM file of the CA some products serve
+	// certificates of, made by a setup step: the publisher's waits
+	// check https URLs against it and every cold start passes it to
+	// authzcollect coldstart -cacert. A plan names it in authzbench
+	// flags as ${CA}.
+	CA        string           `json:"ca,omitempty"`
 	Scenarios []PlanScenario   `json:"scenarios"`
 	Targets   []report.Target  `json:"targets,omitempty"`
 	Defaults  PlanMeasurements `json:"defaults"`
@@ -69,11 +75,15 @@ type PlanMeasurements struct {
 // Step is one command of the setup or teardown. Run is the command and
 // its arguments; Env adds variables to the environment. Wait, if set, is
 // a URL polled after the command until it answers 200, for a service the
-// command started.
+// command started. Capture, on a setup step only, names a variable the
+// command's standard output (trimmed, and not empty) is kept in, for a
+// value the setup makes that later steps and scenarios need, such as a
+// client ID a provider assigns; the plan uses it as ${NAME}.
 type Step struct {
-	Run  []string          `json:"run"`
-	Env  map[string]string `json:"env,omitempty"`
-	Wait string            `json:"wait,omitempty"`
+	Run     []string          `json:"run"`
+	Env     map[string]string `json:"env,omitempty"`
+	Wait    string            `json:"wait,omitempty"`
+	Capture string            `json:"capture,omitempty"`
 }
 
 // PlanScenario is one path compared across products.
@@ -115,14 +125,24 @@ type PlanProduct struct {
 // PlanColdStart measures a product's cold start: Before stops the running
 // product, authzcollect coldstart starts Command until URL answers 200,
 // Runs times, and After brings the product back for the next scenario.
+// Timeout bounds one start (authzcollect's default, 30s, if empty), for a
+// product that takes longer than that to start.
 type PlanColdStart struct {
 	URL     string   `json:"url"`
 	Command []string `json:"command"`
+	Timeout string   `json:"timeout,omitempty"`
 	Before  []Step   `json:"before,omitempty"`
 	After   []Step   `json:"after,omitempty"`
 }
 
-var keyRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+var (
+	keyRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	captureRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+)
+
+// builtinVars are the variables the publisher sets; a capture may not
+// replace one.
+var builtinVars = []string{"SIZE", "SEED", "COMMIT", "BENCH_CPUS", "BENCH_MEMORY", "CA"}
 
 // ReadPlan reads and checks a plan.
 func ReadPlan(path string) (*Plan, error) {
@@ -159,14 +179,29 @@ func (p *Plan) Check() error {
 	if len(p.Scenarios) == 0 {
 		return errors.New("no scenarios")
 	}
+	captured := map[string]bool{}
 	for i, s := range p.Setup {
 		if len(s.Run) == 0 {
 			return fmt.Errorf("setup step %d runs nothing", i+1)
 		}
+		if s.Capture == "" {
+			continue
+		}
+		if !captureRE.MatchString(s.Capture) || slices.Contains(builtinVars, s.Capture) || captured[s.Capture] {
+			return fmt.Errorf("setup step %d: capture %q: an upper case name of its own, not one of %s",
+				i+1, s.Capture, strings.Join(builtinVars, ", "))
+		}
+		if s.Wait != "" {
+			return fmt.Errorf("setup step %d: a capture step waits for nothing", i+1)
+		}
+		captured[s.Capture] = true
 	}
 	for i, s := range p.Teardown {
 		if len(s.Run) == 0 {
 			return fmt.Errorf("teardown step %d runs nothing", i+1)
+		}
+		if s.Capture != "" {
+			return fmt.Errorf("teardown step %d: only a setup step captures", i+1)
 		}
 	}
 	if err := p.Defaults.check("defaults"); err != nil {
@@ -225,9 +260,17 @@ func (p *Plan) Check() error {
 				if c.URL == "" || len(c.Command) == 0 {
 					return fmt.Errorf("scenario %s, %s: a cold start needs a url and a command", sc.Key, pr.Key)
 				}
+				if c.Timeout != "" {
+					if d, err := time.ParseDuration(c.Timeout); err != nil || d <= 0 {
+						return fmt.Errorf("scenario %s, %s: cold start timeout %q is not a duration above 0", sc.Key, pr.Key, c.Timeout)
+					}
+				}
 				for _, s := range append(slices.Clone(c.Before), c.After...) {
 					if len(s.Run) == 0 {
 						return fmt.Errorf("scenario %s, %s: a cold start step runs nothing", sc.Key, pr.Key)
+					}
+					if s.Capture != "" {
+						return fmt.Errorf("scenario %s, %s: only a setup step captures", sc.Key, pr.Key)
 					}
 				}
 			}

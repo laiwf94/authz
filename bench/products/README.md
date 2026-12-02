@@ -530,7 +530,12 @@ with its session cookie) and straight at Zitadel (ending at the redirect
 with the code, `-login-done`), each at `LOGIN_RATE` (10 a second), and
 forward-auth decisions of oauth2-proxy and authz gateway at `BENCH_RATE`
 (200 a second) with 20 signed-in sessions (202 and 200) and with none
-(401), each for `BENCH_DURATION` (10 s). A run on the 4 vCPU container, everything in Docker at 2 CPUs a
+(401), each for `BENCH_DURATION` (10 s). With `KEEP=1` it also leaves
+`state/credentials` (the imported users' `USER:PASSWORD` lines) and
+`state/zitadel-login-start` (the URL of a sign-in straight at Zitadel,
+which names the client ID Zitadel assigned), which `make bench-publish`
+measures the identity products with; the directory is not committed and
+the publish teardown removes it. A run on the 4 vCPU container, everything in Docker at 2 CPUs a
 container, at 100k with 500 users:
 
 | Step | Result |

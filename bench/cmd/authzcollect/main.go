@@ -5,7 +5,7 @@
 // one-line summary to standard error.
 //
 //	authzcollect memory (-container NAME | -pid PID | -cgroup DIR) [-interval 100ms] [-duration 10s]
-//	authzcollect coldstart -url URL [-runs 10] [-timeout 30s] -- COMMAND [ARG...]
+//	authzcollect coldstart -url URL [-runs 10] [-timeout 30s] [-cacert FILE] -- COMMAND [ARG...]
 //	authzcollect image [-platform linux/amd64] REF...
 //
 // memory samples the cgroup of a running container (found with docker
@@ -17,7 +17,9 @@
 // coldstart starts COMMAND -runs times and times each from exec to the
 // first 200 from -url, stopping it (SIGTERM, then SIGKILL after -grace)
 // before the next. For a container, COMMAND is `docker run --rm ...`,
-// which counts docker's own start as well.
+// which counts docker's own start as well. An https URL is checked
+// against the system's CAs, or against -cacert's for a product serving a
+// certificate of the benchmark's own CA (bench/products/tls/ca.pem).
 //
 // image reads each reference's manifest from its registry anonymously,
 // picks -platform from an index, and adds up its config and layer sizes,
@@ -51,7 +53,7 @@ func main() {
 
 const usage = `usage:
   authzcollect memory (-container NAME | -pid PID | -cgroup DIR) [-interval D] [-duration D] [-o FILE]
-  authzcollect coldstart -url URL [-runs N] [-timeout D] [-poll D] [-grace D] [-o FILE] -- COMMAND [ARG...]
+  authzcollect coldstart -url URL [-runs N] [-timeout D] [-poll D] [-grace D] [-cacert FILE] [-o FILE] -- COMMAND [ARG...]
   authzcollect image [-platform OS/ARCH] [-o FILE] REF...
 `
 
@@ -108,6 +110,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fs.DurationVar(&cfg.Timeout, "timeout", 30*time.Second, "longest one start may take")
 		fs.DurationVar(&cfg.Poll, "poll", time.Millisecond, "time between requests to -url")
 		fs.DurationVar(&cfg.Grace, "grace", 5*time.Second, "time between SIGTERM and SIGKILL when stopping")
+		cacert := fs.String("cacert", "", "PEM `FILE` of the CAs an https URL is checked against, instead of the system's")
 		if fs.Parse(args[1:]) != nil {
 			return 2
 		}
@@ -115,6 +118,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if cfg.URL == "" || len(cfg.Command) == 0 || cfg.Runs <= 0 {
 			fmt.Fprint(stderr, usage)
 			return 2
+		}
+		if *cacert != "" {
+			pool, err := collect.CertPool(*cacert)
+			if err != nil {
+				fmt.Fprintln(stderr, "authzcollect:", err)
+				return 2
+			}
+			cfg.RootCAs = pool
 		}
 		var rep collect.ColdStartReport
 		rep, err = collect.MeasureColdStart(ctx, cfg)

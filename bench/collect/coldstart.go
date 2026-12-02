@@ -3,6 +3,8 @@ package collect
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +38,25 @@ type ColdStartConfig struct {
 	// Grace is how long a stopped product has between SIGTERM and SIGKILL
 	// (default 5s).
 	Grace time.Duration
+	// RootCAs, if set, are the CAs an https URL's certificate is checked
+	// against instead of the system's, for a product serving a
+	// certificate of the benchmark's own CA.
+	RootCAs *x509.CertPool
+}
+
+// CertPool reads a PEM file of CA certificates, such as the CA
+// bench/products/verify-identity.sh makes; a file with no certificate in
+// it is an error.
+func CertPool(path string) (*x509.CertPool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("collect: no PEM certificate in %s", path)
+	}
+	return pool, nil
 }
 
 // ColdStartReport is the cold starts of one command.
@@ -50,7 +71,8 @@ type ColdStartReport struct {
 
 // MeasureColdStart starts cfg.Command cfg.Runs times, one after another,
 // and measures each time from just before exec to the first 200 from
-// cfg.URL; anything else, a refused connection included, means not yet.
+// cfg.URL; anything else, a refused connection or a certificate that does
+// not verify included, means not yet.
 // After each run the product gets SIGTERM, then SIGKILL after cfg.Grace,
 // and the next run waits until it has exited. Before every run nothing may
 // answer at cfg.URL, so a product left running never passes for a fast
@@ -73,8 +95,9 @@ func MeasureColdStart(ctx context.Context, cfg ColdStartConfig) (ColdStartReport
 		cfg.Grace = 5 * time.Second
 	}
 	client := &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: true, Proxy: nil},
-		Timeout:   time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true, Proxy: nil,
+			TLSClientConfig: &tls.Config{RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12}},
+		Timeout: time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

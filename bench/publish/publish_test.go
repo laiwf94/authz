@@ -3,8 +3,11 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,12 +81,28 @@ func (f *fake) result(c Cmd) (int, error) {
 		if slices.Contains(c.Args, "mcp_call=1") {
 			src = "mcp/fake.json"
 		}
+		// A run of one other operation reports it under its own name.
+		var op func(map[string]any)
+		for _, name := range []string{"forward_auth", "oidc_login"} {
+			if slices.Contains(c.Args, name+"=1") {
+				op = func(m map[string]any) {
+					ops := m["ops"].([]any)
+					ops[0].(map[string]any)["name"] = name
+					m["ops"] = ops[:1]
+				}
+			}
+		}
 		rate, _ := strconv.ParseFloat(arg("-rate"), 64)
 		if f.failRate > 0 && rate >= f.failRate {
-			f.copy(src, arg("-out"), func(m map[string]any) { m["pass"] = false })
+			f.copy(src, arg("-out"), func(m map[string]any) {
+				if op != nil {
+					op(m)
+				}
+				m["pass"] = false
+			})
 			return 1, nil
 		}
-		f.copy(src, arg("-out"), nil)
+		f.copy(src, arg("-out"), op)
 	case tool == "authzcollect" && c.Args[1] == "memory":
 		f.copy("check/authz-idle.json", arg("-o"), nil)
 	case tool == "authzcollect" && c.Args[1] == "coldstart":
@@ -459,6 +478,147 @@ func TestWait(t *testing.T) {
 	}
 	if err := p.wait(context.Background(), "http://bad host/"); err == nil {
 		t.Error("a bad URL: no error")
+	}
+}
+
+// A capture step keeps a setup command's output for the steps and
+// scenarios after it, and the report's setup shows where it came from.
+func TestRunCapture(t *testing.T) {
+	plan := testPlan(ready(t))
+	plan.Setup = append(plan.Setup, Step{Run: []string{"client-id", "${SIZE}"}, Capture: "CLIENT_ID"},
+		Step{Run: []string{"use-client", "${CLIENT_ID}"}})
+	plan.Scenarios[0].Products[1].Bench = append(plan.Scenarios[0].Products[1].Bench, "-login-start", "http://z/?client_id=${CLIENT_ID}")
+	x := &fake{t: t, out: map[string]string{"client-id": "  3141592\n"}}
+	p := newPublisher(t, plan, x)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v\n%s", err, strings.Join(x.cmds, "\n"))
+	}
+	if x.index("client-id 100k") < 0 || x.index("use-client 3141592") < 0 || x.index("-login-start 'http://z/?client_id=3141592'") < 0 {
+		t.Errorf("the captured value was not used:\n%s", strings.Join(x.cmds, "\n"))
+	}
+	var run report.Run
+	b, _ := os.ReadFile(filepath.Join(p.Results, "run.json"))
+	if err := json.Unmarshal(b, &run); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(run.Setup, "CLIENT_ID=$(client-id 100k)") {
+		t.Errorf("setup = %q", run.Setup)
+	}
+
+	for _, tc := range []struct {
+		out  map[string]string
+		want string
+	}{
+		{map[string]string{"client-id": " \n"}, "CLIENT_ID: client-id printed nothing"},
+		{nil, "CLIENT_ID: client-id: not faked"},
+	} {
+		x := &fake{t: t, out: tc.out}
+		err := newPublisher(t, plan, x).Run(context.Background())
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("err = %v, want %q", err, tc.want)
+		}
+		if x.index("use-client") >= 0 {
+			t.Error("the setup went on after a failed capture")
+		}
+	}
+}
+
+// The plan's CA is trusted by the waits and passed to every cold start,
+// with the cold start's own timeout.
+func TestRunCA(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // the untrusted handshakes below
+	srv.StartTLS()
+	defer srv.Close()
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := testPlan(srv.URL)
+	plan.CA = ca
+	plan.Scenarios[0].Products[0].ColdStart.Timeout = "2m"
+	plan.Scenarios[0].Products[1].Bench = append(plan.Scenarios[0].Products[1].Bench, "-cacert", "${CA}")
+	x := &fake{t: t}
+	p := newPublisher(t, plan, x)
+	p.WaitFor = 5 * time.Second
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v\n%s", err, strings.Join(x.cmds, "\n"))
+	}
+	if x.index("authzcollect coldstart -url http://a/readyz -runs 3 -timeout 2m -cacert "+ca+" -o ") < 0 {
+		t.Errorf("the cold start lacks the timeout or the CA:\n%s", strings.Join(x.cmds, "\n"))
+	}
+	if x.index("-target other -cacert "+ca) < 0 {
+		t.Errorf("${CA} was not expanded:\n%s", strings.Join(x.cmds, "\n"))
+	}
+
+	// Without the CA the wait never gets an answer it trusts.
+	plan.CA = ""
+	p = newPublisher(t, plan, &fake{t: t})
+	p.WaitFor = 500 * time.Millisecond
+	if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Errorf("an untrusted certificate: %v", err)
+	}
+	// A CA file that holds no certificate fails the wait.
+	plan.CA = filepath.Join(dir, "none.pem")
+	if err := newPublisher(t, plan, &fake{t: t}).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "the plan's CA") {
+		t.Errorf("a missing CA: %v", err)
+	}
+}
+
+// okTransport answers every request 200, for the waits of a plan whose
+// products are not running.
+type okTransport struct{}
+
+func (okTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+}
+
+// The committed plan runs from end to end: every variable it names is
+// set (Zitadel's sign-in URL captured from verify-identity.sh's state),
+// every cold start trusts the benchmark's CA, and the report has every
+// scenario.
+func TestCommittedPlanRuns(t *testing.T) {
+	plan, err := ReadPlan("../publish.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Dataset.Size = "100k"
+	start := "http://localhost:18280/oauth/v2/authorize?client_id=3141592"
+	x := &fake{t: t, out: map[string]string{"cat": start + "\n"}}
+	p := newPublisher(t, plan, x)
+	p.HTTP = &http.Client{Transport: okTransport{}}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v\n%s", err, strings.Join(x.cmds, "\n"))
+	}
+	all := strings.Join(x.cmds, "\n")
+	for _, want := range []string{
+		"KEEP=1 SIZE=100k USERS=500 bench/products/verify-identity.sh",
+		"-login-start '" + start + "' -login-user-field loginName",
+		"-forward-url https://127.0.0.1:14181/auth",
+		"-cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials",
+		"coldstart -url https://127.0.0.1:14182/readyz -runs 10 -cacert bench/products/tls/ca.pem",
+		"coldstart -url http://127.0.0.1:19000/health/ready -runs 10 -timeout 2m -cacert bench/products/tls/ca.pem",
+		"memory -container authz-bench-zitadel-1",
+		"localhost:5000/authz-bench-keycloak:26.8.2",
+		"--profile keycloak --profile zitadel --profile registry down -v --remove-orphans",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no command has %q", want)
+		}
+	}
+	if x.index("verify-identity.sh") > x.index("cat bench/products/state/zitadel-login-start") {
+		t.Error("the sign-in URL is read before verify-identity.sh writes it")
+	}
+	md, err := os.ReadFile(p.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Forward-auth decisions", "OIDC sign-ins", "authz gateway", "oauth2-proxy", "Keycloak",
+		"Zitadel", "forward-auth p99 under 1 ms"} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("BENCHMARKS.md lacks %q", want)
+		}
 	}
 }
 

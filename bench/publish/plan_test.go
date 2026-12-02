@@ -43,6 +43,15 @@ func TestCheck(t *testing.T) {
 		{func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.After[0].Run = nil }, "step runs nothing"},
 		{func(p *Plan) { p.Scenarios[1].Baseline = "nobody" }, "baseline"},
 		{func(p *Plan) { p.Targets[0].Scenario = "nope" }, "no scenario nope"},
+		{func(p *Plan) { p.Setup[0].Capture = "lower" }, "capture"},
+		{func(p *Plan) { p.Setup[0].Capture = "SIZE" }, "capture"},
+		{func(p *Plan) { p.Setup[0].Capture = "CA" }, "capture"},
+		{func(p *Plan) { p.Setup[0].Capture, p.Setup[1].Capture = "X", "X" }, "capture"},
+		{func(p *Plan) { p.Setup[0].Capture, p.Setup[0].Wait = "X", "http://x" }, "waits for nothing"},
+		{func(p *Plan) { p.Teardown[0].Capture = "X" }, "only a setup step captures"},
+		{func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.After[0].Capture = "X" }, "only a setup step captures"},
+		{func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.Timeout = "soon" }, "cold start timeout"},
+		{func(p *Plan) { p.Scenarios[0].Products[0].ColdStart.Timeout = "0s" }, "cold start timeout"},
 	} {
 		p := testPlan("http://x")
 		if err := p.Check(); err != nil {
@@ -85,10 +94,15 @@ func TestCommittedPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ref := range p.Images {
-		if ref == "localhost:5000/authz:bench" {
-			continue
+		// A locally built image is measured from the local registry a
+		// setup step pushes it to.
+		local, pushed := strings.CutPrefix(ref, "localhost:5000/")
+		if pushed && !slices.ContainsFunc(p.Setup, func(s Step) bool {
+			return slices.Equal(s.Run, []string{"docker", "push", "-q", ref}) || slices.Equal(s.Run, []string{"docker", "push", ref})
+		}) {
+			t.Errorf("image %s is never pushed", ref)
 		}
-		if !strings.Contains(string(compose), "image: "+ref+"\n") {
+		if !strings.Contains(string(compose), "image: "+local+"\n") {
 			t.Errorf("image %s is not the one compose.yaml runs", ref)
 		}
 	}
@@ -114,16 +128,52 @@ func TestCommittedPlan(t *testing.T) {
 			}
 		}
 	}
-	var metrics []string
+	var metrics, scenarios []string
 	for _, tg := range p.Targets {
-		if tg.Product != "authz" {
+		if tg.Product != "authz" && tg.Product != "authz gateway" {
 			t.Errorf("target %q is not on authz", tg.Name)
 		}
 		metrics = append(metrics, tg.Metric)
+		scenarios = append(scenarios, tg.Scenario)
 	}
 	for _, want := range []string{"p99", "added_p99", "memory_idle", "cold_start", "image"} {
 		if !slices.Contains(metrics, want) {
 			t.Errorf("no target on %s", want)
+		}
+	}
+	for _, want := range []string{"check", "forward-auth", "mcp"} {
+		if !slices.Contains(scenarios, want) {
+			t.Errorf("no target on scenario %s", want)
+		}
+	}
+	// Every product of the published comparison is measured.
+	var names []string
+	for _, sc := range p.Scenarios {
+		for _, pr := range sc.Products {
+			names = append(names, sc.Key+"/"+pr.Name)
+		}
+	}
+	for _, want := range []string{"check/authz", "check/SpiceDB", "check/OpenFGA", "forward-auth/authz gateway",
+		"forward-auth/oauth2-proxy", "login/authz gateway", "login/oauth2-proxy", "login/Keycloak", "login/Zitadel",
+		"mcp/authz", "mcp/agentgateway", "mcp/Kong"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("%s is not measured", want)
+		}
+	}
+	// The identity products are proved and kept up by verify-identity.sh,
+	// whose credentials file and CA the scenarios read, and torn down.
+	if !slices.ContainsFunc(p.Setup, func(s Step) bool {
+		return slices.Contains(s.Run, "bench/products/verify-identity.sh") && s.Env["KEEP"] == "1"
+	}) {
+		t.Error("verify-identity.sh is not in the setup with KEEP=1")
+	}
+	if p.CA != "bench/products/tls/ca.pem" {
+		t.Errorf("ca = %q, the CA verify-identity.sh makes is bench/products/tls/ca.pem", p.CA)
+	}
+	down := strings.Join(p.Teardown[0].Run, " ")
+	for _, profile := range []string{"authz", "spicedb", "openfga", "mcp", "keycloak", "zitadel", "registry"} {
+		if !strings.Contains(down, "--profile "+profile+" ") {
+			t.Errorf("the teardown leaves the %s profile up", profile)
 		}
 	}
 }

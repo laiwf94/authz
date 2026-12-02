@@ -2,11 +2,19 @@ package collect
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,7 +33,8 @@ func TestMain(m *testing.M) {
 
 // helper is a product: "serve" listens after 30ms, answers 503 for
 // another 30ms and then 200; "exit" fails at once; "hang" never listens;
-// "stubborn" serves but ignores SIGTERM.
+// "stubborn" serves but ignores SIGTERM; "tls" serves like "serve" over
+// TLS with the certificate and key in COLLECT_CERT and COLLECT_KEY.
 func helper(mode, addr string) {
 	switch mode {
 	case "exit":
@@ -46,13 +55,97 @@ func helper(mode, addr string) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	go func() { <-stop; os.Exit(0) }()
-	http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if time.Now().Before(ready) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.Write([]byte("ok"))
-	}))
+	})
+	if mode == "tls" {
+		http.ServeTLS(ln, h, os.Getenv("COLLECT_CERT"), os.Getenv("COLLECT_KEY"))
+		return
+	}
+	http.Serve(ln, h)
+}
+
+// selfSigned writes a self-signed CA certificate for 127.0.0.1 and its
+// key to dir, returning their paths.
+func selfSigned(t *testing.T, dir string) (cert, key string) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "bench test CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kder, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cert, key
+}
+
+// A product serving a certificate of the benchmark's own CA is up once
+// it answers 200 over TLS checked against that CA; with the system's
+// CAs its certificate never verifies, so it never counts as up.
+func TestMeasureColdStartTLS(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := selfSigned(t, dir)
+	cfg := helperConfig(t, "tls")
+	cfg.Env = append(cfg.Env, "COLLECT_CERT="+cert, "COLLECT_KEY="+key)
+	cfg.URL = strings.Replace(cfg.URL, "http://", "https://", 1)
+	cfg.Runs = 2
+	pool, err := CertPool(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RootCAs = pool
+	rep, err := MeasureColdStart(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range rep.Runs {
+		if d < 60*time.Millisecond {
+			t.Errorf("run of %v: the 503s counted as up", d)
+		}
+	}
+
+	cfg.RootCAs, cfg.Runs, cfg.Timeout, cfg.Grace = nil, 1, 500*time.Millisecond, time.Second
+	if _, err := MeasureColdStart(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "no 200") {
+		t.Errorf("an untrusted certificate: %v", err)
+	}
+}
+
+func TestCertPool(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := selfSigned(t, dir)
+	if pool, err := CertPool(cert); err != nil || pool == nil {
+		t.Fatalf("CertPool: %v", err)
+	}
+	if _, err := CertPool(key); err == nil || !strings.Contains(err.Error(), "no PEM certificate") {
+		t.Errorf("a key file: %v", err)
+	}
+	if _, err := CertPool(filepath.Join(dir, "none.pem")); err == nil {
+		t.Error("a missing file: no error")
+	}
 }
 
 // freeAddr is a loopback address nothing listens on.
