@@ -148,6 +148,18 @@ link the roadmap issue they come from.
   keeping up rather than stopping the run, `make bench-publish` starts from a
   clean clone (the benchmark's CA is read only for https waits), and
   `verify.sh` proves lookups at 4/s at sizes other than 10k and 100k.
+- **The benchmark regression gate runs on its own runners' numbers**
+  ([#86](https://github.com/laiwf94/authz/issues/86)). `bench/thresholds.json`
+  is now the 20-run baseline recorded on `github-ubuntu-latest` (a push to
+  main records one whenever the committed baseline comes from another runner
+  class). Every band sits at its floor: 10% for times, 2% for bytes, 1% for
+  allocations, 10% and 25% for the load run's p50 and p99.
+  `bench/gate/demo.sh` shows the gate working. It must pass a tree
+  compared with itself, and fail a copy whose check engine was slowed on
+  purpose, on the check timings and nothing else. On a GitHub runner the
+  A/A run moved at most 1.8%. A 44% to 70% slower check failed all five
+  check timings at p 0.00047. The bench workflow's `demo` job runs it when
+  the gate, its thresholds or the check engine change.
 - Known difference, [#257](https://github.com/laiwf94/authz/issues/257): on
   a cycle that carries a caveat, a subject lookup can name more missing
   parameters than a check for the same subject. The permissionship agrees.

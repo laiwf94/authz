@@ -365,6 +365,15 @@ thresholds, the check engine or the workflow change. On the dev container
 
 Each slowed number was a regression, at p 0.00047 (0.00097 for cached at
 500), and every B/op and allocs/op passed.
+On a GitHub `ubuntu-latest` runner (4 vCPUs, Xeon Platinum 8573C) at the
+default 1000, the A/A run moved at most 1.8%. The slowed check failed raw
++52.3%, engine +48.6%, engine/token +46.7%, deep-folders-10 +43.7% and
+cached +69.8%, each at p 0.00047.
+
+The committed baseline is the bench workflow's 20 runs on
+`github-ubuntu-latest` (AMD EPYC 9V45, 4 vCPUs) of 5 December 2026. The
+largest robust CV was 9.4% (`serve/bulk_check` p99), and every band is
+at its floor.
 
 ## The report
 
