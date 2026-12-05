@@ -349,6 +349,24 @@ completed audit record of a call under such a rule carries `result`
 (`allow`, `redact` or `refuse`) and, for a refusal, `result_pattern`;
 `toolgate_tool_calls_total{outcome="result_refused"}` counts refusals.
 
+Resources pass through too. A rule that names `resources` instead of
+`tools` governs `resources/list` and `resources/read`, with URI matchers
+that are exact or a prefix ending in `*`, and its `output` block applies to
+the contents read:
+
+```json
+{"id": "no-secrets", "effect": "deny", "agents": ["*"], "upstreams": ["*"], "resources": ["file:///secrets/*"]},
+{"id": "reports", "effect": "allow", "scopes": ["files:read"], "upstreams": ["docs"],
+ "resources": ["file:///reports/*"], "output": {"redact": ["aws_access_key_id"], "max_bytes": 65536}}
+```
+
+The list shows only what the agent may read. A read of a URI with a `.` or
+`..` segment (however it is percent-encoded) is refused before policy, a
+resource the agent cannot see is "Resource not found" (`-32002`), and one a
+deny rule names is `-31001`. Contents for other URIs the agent may not read
+are withheld, blobs are never rewritten, and every read is audited as
+`resource_read`. `docs/DESIGN.md`, "Resources", has the details.
+
 The audit log is append-only JSONL. Each record carries the SHA-256 of the
 previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or

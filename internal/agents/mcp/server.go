@@ -339,7 +339,7 @@ func (s *Server) modern(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Mes
 	case MethodDiscover:
 		s.writeResult(w, msg.ID, map[string]any{
 			"supportedVersions": SupportedVersions,
-			"capabilities":      map[string]any{"tools": map[string]any{}},
+			"capabilities":      s.capabilities(false),
 			"instructions":      s.cfg.Instructions,
 			"ttlMs":             s.cfg.ListTTL.Milliseconds(),
 			"cacheScope":        "public",
@@ -348,17 +348,18 @@ func (s *Server) modern(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Mes
 		s.toolsList(w, r, msg, c, params)
 	case MethodToolsCall:
 		name, _ := params["name"].(string)
-		hn := r.Header.Values(HeaderName)
-		if len(hn) != 1 {
-			s.writeError(w, http.StatusBadRequest, msg.ID, jsonrpc.NewError(CodeHeaderMismatch, "%s header is required once for tools/call", HeaderName))
-			return
-		}
-		if dec, err := DecodeHeaderValue(hn[0]); err != nil || dec != name {
-			s.writeError(w, http.StatusBadRequest, msg.ID, jsonrpc.NewError(CodeHeaderMismatch,
-				"Header mismatch: %s does not match params.name", HeaderName))
+		if !s.checkNameHeader(w, r, msg, name, "params.name") {
 			return
 		}
 		s.toolsCall(w, r, msg, c, params)
+	case MethodResourcesList:
+		s.resourcesList(w, r, msg, c, params)
+	case MethodResourcesRead:
+		uri, _ := params["uri"].(string)
+		if s.resources() != nil && !s.checkNameHeader(w, r, msg, uri, "params.uri") {
+			return
+		}
+		s.resourcesRead(w, r, msg, c, params)
 	default:
 		s.writeError(w, http.StatusNotFound, msg.ID, jsonrpc.NewError(jsonrpc.CodeMethodNotFound, "Method not found: %s", msg.Method))
 	}
@@ -398,7 +399,7 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, msg *jsonrpc
 	w.Header().Set(HeaderSessionID, id)
 	s.writeResult(w, msg.ID, map[string]any{
 		"protocolVersion": negotiated,
-		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+		"capabilities":    s.capabilities(true),
 		"serverInfo":      s.cfg.Info,
 		"instructions":    s.cfg.Instructions,
 	}, false)
@@ -434,6 +435,10 @@ func (s *Server) legacy(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Mes
 		s.toolsList(w, r, msg, c, params)
 	case MethodToolsCall:
 		s.toolsCall(w, r, msg, c, params)
+	case MethodResourcesList:
+		s.resourcesList(w, r, msg, c, params)
+	case MethodResourcesRead:
+		s.resourcesRead(w, r, msg, c, params)
 	default:
 		s.writeError(w, http.StatusOK, msg.ID, jsonrpc.NewError(jsonrpc.CodeMethodNotFound, "Method not found: %s", msg.Method))
 	}

@@ -90,6 +90,7 @@ type fileRule struct {
 	Scopes           []string        `json:"scopes"`
 	Upstreams        []string        `json:"upstreams"`
 	Tools            []string        `json:"tools"`
+	Resources        []string        `json:"resources"` // resource URI matchers, instead of tools (resources.go)
 	Arguments        json.RawMessage `json:"arguments"`
 	RequiresApproval bool            `json:"requires_approval"`
 	Approvers        *fileApprovers  `json:"approvers"`
@@ -126,6 +127,7 @@ type Rule struct {
 	upstreams        map[string]bool
 	anyUpstream      bool
 	tools            []toolPattern
+	resources        []uriPattern // a resource rule's matchers; nil in a tool rule
 	args             *schema.Schema
 	RequiresApproval bool
 	Approvers        *Approvers // who may approve; nil is any approver
@@ -301,6 +303,18 @@ func compileRule(fr fileRule) (*Rule, error) {
 	}
 	if r.upstreams, r.anyUpstream, err = selector(fr.Upstreams, ValidUpstream, "upstreams"); err != nil {
 		return nil, err
+	}
+	if len(fr.Resources) > 0 {
+		if len(fr.Tools) > 0 {
+			return nil, errors.New("a rule names tools or resources, not both; write two rules")
+		}
+		if err := compileResources(r, fr); err != nil {
+			return nil, err
+		}
+		return r, nil
+	}
+	if fr.Resources != nil {
+		return nil, fmt.Errorf("resources must have 1 to %d entries", MaxSelectorItems)
 	}
 	if len(fr.Tools) == 0 || len(fr.Tools) > MaxSelectorItems {
 		return nil, fmt.Errorf("tools must have 1 to %d entries", MaxSelectorItems)

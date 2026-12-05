@@ -177,6 +177,37 @@ type ToolCall struct {
 	RequestID     string `json:"request_id,omitempty"`
 }
 
+// ResourceRead is one stage of a resources/read: refused, started or
+// completed. The URI is cut to 512 bytes.
+type ResourceRead struct {
+	Agent            string `json:"agent"`
+	Owner            string `json:"owner,omitempty"`
+	Auth             string `json:"auth"`
+	KeyID            string `json:"key_id,omitempty"`
+	Upstream         string `json:"upstream,omitempty"`
+	URI              string `json:"uri"`
+	Policy           string `json:"policy,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	RuleID           string `json:"rule_id,omitempty"`
+	ConstraintRuleID string `json:"constraint_rule_id,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	Decision         string `json:"decision"`
+	Stage            string `json:"stage"`
+	Outcome          string `json:"outcome,omitempty"`
+	LatencyMS        int64  `json:"latency_ms,omitempty"`
+	ResponseBytes    int    `json:"response_bytes,omitempty"`
+	Redactions       int    `json:"redactions,omitempty"`
+	// Withheld counts content items the upstream returned for other URIs
+	// that the agent may not read; they were dropped.
+	Withheld      int    `json:"withheld,omitempty"`
+	Result        string `json:"result,omitempty"`
+	ResultPattern string `json:"result_pattern,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	UpstreamCode  int    `json:"upstream_code,omitempty"`
+	Error         string `json:"error,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
+}
+
 // ApprovalRequested is a call held for a human.
 type ApprovalRequested struct {
 	ApprovalID  string `json:"approval_id"`
@@ -287,6 +318,7 @@ const (
 	EventConfigLoadFailed = "authn.config_load_failed"
 
 	EventToolCall          = "tool_call"
+	EventResourceRead      = "resource_read"
 	EventApprovalRequested = "approval_requested"
 	EventApprovalDecided   = "approval_decided"
 	EventToolApproved      = "tool_approved"
@@ -312,6 +344,7 @@ func (AccessDenied) AuditEvent() string         { return EventAccessDenied }
 func (ConfigLoaded) AuditEvent() string         { return EventConfigLoaded }
 func (ConfigLoadFailed) AuditEvent() string     { return EventConfigLoadFailed }
 func (ToolCall) AuditEvent() string             { return EventToolCall }
+func (ResourceRead) AuditEvent() string         { return EventResourceRead }
 func (ApprovalRequested) AuditEvent() string    { return EventApprovalRequested }
 func (ApprovalDecided) AuditEvent() string      { return EventApprovalDecided }
 func (ToolApproved) AuditEvent() string         { return EventToolApproved }
@@ -342,6 +375,7 @@ func Defs() []Def {
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},
+		{TrackAgents, ResourceRead{}, 0},
 		{TrackAgents, ApprovalRequested{}, 0},
 		{TrackAgents, ApprovalDecided{}, 0},
 		{TrackAgents, ToolApproved{}, 0},

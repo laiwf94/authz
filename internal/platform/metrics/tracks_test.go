@@ -111,6 +111,9 @@ func registerTracks(r *Registry) {
 	r.Counter("toolgate_tool_calls_total", fmt.Sprintf(`upstream="",tool="",outcome=%q`, "unknown_tool"), "Tool calls by outcome.").Inc()
 	r.Counter("toolgate_tool_calls_total", fmt.Sprintf(`upstream=%q,tool=%q,outcome=%q`, "files", "read", "allowed"), "Tool calls by outcome.").Add(11)
 	r.Counter("toolgate_redactions_total", "", "Secrets redacted from tool results.").Add(1)
+	r.Counter("toolgate_resource_reads_total", fmt.Sprintf(`upstream=%q,outcome=%q`, "docs", "ok"), "Resource reads by outcome.").Add(3)
+	r.Counter("toolgate_rate_limited_total", `scope="resource"`, "Requests refused by a rate limit.").Inc()
+	r.Counter("toolgate_upstream_errors_total", fmt.Sprintf(`upstream=%q,op="resources/read"`, "docs"), "Failed upstream requests.").Inc()
 	r.Counter("toolgate_policy_reloads_total", `result="rejected"`, "Policy reload attempts.")
 	r.Counter("toolgate_policy_reloads_total", `result="applied"`, "Policy reload attempts.").Inc()
 }

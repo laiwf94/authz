@@ -150,6 +150,57 @@ agent cannot see is answered "Unknown tool", the same as a tool that does not
 exist, so policy does not reveal what else is behind the gateway. The decision
 is still audited as `default-deny`.
 
+### Resources
+
+`resources/list` and `resources/read` pass through under resource rules: a
+rule names `resources` instead of `tools`, URI matchers that are exact or a
+prefix ending in `*` (`"*"` alone is every resource). Resource rules never
+match tool calls and tool rules never match resources, so adding one kind
+cannot open the other.
+
+```json
+{"id": "no-secrets", "effect": "deny", "agents": ["*"], "upstreams": ["*"], "resources": ["file:///secrets/*"]},
+{"id": "reports", "effect": "allow", "scopes": ["files:read"], "upstreams": ["docs"],
+ "resources": ["file:///reports/*"], "output": {"redact": ["aws_access_key_id"], "max_bytes": 65536}}
+```
+
+Evaluation is the same: default deny, the first matching deny rule wins,
+then the first matching allow rule. Time windows work as for tools; argument
+schemas, `when`, relationship checks, approvals and `limits` describe tool
+calls and are refused in a resource rule. Schemes compare without case.
+
+Prefix matching is only safe on URIs that cannot climb out of the prefix,
+so every URI, in a matcher, in an upstream's list or in a read, must start
+with a scheme and have no spaces, control characters, backslashes or
+fragment, valid percent-encoding, and no `.` or `..` path segment however
+many times it is percent-encoded (it is decoded until it stops changing, up
+to three times). `file:///reports/../secrets/db.txt` and
+`file:///reports/%252e%252e/secrets/db.txt` are refused with `-32602`
+before policy is asked; an upstream that lists such a URI has it left out.
+
+URIs are not namespaced as tool names are, since tool results and clients
+refer to them as the upstream wrote them. A read goes to the one upstream
+whose `resources/list` (cached and refreshed like its tools) has the URI.
+Only listed URIs can be read: resource templates and subscriptions are not
+offered, and a URI that two upstreams list is left out of every list and is
+not found, because the gateway cannot tell which one the agent means.
+
+`resources/list` shows a resource when some allow rule could permit reading
+it and no deny rule without windows forbids it. A read of a resource the
+agent cannot see is `-32002` "Resource not found", the same as one that
+does not exist; a read that a deny rule names is `-31001` with its
+`rule_id`. An allowed read then passes the agent's rate limit (the tool
+limits, one bucket per agent and upstream), its daily quota, a fsynced
+`resource_read` audit record and the upstream's concurrency limit, and is
+sent with the upstream's timeout and response cap. Of the contents that come
+back, items for another URI the agent may not read are withheld (counted as
+`withheld` in the audit record), and the rule's `output` applies to the
+rest: deny patterns refuse the read whole (`-31011`), redaction rewrites
+text but never a `blob`, and `max_bytes` counts each text and blob. Text is
+cut at a character boundary; a blob cannot be cut, so one that does not fit,
+and everything after it, is replaced by a text item with the same `uri`
+saying it was omitted.
+
 Argument schemas are a closed subset of JSON Schema 2020-12. Unsupported
 keywords are compile errors rather than being ignored, because an ignored
 `maxLenght` typo is an allow-everything rule. `pattern` uses Go's RE2 engine,
@@ -573,7 +624,8 @@ A request is routed by how it opens:
 
 Modern requests must carry `_meta.io.modelcontextprotocol/protocolVersion`
 (equal to the header) and `clientCapabilities`; `Mcp-Method` must equal the
-body's method and `Mcp-Name` the tool name (after base64 sentinel decoding).
+body's method and `Mcp-Name` the tool name, or for `resources/read` the URI
+(after base64 sentinel decoding).
 Mismatches are 400 `-32020`, because a load balancer routing on headers and a
 server acting on the body must not disagree. For tools whose schema marks
 arguments with `x-mcp-header`, the gateway checks the agent's
@@ -613,7 +665,8 @@ interactive request the agent never agreed to.
 | Gateway killed during a two-person approval | Partial approvals survive and the same approver still cannot approve twice; the second approval completes the request, the grant runs once, a denial after one approval stands, and a grant that lapsed while the gateway was down is gone. `TestMCPTwoPersonApprovalSurvivesSIGKILL` kills `authz mcp serve` after each approval, after the use, while it is down past the grant's TTL, and while both approvers approve at once as identical calls race for the grant |
 | Pin store cannot be written | New tools not trusted; quarantines still enforced in memory, and written with the next change |
 | Approval log cannot be written | New requests refused (503 `-31004`), decisions fail, a grant that cannot be marked used does not run |
-| Upstream down | Its last good tool list is still used (pins still checked); a never-reached upstream lists nothing; calls get 502 `-31007` |
+| Upstream down | Its last good tool and resource lists are still used (pins still checked); a never-reached upstream lists nothing; calls and reads get 502 `-31007` |
+| Upstream without resources | Its "method not found" is an empty resource list, not an error |
 | Upstream slow | Call cancelled at `timeout_ms`, 504 `-31008` |
 | Upstream floods | Response capped at `max_response_bytes`, 502 |
 | Upstream redirects | Not followed (the credential would go along), 502 |
@@ -630,6 +683,7 @@ interactive request the agent never agreed to.
 | Policy file / rules | 1 MiB / 1000 | Bounds compile time and memory |
 | Schema depth / subschemas / pattern | 32 / 2048 / 1 KiB | Bounds compile and validation cost |
 | Tools per upstream | 1000 | Bounds pin store and list size |
+| Resources per upstream / URI | 1000 / 2048 bytes | Bounds list size and the cost of matching |
 | Upstream response | 1 KiB to 16 MiB (default 1 MiB) | Configurable per upstream |
 | Upstream response headers | 64 KiB | A hostile upstream cannot exhaust memory with headers |
 | Upstream timeout | 100 ms to 120 s (default 10 s) | Configurable per upstream |

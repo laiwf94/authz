@@ -131,6 +131,8 @@ type upstream struct {
 	fetched   time.Time
 	failedAt  time.Time // last failed refresh
 	lastErr   error
+
+	res resourceCache // its resources/list (resources.go)
 }
 
 type upTool struct {
@@ -757,7 +759,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	defer cancel()
 	res, err := u.client.CallTool(cctx, toolName, args, headers)
 	if err != nil {
-		return nil, g.upstreamFailure(upName, d.RuleID, err, d.Output, finish)
+		return nil, g.upstreamFailure(upName, "tools/call", d.RuleID, err, d.Output, finish)
 	}
 	delete(res, "_meta")
 	delete(res, "resultType")
@@ -792,8 +794,8 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 // error text is passed on only in short form, through the rule's redaction
 // patterns and the built-in ones, and not at all when one of the rule's
 // deny patterns matches it.
-func (g *Gateway) upstreamFailure(up, ruleID string, err error, out *guard.Guard, finish func(string, map[string]any)) *mcp.Error {
-	g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", up, "op", "tools/call"), "Failed upstream requests.")
+func (g *Gateway) upstreamFailure(up, op, ruleID string, err error, out *guard.Guard, finish func(string, map[string]any)) *mcp.Error {
+	g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", up, "op", op), "Failed upstream requests.")
 	var re *mcp.RPCError
 	switch {
 	case mcp.IsTimeout(err):

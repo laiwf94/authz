@@ -52,6 +52,7 @@ toolgate_policy_reloads_total{result="rejected"} 0
 # HELP toolgate_rate_limited_total Requests refused by a rate limit.
 # TYPE toolgate_rate_limited_total counter
 toolgate_rate_limited_total{scope="agent"} 1
+toolgate_rate_limited_total{scope="resource"} 1
 toolgate_rate_limited_total{scope="tool"} 1
 # HELP toolgate_redactions_total Secrets redacted from tool results.
 # TYPE toolgate_redactions_total counter
@@ -60,6 +61,9 @@ toolgate_redactions_total 1
 # TYPE toolgate_relationship_checks_total counter
 toolgate_relationship_checks_total{result="allowed"} 1
 toolgate_relationship_checks_total{result="denied"} 1
+# HELP toolgate_resource_reads_total Resource reads by outcome.
+# TYPE toolgate_resource_reads_total counter
+toolgate_resource_reads_total{upstream="docs",outcome="ok"} 3
 # HELP toolgate_rule_limit_refusals_total Calls refused by a tool rule's own rate limit or daily quota, by rule.
 # TYPE toolgate_rule_limit_refusals_total counter
 toolgate_rule_limit_refusals_total{rule_id="search-cap",limit="rate"} 1
@@ -72,6 +76,7 @@ toolgate_tool_calls_total{upstream="files",tool="read",outcome="allowed"} 11
 toolgate_tools_quarantined_total 1
 # HELP toolgate_upstream_errors_total Failed upstream requests.
 # TYPE toolgate_upstream_errors_total counter
+toolgate_upstream_errors_total{upstream="docs",op="resources/read"} 1
 toolgate_upstream_errors_total{upstream="files",op="tools/call"} 1
 toolgate_upstream_errors_total{upstream="files",op="tools/list"} 1
 # HELP wicket_audit_failures_total Audit records that could not be written.
