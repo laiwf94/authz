@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "spicedb",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "spicedb"
+  ],
+  "url": "http://127.0.0.1:18443/healthz",
+  "runs_ns": [
+    1447345353,
+    1372421868,
+    1451591761,
+    1514666867,
+    1398740859,
+    1475506912,
+    1453005521,
+    1453182618,
+    1465300495,
+    1419227256
+  ],
+  "min_ns": 1372421868,
+  "median_ns": 1451591761,
+  "max_ns": 1514666867
+}

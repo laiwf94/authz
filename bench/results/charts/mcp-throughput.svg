@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="198" viewBox="0 0 760 198" role="img" aria-label="MCP tool calls: throughput per vCPU within the SLO">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">MCP tool calls: throughput per vCPU within the SLO</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">throughput per vCPU</text>
+<line class="grid" x1="190.0" y1="54.0" x2="190.0" y2="154.0"/>
+<text class="muted" x="190.0" y="168.0" text-anchor="middle">0</text>
+<line class="grid" x1="290.0" y1="54.0" x2="290.0" y2="154.0"/>
+<text class="muted" x="290.0" y="168.0" text-anchor="middle">200</text>
+<line class="grid" x1="390.0" y1="54.0" x2="390.0" y2="154.0"/>
+<text class="muted" x="390.0" y="168.0" text-anchor="middle">400</text>
+<line class="grid" x1="490.0" y1="54.0" x2="490.0" y2="154.0"/>
+<text class="muted" x="490.0" y="168.0" text-anchor="middle">600</text>
+<line class="grid" x1="590.0" y1="54.0" x2="590.0" y2="154.0"/>
+<text class="muted" x="590.0" y="168.0" text-anchor="middle">800</text>
+<line class="grid" x1="690.0" y1="54.0" x2="690.0" y2="154.0"/>
+<text class="muted" x="690.0" y="168.0" text-anchor="middle">1000</text>
+<text class="muted" x="690" y="184.0" text-anchor="end">requests/s per vCPU</text>
+<text x="182" y="69.0" text-anchor="end">upstream alone</text>
+<rect x="190" y="58.0" width="499.9" height="14" rx="2" fill="#2f6fdb"><title>upstream alone throughput per vCPU: 1000 requests/s per vCPU</title></rect>
+<text x="693.9" y="69.0">1000</text>
+<text x="182" y="95.0" text-anchor="end">authz</text>
+<rect x="190" y="84.0" width="125.0" height="14" rx="2" fill="#2f6fdb"><title>authz throughput per vCPU: 250 requests/s per vCPU</title></rect>
+<text x="319.0" y="95.0">250</text>
+<text x="182" y="121.0" text-anchor="end">agentgateway</text>
+<rect x="190" y="110.0" width="250.0" height="14" rx="2" fill="#2f6fdb"><title>agentgateway throughput per vCPU: 500 requests/s per vCPU</title></rect>
+<text x="444.0" y="121.0">500</text>
+<text x="182" y="147.0" text-anchor="end">Kong</text>
+<rect x="190" y="136.0" width="250.0" height="14" rx="2" fill="#2f6fdb"><title>Kong throughput per vCPU: 500 requests/s per vCPU</title></rect>
+<text x="444.0" y="147.0">500</text>
+<line class="axis" x1="190" y1="54.0" x2="190" y2="154.0"/>
+</svg>

@@ -136,6 +136,18 @@ link the roadmap issue they come from.
   against a running `authz serve`. CI runs it on a fresh server and on a
   data directory it then restarts on, and compares its output with a
   recording.
+- **Published benchmark** ([#86](https://github.com/laiwf94/authz/issues/86)).
+  [BENCHMARKS.md](BENCHMARKS.md) is the first full run of `make bench-publish`
+  from a clean clone, at 1m relationships with every product limited to
+  2 vCPUs: authz, SpiceDB and OpenFGA on checks; authz gateway, oauth2-proxy,
+  Keycloak and Zitadel on forward-auth and sign-in; authz mcp, agentgateway
+  and Kong on MCP tool calls. Its results are committed in `bench/results`,
+  and CI's `make bench-check` fails if the report and its results drift.
+  authz meets one of its six targets (image size) in this run. A product
+  that does not keep up with a scenario's rate is now published as not
+  keeping up rather than stopping the run, `make bench-publish` starts from a
+  clean clone (the benchmark's CA is read only for https waits), and
+  `verify.sh` proves lookups at 4/s at sizes other than 10k and 100k.
 - Known difference, [#257](https://github.com/laiwf94/authz/issues/257): on
   a cycle that carries a caveat, a subject lookup can name more missing
   parameters than a check for the same subject. The permissionship agrees.

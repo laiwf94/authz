@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="358" viewBox="0 0 760 358" role="img" aria-label="MCP tool calls: mcp_call latency by percentile">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">MCP tool calls: mcp_call latency by percentile</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">upstream alone</text>
+<rect x="329.0" y="32.0" width="12" height="12" rx="2" fill="#e07b39"/>
+<text x="345.0" y="42.0">authz</text>
+<rect x="400.5" y="32.0" width="12" height="12" rx="2" fill="#2e9b5f"/>
+<text x="416.5" y="42.0">agentgateway</text>
+<rect x="524.5" y="32.0" width="12" height="12" rx="2" fill="#c2417a"/>
+<text x="540.5" y="42.0">Kong</text>
+<line class="grid" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="58.0" y="322.0" text-anchor="end">0</text>
+<line class="grid" x1="64.0" y1="266.0" x2="736.0" y2="266.0"/>
+<text class="muted" x="58.0" y="270.0" text-anchor="end">5</text>
+<line class="grid" x1="64.0" y1="214.0" x2="736.0" y2="214.0"/>
+<text class="muted" x="58.0" y="218.0" text-anchor="end">10</text>
+<line class="grid" x1="64.0" y1="162.0" x2="736.0" y2="162.0"/>
+<text class="muted" x="58.0" y="166.0" text-anchor="end">15</text>
+<line class="grid" x1="64.0" y1="110.0" x2="736.0" y2="110.0"/>
+<text class="muted" x="58.0" y="114.0" text-anchor="end">20</text>
+<line class="grid" x1="64.0" y1="58.0" x2="736.0" y2="58.0"/>
+<text class="muted" x="58.0" y="62.0" text-anchor="end">25</text>
+<text class="muted" x="10" y="50.0">ms</text>
+<line class="grid" x1="64.0" y1="58.0" x2="64.0" y2="318.0"/>
+<text class="muted" x="64.0" y="336.0" text-anchor="middle">0%</text>
+<line class="grid" x1="232.0" y1="58.0" x2="232.0" y2="318.0"/>
+<text class="muted" x="232.0" y="336.0" text-anchor="middle">90%</text>
+<line class="grid" x1="400.0" y1="58.0" x2="400.0" y2="318.0"/>
+<text class="muted" x="400.0" y="336.0" text-anchor="middle">99%</text>
+<line class="grid" x1="568.0" y1="58.0" x2="568.0" y2="318.0"/>
+<text class="muted" x="568.0" y="336.0" text-anchor="middle">99.9%</text>
+<line class="grid" x1="736.0" y1="58.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="736.0" y="336.0" text-anchor="middle">99.99%</text>
+<text class="muted" x="736.0" y="352.0" text-anchor="end">percentile</text>
+<polyline fill="none" stroke="#2f6fdb" stroke-width="2" stroke-linejoin="round" points="64.0,313.9 80.8,308.1 97.6,306.4 114.4,305.1 131.2,304.1 148.0,303.3 164.8,302.6 181.6,301.8 198.4,301.3 215.2,300.8 232.0,300.4 248.8,300.0 265.6,299.6 282.4,299.0 299.2,298.4 316.0,297.3 332.8,295.5 349.6,293.3 366.4,290.8 383.2,287.7 400.0,284.7 416.8,282.2 433.6,277.8 450.4,276.6 467.2,273.8 484.0,272.7 500.8,266.4 517.6,264.3 534.4,261.2 551.2,256.9 568.0,253.4 584.8,244.7 601.6,243.6 618.4,243.6 635.2,234.8 652.0,231.8 668.8,231.8 685.6,231.8"><title>upstream alone</title></polyline>
+<polyline fill="none" stroke="#e07b39" stroke-width="2" stroke-linejoin="round" points="64.0,303.7 80.8,294.6 97.6,292.2 114.4,290.5 131.2,289.2 148.0,288.0 164.8,286.9 181.6,286.0 198.4,285.1 215.2,284.1 232.0,282.8 248.8,280.9 265.6,278.9 282.4,276.4 299.2,273.9 316.0,271.0 332.8,267.2 349.6,264.6 366.4,261.7 383.2,257.8 400.0,254.3 416.8,248.7 433.6,245.7 450.4,242.6 467.2,238.6 484.0,230.6 500.8,226.0 517.6,212.0 534.4,209.6 551.2,207.4 568.0,200.9 584.8,189.4 601.6,162.0 618.4,162.0 635.2,159.6 652.0,108.2 668.8,108.2 685.6,108.2"><title>authz</title></polyline>
+<polyline fill="none" stroke="#2e9b5f" stroke-width="2" stroke-linejoin="round" points="64.0,309.9 80.8,304.0 97.6,302.0 114.4,300.5 131.2,299.2 148.0,298.4 164.8,297.6 181.6,296.9 198.4,296.3 215.2,295.8 232.0,295.3 248.8,294.8 265.6,294.1 282.4,293.1 299.2,291.5 316.0,289.1 332.8,286.1 349.6,283.8 366.4,279.9 383.2,277.2 400.0,272.2 416.8,269.4 433.6,264.1 450.4,260.7 467.2,254.7 484.0,249.6 500.8,246.4 517.6,233.6 534.4,227.4 551.2,208.3 568.0,205.2 584.8,202.0 601.6,201.4 618.4,201.4 635.2,197.8 652.0,93.3 668.8,93.3 685.6,93.3"><title>agentgateway</title></polyline>
+<polyline fill="none" stroke="#c2417a" stroke-width="2" stroke-linejoin="round" points="64.0,310.1 80.8,305.1 97.6,303.2 114.4,301.7 131.2,300.5 148.0,299.6 164.8,298.9 181.6,298.4 198.4,297.9 215.2,297.4 232.0,297.0 248.8,296.7 265.6,296.1 282.4,295.2 299.2,293.8 316.0,292.2 332.8,289.9 349.6,286.4 366.4,283.9 383.2,280.5 400.0,278.7 416.8,276.1 433.6,273.9 450.4,271.8 467.2,268.1 484.0,266.8 500.8,265.6 517.6,261.7 534.4,261.3 551.2,256.2 568.0,255.3 584.8,255.2 601.6,251.2 618.4,251.2 635.2,241.8 652.0,241.2 668.8,241.2 685.6,241.2"><title>Kong</title></polyline>
+<line class="axis" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+</svg>

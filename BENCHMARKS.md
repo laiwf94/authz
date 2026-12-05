@@ -1,0 +1,381 @@
+# Benchmarks
+
+<!-- Written by `go run ./bench/cmd/authzreport` from bench/results/run.json. Change the results, not this file. -->
+
+authz against SpiceDB and OpenFGA on checks, authz gateway against oauth2-proxy, Keycloak and Zitadel on forward-auth and sign-in, and authz mcp against agentgateway and Kong on MCP tool calls. Measured on 2026-12-05 at commit `8ca7b53ac779` on local, 4 vCPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), each product limited to 2 vCPUs and 4 GB of memory. Every product was loaded with the same seeded dataset: `authzdata -size 1m` seed 1, 999,999 relationships, 23,466 users.
+
+Latencies are corrected for coordinated omission: each request is timed from when it was due, not from when it was sent. [Method](#method) says how every number was measured and gives the commands to measure it again.
+
+## Targets
+
+The roadmap's goals for authz, checked against this run.
+
+| Target | Measured | Limit | |
+| --- | ---: | ---: | --- |
+| check p99 under 5 ms | 1045 ms | at most 5 ms | **not met** |
+| forward-auth p99 under 1 ms | 2.40 ms | at most 1 ms | **not met** |
+| MCP added p99 under 1 ms | 2.92 ms | at most 1 ms | **not met** |
+| idle memory under 30 MB | 823 MB | at most 30 MB | **not met** |
+| cold start under 100 ms | 13259 ms | at most 100 ms | **not met** |
+| image under 25 MB | 6.99 MB | at most 25 MB | met |
+
+## Permission checks
+
+Nine checks to one bulk check of ten over the document-sharing graph, keys drawn Zipf 1.1 so a few documents and users are hot, each product asked through its own API at minimize-latency consistency. The memory figures are the server's container: SpiceDB's and OpenFGA's PostgreSQL is not counted, while authz holds its store in its own process.
+
+Each product was offered 500 requests per second of `check=90,bulk_check=10` for 30s after a 5s warmup (uniform arrivals, 64 workers); the table gives `check`.
+
+| Product | Version | p50 | p99 | throughput per vCPU | memory idle | memory under load | cold start | image |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz | 8ca7b53ac779 | 4.54 ms | 1045 ms | none within the SLO | 823 MB | 1661 MB | 13259 ms | 6.99 MB |
+| SpiceDB | v1.57.1 | did not keep up | did not keep up | none within the SLO | 83.8 MB | 212 MB | 1452 ms | 31.4 MB |
+| OpenFGA | v1.23.0 | did not keep up | did not keep up | none within the SLO | 42.7 MB | 160 MB | 1402 ms | 28.0 MB |
+
+SpiceDB did not keep up with 500 requests per second: it answered 78.7/s, with 11,853 of 15,000 requests never sent and 320 errors, so it has no latency at that rate and was not swept to higher rates. Every operation below gives the requests it did send.
+
+OpenFGA did not keep up with 500 requests per second: it answered 232/s, with 5,719 of 15,000 requests never sent and 320 errors, so it has no latency at that rate and was not swept to higher rates. Every operation below gives the requests it did send.
+
+Throughput per vCPU is the highest rate a product sustained in its sweep with no request left unsent, errors within authzbench's limit and `check` p99 within 10 ms, divided by its vCPUs.
+
+![Permission checks latency, p50 and p99](bench/results/charts/check-latency.svg)
+
+![Permission checks latency by percentile](bench/results/charts/check-percentiles.svg)
+
+![Permission checks throughput per vCPU](bench/results/charts/check-throughput.svg)
+
+![Permission checks memory](bench/results/charts/check-memory.svg)
+
+<details><summary>Every operation</summary>
+
+| Product | Operation | Requests | Errors | per s | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | service p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz | check | 13,519 | 0 | 451 | 4.54 | 595 | 1045 | 1168 | 1281 | 334 |
+| authz | bulk_check | 1,481 | 0 | 49.4 | 16.3 | 735 | 1258 | 1599 | 1620 | 891 |
+| authz | all | 15,000 | 0 | 500 | 6.74 | 609 | 1081 | 1262 | 1620 | 422 |
+| SpiceDB | check | 2,838 | 291 | 70.9 | 26894 | 33974 | 34343 | 34393 | 34401 | 972 |
+| SpiceDB | bulk_check | 309 | 29 | 7.72 | 26894 | 33924 | 34309 | 34391 | 34391 | 1073 |
+| SpiceDB | all | 3,147 | 320 | 78.7 | 26894 | 33974 | 34343 | 34393 | 34401 | 1008 |
+| OpenFGA | check | 8,363 | 284 | 209 | 14076 | 21274 | 22012 | 22129 | 22181 | 598 |
+| OpenFGA | bulk_check | 918 | 36 | 22.9 | 14219 | 21458 | 22096 | 22187 | 22187 | 845 |
+| OpenFGA | all | 9,281 | 320 | 232 | 14093 | 21290 | 22012 | 22146 | 22187 | 656 |
+
+</details>
+
+## Forward-auth decisions
+
+The question a reverse proxy asks before passing a request on, for app.bench.example with the session cookie of one of twenty users signed in through Keycloak before the run: authz gateway answers 200 with the user's identity headers and a signed token, oauth2-proxy 202 with its X-Auth-Request headers. Both keep their sessions as in production, the gateway in its own log and oauth2-proxy in Redis, whose memory is not counted.
+
+Each product was offered 1000 requests per second of `forward_auth=1` for 30s after a 5s warmup (uniform arrivals, 64 workers); the table gives `forward_auth`.
+
+| Product | Version | p50 | p99 | throughput per vCPU | memory idle | memory under load | cold start | image |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz gateway | 8ca7b53ac779 | 0.816 ms | 2.40 ms | 2000/s | 6.94 MB | 11.0 MB | 525 ms | 6.99 MB |
+| oauth2-proxy | v7.15.6 | 1.18 ms | 3.70 ms | 1000/s | 7.23 MB | 11.4 MB | 1417 ms | 21.2 MB |
+
+Throughput per vCPU is the highest rate a product sustained in its sweep with no request left unsent, errors within authzbench's limit and `forward_auth` p99 within 10 ms, divided by its vCPUs.
+
+![Forward-auth decisions latency, p50 and p99](bench/results/charts/forward-auth-latency.svg)
+
+![Forward-auth decisions latency by percentile](bench/results/charts/forward-auth-percentiles.svg)
+
+![Forward-auth decisions throughput per vCPU](bench/results/charts/forward-auth-throughput.svg)
+
+![Forward-auth decisions memory](bench/results/charts/forward-auth-memory.svg)
+
+<details><summary>Every operation</summary>
+
+| Product | Operation | Requests | Errors | per s | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | service p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz gateway | forward_auth | 30,000 | 0 | 1000 | 0.816 | 1.39 | 2.40 | 10.8 | 35.1 | 1.29 |
+| authz gateway | all | 30,000 | 0 | 1000 | 0.816 | 1.39 | 2.40 | 10.8 | 35.1 | 1.29 |
+| oauth2-proxy | forward_auth | 30,000 | 0 | 1000 | 1.18 | 1.81 | 3.70 | 7.05 | 15.5 | 2.75 |
+| oauth2-proxy | all | 30,000 | 0 | 1000 | 1.18 | 1.81 | 3.70 | 7.05 | 15.5 | 2.75 |
+
+</details>
+
+## OIDC sign-ins
+
+A whole browser sign-in with a user's name and password, from the first request to the session cookie, users drawn from the imported sign-in population. Through authz gateway and oauth2-proxy it includes Keycloak's login and the code exchange; straight at Keycloak and at Zitadel it ends at the redirect with the code. Each product's memory is its own container's: Keycloak's in the sign-ins through the gateway and oauth2-proxy is not counted, nor any product's PostgreSQL.
+
+Each product was offered 10 requests per second of `oidc_login=1` for 30s after a 5s warmup (uniform arrivals, 64 workers); the table gives `oidc_login`.
+
+| Product | Version | p50 | p99 | throughput per vCPU | memory idle | memory under load | cold start | image |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz gateway | 8ca7b53ac779 | 56.4 ms | 90.2 ms | 19.8/s | 6.82 MB | 10.3 MB |  | 6.99 MB |
+| oauth2-proxy | v7.15.6 | 47.0 ms | 85.6 ms | 19.9/s | 3.73 MB | 9.30 MB |  | 21.2 MB |
+| Keycloak | 26.8.2 | 40.2 ms | 71.4 ms | 20.0/s | 868 MB | 869 MB | 10083 ms | 268 MB |
+| Zitadel | v4.20.6 | 138 ms | 216 ms | none within the SLO | 122 MB | 255 MB | 1946 ms | 54.1 MB |
+
+Throughput per vCPU is the highest rate a product sustained in its sweep with no request left unsent, errors within authzbench's limit and `oidc_login` p99 within 1000 ms, divided by its vCPUs.
+
+![OIDC sign-ins latency, p50 and p99](bench/results/charts/login-latency.svg)
+
+![OIDC sign-ins latency by percentile](bench/results/charts/login-percentiles.svg)
+
+![OIDC sign-ins throughput per vCPU](bench/results/charts/login-throughput.svg)
+
+![OIDC sign-ins memory](bench/results/charts/login-memory.svg)
+
+<details><summary>Every operation</summary>
+
+| Product | Operation | Requests | Errors | per s | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | service p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| authz gateway | oidc_login | 300 | 0 | 10.0 | 56.4 | 70.1 | 90.2 | 176 | 176 | 89.3 |
+| authz gateway | all | 300 | 0 | 10.0 | 56.4 | 70.1 | 90.2 | 176 | 176 | 89.3 |
+| oauth2-proxy | oidc_login | 300 | 0 | 10.0 | 47.0 | 63.8 | 85.6 | 115 | 115 | 84.9 |
+| oauth2-proxy | all | 300 | 0 | 10.0 | 47.0 | 63.8 | 85.6 | 115 | 115 | 84.9 |
+| Keycloak | oidc_login | 300 | 0 | 10.0 | 40.2 | 56.8 | 71.4 | 91.7 | 91.7 | 70.4 |
+| Keycloak | all | 300 | 0 | 10.0 | 40.2 | 56.8 | 71.4 | 91.7 | 91.7 | 70.4 |
+| Zitadel | oidc_login | 300 | 0 | 9.99 | 138 | 176 | 216 | 260 | 260 | 215 |
+| Zitadel | all | 300 | 0 | 9.99 | 138 | 176 | 216 | 260 | 260 | 215 |
+
+</details>
+
+## MCP tool calls
+
+tools/call of echo and translate in the 2026-07-28 revision, with the agent's key, through each gateway to the same MCP fake, and straight at the fake for the baseline the added latency is taken from. Each gateway checks the key and its tool rule on every call.
+
+Each product was offered 200 requests per second of `mcp_call=1` for 30s after a 5s warmup (uniform arrivals, 64 workers); the table gives `mcp_call`.
+
+| Product | Version | p50 | p99 | added p50 over upstream alone | added p99 | throughput per vCPU | memory idle | memory under load | image |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| upstream alone | 8ca7b53ac779 | 1.24 ms | 3.21 ms |  |  | 1000/s |  |  |  |
+| authz | 8ca7b53ac779 | 2.65 ms | 6.13 ms | 1.41 ms | 2.92 ms | 250/s | 11.8 MB | 23.9 MB | 6.99 MB |
+| agentgateway | v1.7.0 | 1.68 ms | 4.40 ms | 0.442 ms | 1.20 ms | 500/s | 11.0 MB | 13.0 MB | 41.4 MB |
+| Kong | 3.15.0.9 | 1.57 ms | 3.78 ms | 0.327 ms | 0.573 ms | 500/s | 570 MB | 666 MB | 138 MB |
+
+Throughput per vCPU is the highest rate a product sustained in its sweep with no request left unsent, errors within authzbench's limit and `mcp_call` p99 within 10 ms, divided by its vCPUs.
+
+![MCP tool calls latency, p50 and p99](bench/results/charts/mcp-latency.svg)
+
+![MCP tool calls latency by percentile](bench/results/charts/mcp-percentiles.svg)
+
+![MCP tool calls throughput per vCPU](bench/results/charts/mcp-throughput.svg)
+
+![MCP tool calls memory](bench/results/charts/mcp-memory.svg)
+
+<details><summary>Every operation</summary>
+
+| Product | Operation | Requests | Errors | per s | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | service p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| upstream alone | mcp_call | 6,000 | 0 | 200 | 1.24 | 1.69 | 3.21 | 6.21 | 10.2 | 2.05 |
+| upstream alone | all | 6,000 | 0 | 200 | 1.24 | 1.69 | 3.21 | 6.21 | 10.2 | 2.05 |
+| authz | mcp_call | 6,000 | 0 | 200 | 2.65 | 3.39 | 6.13 | 11.3 | 24.1 | 5.28 |
+| authz | all | 6,000 | 0 | 200 | 2.65 | 3.39 | 6.13 | 11.3 | 24.1 | 5.28 |
+| agentgateway | mcp_call | 6,000 | 0 | 200 | 1.68 | 2.18 | 4.40 | 10.8 | 25.9 | 3.33 |
+| agentgateway | all | 6,000 | 0 | 200 | 1.68 | 2.18 | 4.40 | 10.8 | 25.9 | 3.33 |
+| Kong | mcp_call | 6,000 | 0 | 200 | 1.57 | 2.02 | 3.78 | 6.03 | 8.33 | 3.04 |
+| Kong | all | 6,000 | 0 | 200 | 1.57 | 2.02 | 3.78 | 6.03 | 8.33 | 3.04 |
+
+</details>
+
+## Footprint
+
+Cold start is the median time from exec to the first 200; image size is what a pull downloads for linux/amd64.
+
+![Cold start](bench/results/charts/coldstart.svg)
+
+![Image size](bench/results/charts/images.svg)
+
+## Method
+
+### Hardware
+
+| | |
+| --- | --- |
+| Machine | local |
+| CPU | Intel(R) Xeon(R) Processor @ 2.10GHz |
+| vCPUs | 4 |
+| Memory | 16 GB |
+| OS | Ubuntu 24.04.5 LTS |
+| Kernel | 6.18.44-fc-v1252 |
+| cgroup | v1 |
+| Docker | 29.9.3 |
+| Go | go1.27.4 |
+| Per product | 2 vCPUs, 4 GB |
+
+### Versions
+
+| Product | Version | Image |
+| --- | --- | --- |
+| authz | 8ca7b53ac779 | `localhost:5000/authz:bench` (linux/amd64 manifest `sha256:aad5ffd4adf8c87ba1cd2799c0e80bedb58e8bd5e526e00fc565a258c8e9f823`) |
+| SpiceDB | v1.57.1 | `docker.io/authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba` (linux/amd64 manifest `sha256:4338427719bc947abc803f1fe44d74c7b9b727126ef4ff97b0ef389a13935945`) |
+| OpenFGA | v1.23.0 | `docker.io/openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02` (linux/amd64 manifest `sha256:21a374b87008f7af6b76db416415d27f67e5e91767a80909fb2ec4634e154fc2`) |
+| authz gateway | 8ca7b53ac779 | `localhost:5000/authz:bench` (linux/amd64 manifest `sha256:aad5ffd4adf8c87ba1cd2799c0e80bedb58e8bd5e526e00fc565a258c8e9f823`) |
+| oauth2-proxy | v7.15.6 | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048` (linux/amd64 manifest `sha256:01da265f8e371e6d3043b97829e171f3e4d53f9dc3817be15fb4fc29c92fe2a6`) |
+| Keycloak | 26.8.2 | `localhost:5000/authz-bench-keycloak:26.8.2` (linux/amd64 manifest `sha256:f356e37eb7dfba87e1e8977d548cce0d4c0658a9b8014df0db0c66869b192f10`) |
+| Zitadel | v4.20.6 | `ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363` (linux/amd64 manifest `sha256:c6070aa39fe6eeafd4f46ccb5ce0728c7945c2703b9099d38ed078050bb4e9f9`) |
+| upstream alone | 8ca7b53ac779 |  |
+| agentgateway | v1.7.0 | `ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b` (linux/amd64 manifest `sha256:460dda874be2dfa95fa5713c1f46f26079dce78df576008df704e54a59d5780d`) |
+| Kong | 3.15.0.9 | `docker.io/kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466` (linux/amd64 manifest `sha256:c1452f67ef08c799aacb2a3122f70921812a1389f16cbec9f48aec40b27d2ca6`) |
+
+### How the numbers are measured
+
+**Load** comes from `authzbench`, an open-loop generator. Send times
+are fixed before a run from the rate and a seed and do not wait for earlier
+answers, so a slow product cannot lower the load it is offered. Latency is
+measured from the time a request was due, not from when it was sent: when a
+product stalls, every request due during the stall is charged for its wait,
+which is the coordinated-omission correction of wrk2 and HdrHistogram.
+Service time, from the actual send, is in the table of every operation; the
+gap between the two is queueing. Each answer's content is checked, not just
+its status. A run that leaves a request unsent or has more errors than
+authzbench allows (0.1% by default) does not pass, and a load run that did
+not pass is refused by this report.
+
+Latencies are kept in HDR histograms at three significant digits, 1 ns to
+one minute, and the result files keep every non-zero bucket, so the
+percentile charts are drawn from the histograms themselves.
+
+**Throughput per vCPU** comes from a sweep of runs at rising rates: the
+highest rate that passed with the scenario's p99 within its SLO, divided by
+the vCPUs the product was given. A product that falls behind is not
+credited with the rate it was offered.
+
+**Added latency** is a product's percentile minus the same percentile of
+the scenario's baseline, such as the upstream alone: a difference of
+percentiles, which is what a caller sees added at that rank.
+
+**Memory** is read from the product's cgroup with `authzcollect memory`,
+so every process of a product counts: `memory.current` on cgroup v2,
+`memory.usage_in_bytes` on v1. Idle memory is the median of a run with
+no load after the product started and loaded the dataset; memory under load
+is the largest reading during the load run.
+
+**Cold start** is `authzcollect coldstart`: the time from just before
+exec to the first 200, polled every millisecond on a new connection, each
+start stopped and gone before the next. For a container the command is
+`docker run`, so docker's own start is counted too.
+
+**Image size** is `authzcollect image`: the config and layer sizes in the
+registry manifest for linux/amd64, what a pull downloads. Manifests are
+checked against their digests.
+
+### Commands
+
+From a clean clone at `8ca7b53ac779`, the products were set up and loaded with:
+
+```
+docker compose -f bench/products/compose.yaml --profile registry up -d --quiet-pull registry
+KEEP=1 N=2000 SIZE=1m bench/products/verify.sh
+KEEP=1 NO_BUILD=1 bench/products/verify-mcp.sh
+KEEP=1 SIZE=1m USERS=500 bench/products/verify-identity.sh
+ZITADEL_LOGIN_START=$(cat bench/products/state/zitadel-login-start)
+docker tag authz:bench localhost:5000/authz:bench
+docker push -q localhost:5000/authz:bench
+docker tag authz-bench-keycloak:26.8.2 localhost:5000/authz-bench-keycloak:26.8.2
+docker push -q localhost:5000/authz-bench-keycloak:26.8.2
+```
+
+**Permission checks.** The runs, as their result files record them (keys come from the environment and are never recorded):
+
+```
+# authz
+authzbench -resource-type doc -resource-prefix d -resources 234660 -subject-type user -subject-prefix u -subjects 23466 -permission view -relation editor -zipf 1.1 -mix check=90,bulk_check=10 -workers 64 -api http://127.0.0.1:18080 -rate 500 -warmup 5s -duration 30s -label check-authz-500 -out bench/results/check/authz.json
+authzbench -resource-type doc -resource-prefix d -resources 234660 -subject-type user -subject-prefix u -subjects 23466 -permission view -relation editor -zipf 1.1 -mix check=90,bulk_check=10 -workers 64 -api http://127.0.0.1:18080 -rate 1000 -warmup 5s -duration 15s -label check-authz-1000 -out bench/results/check/authz-1000.json
+authzcollect coldstart -url http://127.0.0.1:18080/readyz -runs 10 -- docker compose -f bench/products/compose.yaml --profile authz up --no-deps --no-log-prefix authz
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/657bee1d62815bdb41e4656c95b88c0e43112676beae484e02b01756037d8f33 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/657bee1d62815bdb41e4656c95b88c0e43112676beae484e02b01756037d8f33 -interval 100ms -duration 35s
+# SpiceDB
+authzbench -resource-type doc -resource-prefix d -resources 234660 -subject-type user -subject-prefix u -subjects 23466 -permission view -relation editor -zipf 1.1 -mix check=90,bulk_check=10 -workers 64 -target spicedb -api http://127.0.0.1:18443 -rate 500 -warmup 5s -duration 30s -label check-spicedb-500 -out bench/results/check/spicedb.json
+authzcollect coldstart -url http://127.0.0.1:18443/healthz -runs 10 -- docker compose -f bench/products/compose.yaml --profile spicedb up --no-deps --no-log-prefix spicedb
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/edea646b02d816ec2a713fc9388080bed09049d86a2dc2680a46daa85fa263e2 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/edea646b02d816ec2a713fc9388080bed09049d86a2dc2680a46daa85fa263e2 -interval 100ms -duration 35s
+# OpenFGA
+authzbench -resource-type doc -resource-prefix d -resources 234660 -subject-type user -subject-prefix u -subjects 23466 -permission view -relation editor -zipf 1.1 -mix check=90,bulk_check=10 -workers 64 -target openfga -api http://127.0.0.1:18081 -openfga-store authz-bench -rate 500 -warmup 5s -duration 30s -label check-openfga-500 -out bench/results/check/openfga.json
+authzcollect coldstart -url http://127.0.0.1:18081/healthz -runs 10 -- docker compose -f bench/products/compose.yaml --profile openfga up --no-deps --no-log-prefix openfga
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/352a94674bcd7df5dca1db9d425bd2ef6770c5a95c4b9a9ac5cfddf39738cc0b -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/352a94674bcd7df5dca1db9d425bd2ef6770c5a95c4b9a9ac5cfddf39738cc0b -interval 100ms -duration 35s
+```
+
+**Forward-auth decisions.** The runs, as their result files record them (keys come from the environment and are never recorded):
+
+```
+# authz gateway
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url https://127.0.0.1:14181/auth -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 1000 -warmup 5s -duration 30s -label forward-auth-authz-1000 -out bench/results/forward-auth/authz.json
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url https://127.0.0.1:14181/auth -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 2000 -warmup 5s -duration 15s -label forward-auth-authz-2000 -out bench/results/forward-auth/authz-2000.json
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url https://127.0.0.1:14181/auth -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 4000 -warmup 5s -duration 15s -label forward-auth-authz-4000 -out bench/results/forward-auth/authz-4000.json
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url https://127.0.0.1:14181/auth -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 8000 -warmup 5s -duration 15s -label forward-auth-authz-8000 -out bench/results/forward-auth/authz-8000.json
+authzcollect coldstart -url https://127.0.0.1:14182/readyz -runs 10 -- docker compose -f bench/products/compose.yaml --profile keycloak up --no-deps --no-log-prefix authz-gateway
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/0b11692dec6139910095eeb8b7551ca8a0f03e3560f0d7162aac6b796748359c -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/0b11692dec6139910095eeb8b7551ca8a0f03e3560f0d7162aac6b796748359c -interval 100ms -duration 35s
+# oauth2-proxy
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url http://127.0.0.1:14180/oauth2/auth -forward-expect 202 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 1000 -warmup 5s -duration 30s -label forward-auth-oauth2-proxy-1000 -out bench/results/forward-auth/oauth2-proxy.json
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url http://127.0.0.1:14180/oauth2/auth -forward-expect 202 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 2000 -warmup 5s -duration 15s -label forward-auth-oauth2-proxy-2000 -out bench/results/forward-auth/oauth2-proxy-2000.json
+authzbench -mix forward_auth=1 -forward-host app.bench.example -sessions 20 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -forward-url http://127.0.0.1:14180/oauth2/auth -forward-expect 202 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 4000 -warmup 5s -duration 15s -label forward-auth-oauth2-proxy-4000 -out bench/results/forward-auth/oauth2-proxy-4000.json
+authzcollect coldstart -url http://127.0.0.1:14180/ping -runs 10 -- docker compose -f bench/products/compose.yaml --profile keycloak up --no-deps --no-log-prefix oauth2-proxy
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/2ece34d0c081240b21ced2feabf54f431d9395ab46c99bff86dbd82a9629090a -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/2ece34d0c081240b21ced2feabf54f431d9395ab46c99bff86dbd82a9629090a -interval 100ms -duration 35s
+```
+
+**OIDC sign-ins.** The runs, as their result files record them (keys come from the environment and are never recorded):
+
+```
+# authz gateway
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 10 -warmup 5s -duration 30s -label login-authz-10 -out bench/results/login/authz.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 20 -warmup 5s -duration 15s -label login-authz-20 -out bench/results/login/authz-20.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 40 -warmup 5s -duration 15s -label login-authz-40 -out bench/results/login/authz-40.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:14181/login?app=bench&provider=keycloak' -rate 80 -warmup 5s -duration 15s -label login-authz-80 -out bench/results/login/authz-80.json
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/0b11692dec6139910095eeb8b7551ca8a0f03e3560f0d7162aac6b796748359c -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/0b11692dec6139910095eeb8b7551ca8a0f03e3560f0d7162aac6b796748359c -interval 100ms -duration 35s
+# oauth2-proxy
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 10 -warmup 5s -duration 30s -label login-oauth2-proxy-10 -out bench/results/login/oauth2-proxy.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 20 -warmup 5s -duration 15s -label login-oauth2-proxy-20 -out bench/results/login/oauth2-proxy-20.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 40 -warmup 5s -duration 15s -label login-oauth2-proxy-40 -out bench/results/login/oauth2-proxy-40.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://127.0.0.1:14180/oauth2/start?rd=%2F' -login-cookie _oauth2_proxy -rate 80 -warmup 5s -duration 15s -label login-oauth2-proxy-80 -out bench/results/login/oauth2-proxy-80.json
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/2ece34d0c081240b21ced2feabf54f431d9395ab46c99bff86dbd82a9629090a -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/2ece34d0c081240b21ced2feabf54f431d9395ab46c99bff86dbd82a9629090a -interval 100ms -duration 35s
+# Keycloak
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth?client_id=bench-proxy&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2F127.0.0.1%3A18180%2Frealms%2Fbench%2Faccount%2F' -login-cookie KEYCLOAK_IDENTITY -rate 10 -warmup 5s -duration 30s -label login-keycloak-10 -out bench/results/login/keycloak.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth?client_id=bench-proxy&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2F127.0.0.1%3A18180%2Frealms%2Fbench%2Faccount%2F' -login-cookie KEYCLOAK_IDENTITY -rate 20 -warmup 5s -duration 15s -label login-keycloak-20 -out bench/results/login/keycloak-20.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth?client_id=bench-proxy&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2F127.0.0.1%3A18180%2Frealms%2Fbench%2Faccount%2F' -login-cookie KEYCLOAK_IDENTITY -rate 40 -warmup 5s -duration 15s -label login-keycloak-40 -out bench/results/login/keycloak-40.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'https://127.0.0.1:18180/realms/bench/protocol/openid-connect/auth?client_id=bench-proxy&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2F127.0.0.1%3A18180%2Frealms%2Fbench%2Faccount%2F' -login-cookie KEYCLOAK_IDENTITY -rate 80 -warmup 5s -duration 15s -label login-keycloak-80 -out bench/results/login/keycloak-80.json
+authzcollect coldstart -url http://127.0.0.1:19000/health/ready -runs 10 -- docker compose -f bench/products/compose.yaml --profile keycloak up --no-deps --no-log-prefix keycloak
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/104c7a7a2644525af841772ef4e4638f3d6abf7f2547ce05f403d0cf425c5aac -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/104c7a7a2644525af841772ef4e4638f3d6abf7f2547ce05f403d0cf425c5aac -interval 100ms -duration 35s
+# Zitadel
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://localhost:18280/oauth/v2/authorize?client_id=402560561352605713&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A18089%2Fcallback' -login-user-field loginName -login-done http://127.0.0.1:18089/callback -rate 10 -warmup 5s -duration 30s -label login-zitadel-10 -out bench/results/login/zitadel.json
+authzbench -mix oidc_login=1 -cacert bench/products/tls/ca.pem -login-credentials @bench/products/state/credentials -workers 64 -login-start 'http://localhost:18280/oauth/v2/authorize?client_id=402560561352605713&response_type=code&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A18089%2Fcallback' -login-user-field loginName -login-done http://127.0.0.1:18089/callback -rate 20 -warmup 5s -duration 15s -label login-zitadel-20 -out bench/results/login/zitadel-20.json
+authzcollect coldstart -url http://localhost:18280/.well-known/openid-configuration -runs 10 -- docker compose -f bench/products/compose.yaml --profile zitadel up --no-deps --no-log-prefix zitadel
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/43dc2bf16e6faa166e7e1ae5454d267dbc01e4bf28e67abbf83f791b5c7fa8f1 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/43dc2bf16e6faa166e7e1ae5454d267dbc01e4bf28e67abbf83f791b5c7fa8f1 -interval 100ms -duration 35s
+```
+
+**MCP tool calls.** The runs, as their result files record them (keys come from the environment and are never recorded):
+
+```
+# upstream alone
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:19100/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 200 -warmup 5s -duration 30s -label mcp-fake-200 -out bench/results/mcp/fake.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:19100/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 500 -warmup 5s -duration 15s -label mcp-fake-500 -out bench/results/mcp/fake-500.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:19100/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 1000 -warmup 5s -duration 15s -label mcp-fake-1000 -out bench/results/mcp/fake-1000.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:19100/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 2000 -warmup 5s -duration 15s -label mcp-fake-2000 -out bench/results/mcp/fake-2000.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:19100/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 4000 -warmup 5s -duration 15s -label mcp-fake-4000 -out bench/results/mcp/fake-4000.json
+# authz
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18380/mcp -mcp-tools '[{"name":"fake.echo","arguments":{"text":"hello"}},{"name":"fake.translate","arguments":{"text":"hello","language":"de"}}]' -rate 200 -warmup 5s -duration 30s -label mcp-authz-200 -out bench/results/mcp/authz.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18380/mcp -mcp-tools '[{"name":"fake.echo","arguments":{"text":"hello"}},{"name":"fake.translate","arguments":{"text":"hello","language":"de"}}]' -rate 500 -warmup 5s -duration 15s -label mcp-authz-500 -out bench/results/mcp/authz-500.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18380/mcp -mcp-tools '[{"name":"fake.echo","arguments":{"text":"hello"}},{"name":"fake.translate","arguments":{"text":"hello","language":"de"}}]' -rate 1000 -warmup 5s -duration 15s -label mcp-authz-1000 -out bench/results/mcp/authz-1000.json
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/933c40d8db99ce2a97316df15526214abf7a4e847f71d80b4ebe2e4b24f35203 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/933c40d8db99ce2a97316df15526214abf7a4e847f71d80b4ebe2e4b24f35203 -interval 100ms -duration 35s
+# agentgateway
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:13000/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 200 -warmup 5s -duration 30s -label mcp-agentgateway-200 -out bench/results/mcp/agentgateway.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:13000/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 500 -warmup 5s -duration 15s -label mcp-agentgateway-500 -out bench/results/mcp/agentgateway-500.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:13000/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 1000 -warmup 5s -duration 15s -label mcp-agentgateway-1000 -out bench/results/mcp/agentgateway-1000.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:13000/mcp -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 2000 -warmup 5s -duration 15s -label mcp-agentgateway-2000 -out bench/results/mcp/agentgateway-2000.json
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/28b65d4bf10f87f222dd64867464570d5e68988e9bc3915891dcd6fb3d5547b4 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/28b65d4bf10f87f222dd64867464570d5e68988e9bc3915891dcd6fb3d5547b4 -interval 100ms -duration 35s
+# Kong
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18000/mcp -mcp-key-header apikey -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 200 -warmup 5s -duration 30s -label mcp-kong-200 -out bench/results/mcp/kong.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18000/mcp -mcp-key-header apikey -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 500 -warmup 5s -duration 15s -label mcp-kong-500 -out bench/results/mcp/kong-500.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18000/mcp -mcp-key-header apikey -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 1000 -warmup 5s -duration 15s -label mcp-kong-1000 -out bench/results/mcp/kong-1000.json
+authzbench -mix mcp_call=1 -mcp-protocol 2026-07-28 -workers 64 -mcp-url http://127.0.0.1:18000/mcp -mcp-key-header apikey -mcp-tools '[{"name":"echo","arguments":{"text":"hello"}},{"name":"translate","arguments":{"text":"hello","language":"de"}}]' -rate 2000 -warmup 5s -duration 15s -label mcp-kong-2000 -out bench/results/mcp/kong-2000.json
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/b2cc3248f9879d3fdc41c84f0c7a288fa36508c4bcf15d9c11b53352cedc5803 -interval 100ms -duration 10s
+authzcollect memory -cgroup /sys/fs/cgroup/memory/docker/b2cc3248f9879d3fdc41c84f0c7a288fa36508c4bcf15d9c11b53352cedc5803 -interval 100ms -duration 35s
+```
+
+This file and its charts are written from the results by
+
+```
+go run ./bench/cmd/authzreport -run bench/results/run.json
+```
+
+and `-check` fails if they differ from what the results give.

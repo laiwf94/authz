@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "zitadel",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "zitadel"
+  ],
+  "url": "http://localhost:18280/.well-known/openid-configuration",
+  "runs_ns": [
+    1634723285,
+    1649269140,
+    2080002319,
+    2013587984,
+    1946356983,
+    2008012972,
+    1997820765,
+    1752070813,
+    1782095239,
+    1956223435
+  ],
+  "min_ns": 1634723285,
+  "median_ns": 1946356983,
+  "max_ns": 2080002319
+}

@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "keycloak",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "authz-gateway"
+  ],
+  "url": "https://127.0.0.1:14182/readyz",
+  "runs_ns": [
+    618566549,
+    562203099,
+    648420755,
+    618667194,
+    467915793,
+    524974530,
+    434754912,
+    559267321,
+    503583106,
+    431308552
+  ],
+  "min_ns": 431308552,
+  "median_ns": 524974530,
+  "max_ns": 648420755
+}

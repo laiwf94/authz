@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="223" viewBox="0 0 760 223" role="img" aria-label="Permission checks: memory">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">Permission checks: memory</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">idle (median)</text>
+<rect x="321.5" y="32.0" width="12" height="12" rx="2" fill="#e07b39"/>
+<text x="337.5" y="42.0">under load (max)</text>
+<line class="grid" x1="190.0" y1="54.0" x2="190.0" y2="179.0"/>
+<text class="muted" x="190.0" y="193.0" text-anchor="middle">0</text>
+<line class="grid" x1="315.0" y1="54.0" x2="315.0" y2="179.0"/>
+<text class="muted" x="315.0" y="193.0" text-anchor="middle">500</text>
+<line class="grid" x1="440.0" y1="54.0" x2="440.0" y2="179.0"/>
+<text class="muted" x="440.0" y="193.0" text-anchor="middle">1000</text>
+<line class="grid" x1="565.0" y1="54.0" x2="565.0" y2="179.0"/>
+<text class="muted" x="565.0" y="193.0" text-anchor="middle">1500</text>
+<line class="grid" x1="690.0" y1="54.0" x2="690.0" y2="179.0"/>
+<text class="muted" x="690.0" y="193.0" text-anchor="middle">2000</text>
+<text class="muted" x="690" y="209.0" text-anchor="end">MB</text>
+<text x="182" y="77.5" text-anchor="end">authz</text>
+<rect x="190" y="58.0" width="205.7" height="14" rx="2" fill="#2f6fdb"><title>authz idle (median): 823 MB</title></rect>
+<text x="399.7" y="69.0">823</text>
+<rect x="190" y="75.0" width="415.2" height="14" rx="2" fill="#e07b39"><title>authz under load (max): 1661 MB</title></rect>
+<text x="609.2" y="86.0">1661</text>
+<text x="182" y="120.5" text-anchor="end">SpiceDB</text>
+<rect x="190" y="101.0" width="20.9" height="14" rx="2" fill="#2f6fdb"><title>SpiceDB idle (median): 83.8 MB</title></rect>
+<text x="214.9" y="112.0">83.8</text>
+<rect x="190" y="118.0" width="52.9" height="14" rx="2" fill="#e07b39"><title>SpiceDB under load (max): 212 MB</title></rect>
+<text x="246.9" y="129.0">212</text>
+<text x="182" y="163.5" text-anchor="end">OpenFGA</text>
+<rect x="190" y="144.0" width="10.7" height="14" rx="2" fill="#2f6fdb"><title>OpenFGA idle (median): 42.7 MB</title></rect>
+<text x="204.7" y="155.0">42.7</text>
+<rect x="190" y="161.0" width="39.9" height="14" rx="2" fill="#e07b39"><title>OpenFGA under load (max): 160 MB</title></rect>
+<text x="233.9" y="172.0">160</text>
+<line class="axis" x1="190" y1="54.0" x2="190" y2="179.0"/>
+</svg>

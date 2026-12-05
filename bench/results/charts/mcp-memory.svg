@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="266" viewBox="0 0 760 266" role="img" aria-label="MCP tool calls: memory">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">MCP tool calls: memory</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">idle (median)</text>
+<rect x="321.5" y="32.0" width="12" height="12" rx="2" fill="#e07b39"/>
+<text x="337.5" y="42.0">under load (max)</text>
+<line class="grid" x1="190.0" y1="54.0" x2="190.0" y2="222.0"/>
+<text class="muted" x="190.0" y="236.0" text-anchor="middle">0</text>
+<line class="grid" x1="315.0" y1="54.0" x2="315.0" y2="222.0"/>
+<text class="muted" x="315.0" y="236.0" text-anchor="middle">200</text>
+<line class="grid" x1="440.0" y1="54.0" x2="440.0" y2="222.0"/>
+<text class="muted" x="440.0" y="236.0" text-anchor="middle">400</text>
+<line class="grid" x1="565.0" y1="54.0" x2="565.0" y2="222.0"/>
+<text class="muted" x="565.0" y="236.0" text-anchor="middle">600</text>
+<line class="grid" x1="690.0" y1="54.0" x2="690.0" y2="222.0"/>
+<text class="muted" x="690.0" y="236.0" text-anchor="middle">800</text>
+<text class="muted" x="690" y="252.0" text-anchor="end">MB</text>
+<text x="182" y="77.5" text-anchor="end">upstream alone</text>
+<text class="muted" x="194" y="69.0">not measured</text>
+<text class="muted" x="194" y="86.0">not measured</text>
+<text x="182" y="120.5" text-anchor="end">authz</text>
+<rect x="190" y="101.0" width="7.4" height="14" rx="2" fill="#2f6fdb"><title>authz idle (median): 11.8 MB</title></rect>
+<text x="201.4" y="112.0">11.8</text>
+<rect x="190" y="118.0" width="14.9" height="14" rx="2" fill="#e07b39"><title>authz under load (max): 23.9 MB</title></rect>
+<text x="208.9" y="129.0">23.9</text>
+<text x="182" y="163.5" text-anchor="end">agentgateway</text>
+<rect x="190" y="144.0" width="6.9" height="14" rx="2" fill="#2f6fdb"><title>agentgateway idle (median): 11.0 MB</title></rect>
+<text x="200.9" y="155.0">11.0</text>
+<rect x="190" y="161.0" width="8.1" height="14" rx="2" fill="#e07b39"><title>agentgateway under load (max): 13.0 MB</title></rect>
+<text x="202.1" y="172.0">13.0</text>
+<text x="182" y="206.5" text-anchor="end">Kong</text>
+<rect x="190" y="187.0" width="356.0" height="14" rx="2" fill="#2f6fdb"><title>Kong idle (median): 570 MB</title></rect>
+<text x="550.0" y="198.0">570</text>
+<rect x="190" y="204.0" width="416.3" height="14" rx="2" fill="#e07b39"><title>Kong under load (max): 666 MB</title></rect>
+<text x="610.3" y="215.0">666</text>
+<line class="axis" x1="190" y1="54.0" x2="190" y2="222.0"/>
+</svg>

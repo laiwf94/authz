@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "keycloak",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "keycloak"
+  ],
+  "url": "http://127.0.0.1:19000/health/ready",
+  "runs_ns": [
+    9747971585,
+    9756097145,
+    10004805749,
+    10021847819,
+    11007625240,
+    10082971909,
+    10555187127,
+    11179500775,
+    11606362726,
+    11476918156
+  ],
+  "min_ns": 9747971585,
+  "median_ns": 10082971909,
+  "max_ns": 11606362726
+}

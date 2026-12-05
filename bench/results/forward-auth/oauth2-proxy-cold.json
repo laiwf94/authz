@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "keycloak",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "oauth2-proxy"
+  ],
+  "url": "http://127.0.0.1:14180/ping",
+  "runs_ns": [
+    1439567252,
+    1417455131,
+    1478528796,
+    1504438287,
+    1436871046,
+    1462178609,
+    1359796068,
+    1377929149,
+    1382405040,
+    1402098738
+  ],
+  "min_ns": 1359796068,
+  "median_ns": 1417455131,
+  "max_ns": 1504438287
+}

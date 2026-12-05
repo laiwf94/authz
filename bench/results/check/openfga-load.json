@@ -1,0 +1,1775 @@
+{
+  "cgroup": "/sys/fs/cgroup/memory/docker/352a94674bcd7df5dca1db9d425bd2ef6770c5a95c4b9a9ac5cfddf39738cc0b",
+  "interval_ns": 100000000,
+  "current": {
+    "min_bytes": 44023808,
+    "median_bytes": 135868416,
+    "mean_bytes": 135774640,
+    "max_bytes": 159662080,
+    "last_bytes": 144486400
+  },
+  "anon": {
+    "min_bytes": 41627648,
+    "median_bytes": 132853760,
+    "mean_bytes": 132944537,
+    "max_bytes": 156942336,
+    "last_bytes": 141582336
+  },
+  "samples": [
+    {
+      "at_ns": 97957,
+      "current_bytes": 44023808,
+      "anon_bytes": 41627648
+    },
+    {
+      "at_ns": 100554495,
+      "current_bytes": 55287808,
+      "anon_bytes": 52695040
+    },
+    {
+      "at_ns": 200621370,
+      "current_bytes": 73633792,
+      "anon_bytes": 71102464
+    },
+    {
+      "at_ns": 300908434,
+      "current_bytes": 84381696,
+      "anon_bytes": 81842176
+    },
+    {
+      "at_ns": 400288079,
+      "current_bytes": 93294592,
+      "anon_bytes": 90558464
+    },
+    {
+      "at_ns": 500541589,
+      "current_bytes": 101638144,
+      "anon_bytes": 99147776
+    },
+    {
+      "at_ns": 600900369,
+      "current_bytes": 109494272,
+      "anon_bytes": 107024384
+    },
+    {
+      "at_ns": 700318697,
+      "current_bytes": 123641856,
+      "anon_bytes": 121286656
+    },
+    {
+      "at_ns": 802674675,
+      "current_bytes": 131440640,
+      "anon_bytes": 129167360
+    },
+    {
+      "at_ns": 901013360,
+      "current_bytes": 134316032,
+      "anon_bytes": 131506176
+    },
+    {
+      "at_ns": 1000513618,
+      "current_bytes": 132517888,
+      "anon_bytes": 129622016
+    },
+    {
+      "at_ns": 1100981879,
+      "current_bytes": 117161984,
+      "anon_bytes": 114094080
+    },
+    {
+      "at_ns": 1200321958,
+      "current_bytes": 127385600,
+      "anon_bytes": 124788736
+    },
+    {
+      "at_ns": 1300724670,
+      "current_bytes": 132104192,
+      "anon_bytes": 129302528
+    },
+    {
+      "at_ns": 1401101071,
+      "current_bytes": 140259328,
+      "anon_bytes": 137863168
+    },
+    {
+      "at_ns": 1500510392,
+      "current_bytes": 145498112,
+      "anon_bytes": 142852096
+    },
+    {
+      "at_ns": 1601000555,
+      "current_bytes": 149168128,
+      "anon_bytes": 146714624
+    },
+    {
+      "at_ns": 1700440050,
+      "current_bytes": 152829952,
+      "anon_bytes": 150196224
+    },
+    {
+      "at_ns": 1800842427,
+      "current_bytes": 157286400,
+      "anon_bytes": 154849280
+    },
+    {
+      "at_ns": 1900180471,
+      "current_bytes": 150859776,
+      "anon_bytes": 148381696
+    },
+    {
+      "at_ns": 2000669441,
+      "current_bytes": 151117824,
+      "anon_bytes": 148381696
+    },
+    {
+      "at_ns": 2101100078,
+      "current_bytes": 143532032,
+      "anon_bytes": 140664832
+    },
+    {
+      "at_ns": 2200516146,
+      "current_bytes": 137428992,
+      "anon_bytes": 134508544
+    },
+    {
+      "at_ns": 2300962172,
+      "current_bytes": 136839168,
+      "anon_bytes": 133922816
+    },
+    {
+      "at_ns": 2400327366,
+      "current_bytes": 136839168,
+      "anon_bytes": 133922816
+    },
+    {
+      "at_ns": 2500712269,
+      "current_bytes": 137117696,
+      "anon_bytes": 134721536
+    },
+    {
+      "at_ns": 2601149912,
+      "current_bytes": 137637888,
+      "anon_bytes": 135053312
+    },
+    {
+      "at_ns": 2700572629,
+      "current_bytes": 139456512,
+      "anon_bytes": 136847360
+    },
+    {
+      "at_ns": 2801141631,
+      "current_bytes": 139718656,
+      "anon_bytes": 136847360
+    },
+    {
+      "at_ns": 2900977256,
+      "current_bytes": 138276864,
+      "anon_bytes": 135606272
+    },
+    {
+      "at_ns": 3000302303,
+      "current_bytes": 137703424,
+      "anon_bytes": 135032832
+    },
+    {
+      "at_ns": 3100854003,
+      "current_bytes": 128327680,
+      "anon_bytes": 125632512
+    },
+    {
+      "at_ns": 3201468108,
+      "current_bytes": 127016960,
+      "anon_bytes": 124325888
+    },
+    {
+      "at_ns": 3301536941,
+      "current_bytes": 127148032,
+      "anon_bytes": 124280832
+    },
+    {
+      "at_ns": 3400916051,
+      "current_bytes": 129245184,
+      "anon_bytes": 126300160
+    },
+    {
+      "at_ns": 3500563187,
+      "current_bytes": 132128768,
+      "anon_bytes": 129212416
+    },
+    {
+      "at_ns": 3600998173,
+      "current_bytes": 132964352,
+      "anon_bytes": 130277376
+    },
+    {
+      "at_ns": 3700399242,
+      "current_bytes": 132849664,
+      "anon_bytes": 130121728
+    },
+    {
+      "at_ns": 3800879567,
+      "current_bytes": 130228224,
+      "anon_bytes": 127508480
+    },
+    {
+      "at_ns": 3900318993,
+      "current_bytes": 128122880,
+      "anon_bytes": 125435904
+    },
+    {
+      "at_ns": 4000891618,
+      "current_bytes": 133500928,
+      "anon_bytes": 131112960
+    },
+    {
+      "at_ns": 4101297208,
+      "current_bytes": 135335936,
+      "anon_bytes": 132509696
+    },
+    {
+      "at_ns": 4200789463,
+      "current_bytes": 136900608,
+      "anon_bytes": 134131712
+    },
+    {
+      "at_ns": 4301397209,
+      "current_bytes": 138579968,
+      "anon_bytes": 135725056
+    },
+    {
+      "at_ns": 4400626441,
+      "current_bytes": 139366400,
+      "anon_bytes": 136609792
+    },
+    {
+      "at_ns": 4501447168,
+      "current_bytes": 138997760,
+      "anon_bytes": 136212480
+    },
+    {
+      "at_ns": 4600930004,
+      "current_bytes": 138924032,
+      "anon_bytes": 136212480
+    },
+    {
+      "at_ns": 4700222608,
+      "current_bytes": 137961472,
+      "anon_bytes": 134967296
+    },
+    {
+      "at_ns": 4800624310,
+      "current_bytes": 139005952,
+      "anon_bytes": 136577024
+    },
+    {
+      "at_ns": 4901158606,
+      "current_bytes": 141365248,
+      "anon_bytes": 138956800
+    },
+    {
+      "at_ns": 5001237506,
+      "current_bytes": 141266944,
+      "anon_bytes": 138530816
+    },
+    {
+      "at_ns": 5100721007,
+      "current_bytes": 139657216,
+      "anon_bytes": 136572928
+    },
+    {
+      "at_ns": 5201180672,
+      "current_bytes": 137736192,
+      "anon_bytes": 134873088
+    },
+    {
+      "at_ns": 5300639020,
+      "current_bytes": 137736192,
+      "anon_bytes": 134873088
+    },
+    {
+      "at_ns": 5400949697,
+      "current_bytes": 137732096,
+      "anon_bytes": 134873088
+    },
+    {
+      "at_ns": 5501548528,
+      "current_bytes": 137924608,
+      "anon_bytes": 134873088
+    },
+    {
+      "at_ns": 5600824486,
+      "current_bytes": 136876032,
+      "anon_bytes": 133836800
+    },
+    {
+      "at_ns": 5701205908,
+      "current_bytes": 136871936,
+      "anon_bytes": 133836800
+    },
+    {
+      "at_ns": 5800837346,
+      "current_bytes": 136871936,
+      "anon_bytes": 133836800
+    },
+    {
+      "at_ns": 5901200566,
+      "current_bytes": 136867840,
+      "anon_bytes": 133836800
+    },
+    {
+      "at_ns": 6000615471,
+      "current_bytes": 133767168,
+      "anon_bytes": 130756608
+    },
+    {
+      "at_ns": 6101004380,
+      "current_bytes": 133767168,
+      "anon_bytes": 130756608
+    },
+    {
+      "at_ns": 6200566989,
+      "current_bytes": 134029312,
+      "anon_bytes": 130998272
+    },
+    {
+      "at_ns": 6300984317,
+      "current_bytes": 133902336,
+      "anon_bytes": 130998272
+    },
+    {
+      "at_ns": 6400185799,
+      "current_bytes": 133898240,
+      "anon_bytes": 131170304
+    },
+    {
+      "at_ns": 6500676851,
+      "current_bytes": 133550080,
+      "anon_bytes": 131170304
+    },
+    {
+      "at_ns": 6601280784,
+      "current_bytes": 133345280,
+      "anon_bytes": 130621440
+    },
+    {
+      "at_ns": 6701229779,
+      "current_bytes": 133586944,
+      "anon_bytes": 130621440
+    },
+    {
+      "at_ns": 6800630974,
+      "current_bytes": 133844992,
+      "anon_bytes": 130621440
+    },
+    {
+      "at_ns": 6900978121,
+      "current_bytes": 133844992,
+      "anon_bytes": 130969600
+    },
+    {
+      "at_ns": 7000346947,
+      "current_bytes": 133844992,
+      "anon_bytes": 130969600
+    },
+    {
+      "at_ns": 7100897913,
+      "current_bytes": 134369280,
+      "anon_bytes": 131751936
+    },
+    {
+      "at_ns": 7200473280,
+      "current_bytes": 134369280,
+      "anon_bytes": 131751936
+    },
+    {
+      "at_ns": 7300803455,
+      "current_bytes": 134078464,
+      "anon_bytes": 131489792
+    },
+    {
+      "at_ns": 7401200930,
+      "current_bytes": 134078464,
+      "anon_bytes": 131489792
+    },
+    {
+      "at_ns": 7501088882,
+      "current_bytes": 132702208,
+      "anon_bytes": 129998848
+    },
+    {
+      "at_ns": 7600588866,
+      "current_bytes": 132964352,
+      "anon_bytes": 129998848
+    },
+    {
+      "at_ns": 7701268093,
+      "current_bytes": 132956160,
+      "anon_bytes": 129998848
+    },
+    {
+      "at_ns": 7800663878,
+      "current_bytes": 130392064,
+      "anon_bytes": 127442944
+    },
+    {
+      "at_ns": 7901012833,
+      "current_bytes": 129359872,
+      "anon_bytes": 126590976
+    },
+    {
+      "at_ns": 8000494821,
+      "current_bytes": 129884160,
+      "anon_bytes": 127205376
+    },
+    {
+      "at_ns": 8100851721,
+      "current_bytes": 130146304,
+      "anon_bytes": 127205376
+    },
+    {
+      "at_ns": 8200177486,
+      "current_bytes": 130146304,
+      "anon_bytes": 127348736
+    },
+    {
+      "at_ns": 8301287574,
+      "current_bytes": 128061440,
+      "anon_bytes": 125263872
+    },
+    {
+      "at_ns": 8400744512,
+      "current_bytes": 126668800,
+      "anon_bytes": 123895808
+    },
+    {
+      "at_ns": 8501161686,
+      "current_bytes": 127053824,
+      "anon_bytes": 123895808
+    },
+    {
+      "at_ns": 8600670314,
+      "current_bytes": 126914560,
+      "anon_bytes": 124006400
+    },
+    {
+      "at_ns": 8701094516,
+      "current_bytes": 124514304,
+      "anon_bytes": 121823232
+    },
+    {
+      "at_ns": 8800436816,
+      "current_bytes": 124514304,
+      "anon_bytes": 121823232
+    },
+    {
+      "at_ns": 8900726671,
+      "current_bytes": 124514304,
+      "anon_bytes": 121823232
+    },
+    {
+      "at_ns": 9001052000,
+      "current_bytes": 128708608,
+      "anon_bytes": 126017536
+    },
+    {
+      "at_ns": 9100518253,
+      "current_bytes": 128966656,
+      "anon_bytes": 126017536
+    },
+    {
+      "at_ns": 9201066473,
+      "current_bytes": 132370432,
+      "anon_bytes": 129675264
+    },
+    {
+      "at_ns": 9300269378,
+      "current_bytes": 132775936,
+      "anon_bytes": 129748992
+    },
+    {
+      "at_ns": 9401711281,
+      "current_bytes": 132542464,
+      "anon_bytes": 129671168
+    },
+    {
+      "at_ns": 9500902291,
+      "current_bytes": 131842048,
+      "anon_bytes": 128987136
+    },
+    {
+      "at_ns": 9600510865,
+      "current_bytes": 128720896,
+      "anon_bytes": 126107648
+    },
+    {
+      "at_ns": 9700937390,
+      "current_bytes": 128389120,
+      "anon_bytes": 125779968
+    },
+    {
+      "at_ns": 9800616528,
+      "current_bytes": 125833216,
+      "anon_bytes": 123224064
+    },
+    {
+      "at_ns": 9900689179,
+      "current_bytes": 126095360,
+      "anon_bytes": 123224064
+    },
+    {
+      "at_ns": 10001015181,
+      "current_bytes": 126091264,
+      "anon_bytes": 123224064
+    },
+    {
+      "at_ns": 10101286370,
+      "current_bytes": 125304832,
+      "anon_bytes": 122556416
+    },
+    {
+      "at_ns": 10200598418,
+      "current_bytes": 124321792,
+      "anon_bytes": 121405440
+    },
+    {
+      "at_ns": 10300987161,
+      "current_bytes": 123412480,
+      "anon_bytes": 120279040
+    },
+    {
+      "at_ns": 10400271426,
+      "current_bytes": 123412480,
+      "anon_bytes": 120279040
+    },
+    {
+      "at_ns": 10500737976,
+      "current_bytes": 128253952,
+      "anon_bytes": 125280256
+    },
+    {
+      "at_ns": 10600242080,
+      "current_bytes": 128212992,
+      "anon_bytes": 125440000
+    },
+    {
+      "at_ns": 10700815021,
+      "current_bytes": 132407296,
+      "anon_bytes": 129708032
+    },
+    {
+      "at_ns": 10800935041,
+      "current_bytes": 135553024,
+      "anon_bytes": 132763648
+    },
+    {
+      "at_ns": 10900370506,
+      "current_bytes": 141582336,
+      "anon_bytes": 138854400
+    },
+    {
+      "at_ns": 11000689930,
+      "current_bytes": 143155200,
+      "anon_bytes": 140300288
+    },
+    {
+      "at_ns": 11103887802,
+      "current_bytes": 147578880,
+      "anon_bytes": 144732160
+    },
+    {
+      "at_ns": 11201320331,
+      "current_bytes": 150724608,
+      "anon_bytes": 148066304
+    },
+    {
+      "at_ns": 11301484108,
+      "current_bytes": 153325568,
+      "anon_bytes": 150417408
+    },
+    {
+      "at_ns": 11400998259,
+      "current_bytes": 158564352,
+      "anon_bytes": 155684864
+    },
+    {
+      "at_ns": 11500393996,
+      "current_bytes": 159662080,
+      "anon_bytes": 156942336
+    },
+    {
+      "at_ns": 11600888340,
+      "current_bytes": 155021312,
+      "anon_bytes": 152317952
+    },
+    {
+      "at_ns": 11700239555,
+      "current_bytes": 152727552,
+      "anon_bytes": 150028288
+    },
+    {
+      "at_ns": 11800654435,
+      "current_bytes": 152727552,
+      "anon_bytes": 150028288
+    },
+    {
+      "at_ns": 11900976542,
+      "current_bytes": 144797696,
+      "anon_bytes": 141926400
+    },
+    {
+      "at_ns": 12000317737,
+      "current_bytes": 143683584,
+      "anon_bytes": 140812288
+    },
+    {
+      "at_ns": 12100775500,
+      "current_bytes": 140734464,
+      "anon_bytes": 137863168
+    },
+    {
+      "at_ns": 12200291496,
+      "current_bytes": 137998336,
+      "anon_bytes": 135208960
+    },
+    {
+      "at_ns": 12301226029,
+      "current_bytes": 138522624,
+      "anon_bytes": 135749632
+    },
+    {
+      "at_ns": 12400720148,
+      "current_bytes": 138780672,
+      "anon_bytes": 135946240
+    },
+    {
+      "at_ns": 12501091188,
+      "current_bytes": 139038720,
+      "anon_bytes": 136278016
+    },
+    {
+      "at_ns": 12600458364,
+      "current_bytes": 138600448,
+      "anon_bytes": 135966720
+    },
+    {
+      "at_ns": 12701067143,
+      "current_bytes": 139157504,
+      "anon_bytes": 136224768
+    },
+    {
+      "at_ns": 12800338436,
+      "current_bytes": 135938048,
+      "anon_bytes": 133005312
+    },
+    {
+      "at_ns": 12900951164,
+      "current_bytes": 133246976,
+      "anon_bytes": 130318336
+    },
+    {
+      "at_ns": 13000178766,
+      "current_bytes": 133246976,
+      "anon_bytes": 130318336
+    },
+    {
+      "at_ns": 13103835403,
+      "current_bytes": 133242880,
+      "anon_bytes": 130318336
+    },
+    {
+      "at_ns": 13201143074,
+      "current_bytes": 132444160,
+      "anon_bytes": 129536000
+    },
+    {
+      "at_ns": 13300541074,
+      "current_bytes": 131125248,
+      "anon_bytes": 128225280
+    },
+    {
+      "at_ns": 13400884262,
+      "current_bytes": 130928640,
+      "anon_bytes": 128225280
+    },
+    {
+      "at_ns": 13500527555,
+      "current_bytes": 130408448,
+      "anon_bytes": 127709184
+    },
+    {
+      "at_ns": 13600958471,
+      "current_bytes": 129191936,
+      "anon_bytes": 126332928
+    },
+    {
+      "at_ns": 13700243441,
+      "current_bytes": 120463360,
+      "anon_bytes": 117682176
+    },
+    {
+      "at_ns": 13800849267,
+      "current_bytes": 125702144,
+      "anon_bytes": 122753024
+    },
+    {
+      "at_ns": 13901839082,
+      "current_bytes": 126640128,
+      "anon_bytes": 124026880
+    },
+    {
+      "at_ns": 14000233412,
+      "current_bytes": 128737280,
+      "anon_bytes": 125939712
+    },
+    {
+      "at_ns": 14100619460,
+      "current_bytes": 129261568,
+      "anon_bytes": 126308352
+    },
+    {
+      "at_ns": 14201019544,
+      "current_bytes": 131883008,
+      "anon_bytes": 129208320
+    },
+    {
+      "at_ns": 14302952401,
+      "current_bytes": 134504448,
+      "anon_bytes": 131743744
+    },
+    {
+      "at_ns": 14400203584,
+      "current_bytes": 133820416,
+      "anon_bytes": 131149824
+    },
+    {
+      "at_ns": 14500746896,
+      "current_bytes": 130170880,
+      "anon_bytes": 127660032
+    },
+    {
+      "at_ns": 14601257129,
+      "current_bytes": 130842624,
+      "anon_bytes": 127791104
+    },
+    {
+      "at_ns": 14700663048,
+      "current_bytes": 130928640,
+      "anon_bytes": 128053248
+    },
+    {
+      "at_ns": 14801264354,
+      "current_bytes": 129523712,
+      "anon_bytes": 126689280
+    },
+    {
+      "at_ns": 14900620348,
+      "current_bytes": 128737280,
+      "anon_bytes": 125833216
+    },
+    {
+      "at_ns": 15000961422,
+      "current_bytes": 130572288,
+      "anon_bytes": 127692800
+    },
+    {
+      "at_ns": 15100495967,
+      "current_bytes": 130330624,
+      "anon_bytes": 127692800
+    },
+    {
+      "at_ns": 15200760521,
+      "current_bytes": 130592768,
+      "anon_bytes": 128028672
+    },
+    {
+      "at_ns": 15301198159,
+      "current_bytes": 130854912,
+      "anon_bytes": 128348160
+    },
+    {
+      "at_ns": 15400536912,
+      "current_bytes": 131379200,
+      "anon_bytes": 128516096
+    },
+    {
+      "at_ns": 15501126200,
+      "current_bytes": 134520832,
+      "anon_bytes": 131858432
+    },
+    {
+      "at_ns": 15600523495,
+      "current_bytes": 138444800,
+      "anon_bytes": 135811072
+    },
+    {
+      "at_ns": 15700941546,
+      "current_bytes": 142032896,
+      "anon_bytes": 139268096
+    },
+    {
+      "at_ns": 15800208632,
+      "current_bytes": 142548992,
+      "anon_bytes": 139821056
+    },
+    {
+      "at_ns": 15900591401,
+      "current_bytes": 143073280,
+      "anon_bytes": 140193792
+    },
+    {
+      "at_ns": 16000940032,
+      "current_bytes": 147529728,
+      "anon_bytes": 144904192
+    },
+    {
+      "at_ns": 16101506445,
+      "current_bytes": 149102592,
+      "anon_bytes": 146264064
+    },
+    {
+      "at_ns": 16200739093,
+      "current_bytes": 149102592,
+      "anon_bytes": 146264064
+    },
+    {
+      "at_ns": 16301178729,
+      "current_bytes": 149209088,
+      "anon_bytes": 146264064
+    },
+    {
+      "at_ns": 16400551442,
+      "current_bytes": 149209088,
+      "anon_bytes": 146264064
+    },
+    {
+      "at_ns": 16501277657,
+      "current_bytes": 149209088,
+      "anon_bytes": 146264064
+    },
+    {
+      "at_ns": 16600501000,
+      "current_bytes": 148783104,
+      "anon_bytes": 145915904
+    },
+    {
+      "at_ns": 16700839258,
+      "current_bytes": 146685952,
+      "anon_bytes": 143839232
+    },
+    {
+      "at_ns": 16800233871,
+      "current_bytes": 146681856,
+      "anon_bytes": 143839232
+    },
+    {
+      "at_ns": 16900612183,
+      "current_bytes": 146681856,
+      "anon_bytes": 143839232
+    },
+    {
+      "at_ns": 17000931994,
+      "current_bytes": 145457152,
+      "anon_bytes": 142872576
+    },
+    {
+      "at_ns": 17100213777,
+      "current_bytes": 142757888,
+      "anon_bytes": 139669504
+    },
+    {
+      "at_ns": 17200674726,
+      "current_bytes": 142757888,
+      "anon_bytes": 139669504
+    },
+    {
+      "at_ns": 17301040057,
+      "current_bytes": 142753792,
+      "anon_bytes": 139669504
+    },
+    {
+      "at_ns": 17400751123,
+      "current_bytes": 142348288,
+      "anon_bytes": 139796480
+    },
+    {
+      "at_ns": 17500646382,
+      "current_bytes": 141144064,
+      "anon_bytes": 138194944
+    },
+    {
+      "at_ns": 17600971581,
+      "current_bytes": 137510912,
+      "anon_bytes": 134561792
+    },
+    {
+      "at_ns": 17700238136,
+      "current_bytes": 128663552,
+      "anon_bytes": 125714432
+    },
+    {
+      "at_ns": 17800698230,
+      "current_bytes": 128008192,
+      "anon_bytes": 125218816
+    },
+    {
+      "at_ns": 17900943941,
+      "current_bytes": 127025152,
+      "anon_bytes": 124334080
+    },
+    {
+      "at_ns": 18000299921,
+      "current_bytes": 126603264,
+      "anon_bytes": 123949056
+    },
+    {
+      "at_ns": 18101112775,
+      "current_bytes": 128962560,
+      "anon_bytes": 126504960
+    },
+    {
+      "at_ns": 18200508724,
+      "current_bytes": 132513792,
+      "anon_bytes": 129769472
+    },
+    {
+      "at_ns": 18300956817,
+      "current_bytes": 134610944,
+      "anon_bytes": 131874816
+    },
+    {
+      "at_ns": 18400363841,
+      "current_bytes": 134868992,
+      "anon_bytes": 132259840
+    },
+    {
+      "at_ns": 18500606633,
+      "current_bytes": 137240576,
+      "anon_bytes": 134606848
+    },
+    {
+      "at_ns": 18600891646,
+      "current_bytes": 137125888,
+      "anon_bytes": 134537216
+    },
+    {
+      "at_ns": 18701332789,
+      "current_bytes": 136597504,
+      "anon_bytes": 134012928
+    },
+    {
+      "at_ns": 18800709334,
+      "current_bytes": 136859648,
+      "anon_bytes": 134012928
+    },
+    {
+      "at_ns": 18901648741,
+      "current_bytes": 134774784,
+      "anon_bytes": 131678208
+    },
+    {
+      "at_ns": 19000361731,
+      "current_bytes": 132120576,
+      "anon_bytes": 129028096
+    },
+    {
+      "at_ns": 19100999016,
+      "current_bytes": 130904064,
+      "anon_bytes": 127815680
+    },
+    {
+      "at_ns": 19200326990,
+      "current_bytes": 134574080,
+      "anon_bytes": 131809280
+    },
+    {
+      "at_ns": 19301022296,
+      "current_bytes": 135081984,
+      "anon_bytes": 132022272
+    },
+    {
+      "at_ns": 19400555794,
+      "current_bytes": 135868416,
+      "anon_bytes": 132788224
+    },
+    {
+      "at_ns": 19500721554,
+      "current_bytes": 135647232,
+      "anon_bytes": 132685824
+    },
+    {
+      "at_ns": 19600917687,
+      "current_bytes": 134447104,
+      "anon_bytes": 131690496
+    },
+    {
+      "at_ns": 19700405910,
+      "current_bytes": 133332992,
+      "anon_bytes": 130584576
+    },
+    {
+      "at_ns": 19800631571,
+      "current_bytes": 134373376,
+      "anon_bytes": 131358720
+    },
+    {
+      "at_ns": 19900984361,
+      "current_bytes": 134017024,
+      "anon_bytes": 131129344
+    },
+    {
+      "at_ns": 20000183828,
+      "current_bytes": 134017024,
+      "anon_bytes": 131129344
+    },
+    {
+      "at_ns": 20100628234,
+      "current_bytes": 134279168,
+      "anon_bytes": 131465216
+    },
+    {
+      "at_ns": 20201249808,
+      "current_bytes": 135065600,
+      "anon_bytes": 132173824
+    },
+    {
+      "at_ns": 20300637080,
+      "current_bytes": 136900608,
+      "anon_bytes": 133959680
+    },
+    {
+      "at_ns": 20401033187,
+      "current_bytes": 137687040,
+      "anon_bytes": 134836224
+    },
+    {
+      "at_ns": 20500787472,
+      "current_bytes": 139837440,
+      "anon_bytes": 136728576
+    },
+    {
+      "at_ns": 20601171751,
+      "current_bytes": 140099584,
+      "anon_bytes": 136949760
+    },
+    {
+      "at_ns": 20700248215,
+      "current_bytes": 139657216,
+      "anon_bytes": 136585216
+    },
+    {
+      "at_ns": 20800959022,
+      "current_bytes": 136769536,
+      "anon_bytes": 133701632
+    },
+    {
+      "at_ns": 20900385958,
+      "current_bytes": 134213632,
+      "anon_bytes": 131145728
+    },
+    {
+      "at_ns": 21001118820,
+      "current_bytes": 133951488,
+      "anon_bytes": 131145728
+    },
+    {
+      "at_ns": 21100599325,
+      "current_bytes": 132694016,
+      "anon_bytes": 129896448
+    },
+    {
+      "at_ns": 21200997973,
+      "current_bytes": 132235264,
+      "anon_bytes": 129470464
+    },
+    {
+      "at_ns": 21300449290,
+      "current_bytes": 132497408,
+      "anon_bytes": 129470464
+    },
+    {
+      "at_ns": 21400925194,
+      "current_bytes": 133808128,
+      "anon_bytes": 130949120
+    },
+    {
+      "at_ns": 21500378597,
+      "current_bytes": 135380992,
+      "anon_bytes": 132218880
+    },
+    {
+      "at_ns": 21600530776,
+      "current_bytes": 135888896,
+      "anon_bytes": 132583424
+    },
+    {
+      "at_ns": 21701040808,
+      "current_bytes": 136671232,
+      "anon_bytes": 133607424
+    },
+    {
+      "at_ns": 21800561188,
+      "current_bytes": 142438400,
+      "anon_bytes": 139227136
+    },
+    {
+      "at_ns": 21901536159,
+      "current_bytes": 142712832,
+      "anon_bytes": 139771904
+    },
+    {
+      "at_ns": 22001067219,
+      "current_bytes": 140177408,
+      "anon_bytes": 137465856
+    },
+    {
+      "at_ns": 22100225682,
+      "current_bytes": 141221888,
+      "anon_bytes": 138412032
+    },
+    {
+      "at_ns": 22200793376,
+      "current_bytes": 140066816,
+      "anon_bytes": 137158656
+    },
+    {
+      "at_ns": 22301223160,
+      "current_bytes": 137842688,
+      "anon_bytes": 134959104
+    },
+    {
+      "at_ns": 22400682000,
+      "current_bytes": 136986624,
+      "anon_bytes": 134189056
+    },
+    {
+      "at_ns": 22500984579,
+      "current_bytes": 136986624,
+      "anon_bytes": 134291456
+    },
+    {
+      "at_ns": 22600389742,
+      "current_bytes": 135712768,
+      "anon_bytes": 132993024
+    },
+    {
+      "at_ns": 22700817912,
+      "current_bytes": 130265088,
+      "anon_bytes": 127557632
+    },
+    {
+      "at_ns": 22800661099,
+      "current_bytes": 128626688,
+      "anon_bytes": 125681664
+    },
+    {
+      "at_ns": 22900949273,
+      "current_bytes": 128012288,
+      "anon_bytes": 125382656
+    },
+    {
+      "at_ns": 23001042047,
+      "current_bytes": 124817408,
+      "anon_bytes": 122187776
+    },
+    {
+      "at_ns": 23100586180,
+      "current_bytes": 124813312,
+      "anon_bytes": 122187776
+    },
+    {
+      "at_ns": 23200924466,
+      "current_bytes": 125337600,
+      "anon_bytes": 122687488
+    },
+    {
+      "at_ns": 23300365465,
+      "current_bytes": 125599744,
+      "anon_bytes": 122687488
+    },
+    {
+      "at_ns": 23400690698,
+      "current_bytes": 128479232,
+      "anon_bytes": 125308928
+    },
+    {
+      "at_ns": 23501193021,
+      "current_bytes": 128778240,
+      "anon_bytes": 125923328
+    },
+    {
+      "at_ns": 23602285828,
+      "current_bytes": 130920448,
+      "anon_bytes": 128172032
+    },
+    {
+      "at_ns": 23701346646,
+      "current_bytes": 131436544,
+      "anon_bytes": 128700416
+    },
+    {
+      "at_ns": 23800713902,
+      "current_bytes": 131698688,
+      "anon_bytes": 128700416
+    },
+    {
+      "at_ns": 23901081407,
+      "current_bytes": 132485120,
+      "anon_bytes": 129699840
+    },
+    {
+      "at_ns": 24000398462,
+      "current_bytes": 133795840,
+      "anon_bytes": 130985984
+    },
+    {
+      "at_ns": 24101244479,
+      "current_bytes": 134053888,
+      "anon_bytes": 131256320
+    },
+    {
+      "at_ns": 24200884387,
+      "current_bytes": 134467584,
+      "anon_bytes": 131256320
+    },
+    {
+      "at_ns": 24300331670,
+      "current_bytes": 134467584,
+      "anon_bytes": 131616768
+    },
+    {
+      "at_ns": 24400780714,
+      "current_bytes": 138326016,
+      "anon_bytes": 135499776
+    },
+    {
+      "at_ns": 24501444603,
+      "current_bytes": 140181504,
+      "anon_bytes": 137506816
+    },
+    {
+      "at_ns": 24600885120,
+      "current_bytes": 141754368,
+      "anon_bytes": 139001856
+    },
+    {
+      "at_ns": 24701319051,
+      "current_bytes": 141754368,
+      "anon_bytes": 139001856
+    },
+    {
+      "at_ns": 24801510439,
+      "current_bytes": 141750272,
+      "anon_bytes": 139001856
+    },
+    {
+      "at_ns": 24901058183,
+      "current_bytes": 143060992,
+      "anon_bytes": 140300288
+    },
+    {
+      "at_ns": 25000678168,
+      "current_bytes": 143400960,
+      "anon_bytes": 140615680
+    },
+    {
+      "at_ns": 25101154017,
+      "current_bytes": 142962688,
+      "anon_bytes": 140177408
+    },
+    {
+      "at_ns": 25200595529,
+      "current_bytes": 143220736,
+      "anon_bytes": 140177408
+    },
+    {
+      "at_ns": 25301097616,
+      "current_bytes": 143220736,
+      "anon_bytes": 140177408
+    },
+    {
+      "at_ns": 25400625360,
+      "current_bytes": 141971456,
+      "anon_bytes": 139038720
+    },
+    {
+      "at_ns": 25500896680,
+      "current_bytes": 150097920,
+      "anon_bytes": 146944000
+    },
+    {
+      "at_ns": 25600275056,
+      "current_bytes": 151932928,
+      "anon_bytes": 149016576
+    },
+    {
+      "at_ns": 25700661752,
+      "current_bytes": 153767936,
+      "anon_bytes": 150671360
+    },
+    {
+      "at_ns": 25801075987,
+      "current_bytes": 156389376,
+      "anon_bytes": 153497600
+    },
+    {
+      "at_ns": 25900570228,
+      "current_bytes": 156475392,
+      "anon_bytes": 153497600
+    },
+    {
+      "at_ns": 26001048603,
+      "current_bytes": 151719936,
+      "anon_bytes": 148652032
+    },
+    {
+      "at_ns": 26101039329,
+      "current_bytes": 146219008,
+      "anon_bytes": 143265792
+    },
+    {
+      "at_ns": 26200465875,
+      "current_bytes": 145858560,
+      "anon_bytes": 142626816
+    },
+    {
+      "at_ns": 26300835821,
+      "current_bytes": 145858560,
+      "anon_bytes": 142938112
+    },
+    {
+      "at_ns": 26401318049,
+      "current_bytes": 144527360,
+      "anon_bytes": 141410304
+    },
+    {
+      "at_ns": 26500812057,
+      "current_bytes": 143642624,
+      "anon_bytes": 140468224
+    },
+    {
+      "at_ns": 26601239224,
+      "current_bytes": 142503936,
+      "anon_bytes": 139599872
+    },
+    {
+      "at_ns": 26700774619,
+      "current_bytes": 140537856,
+      "anon_bytes": 137633792
+    },
+    {
+      "at_ns": 26801393533,
+      "current_bytes": 139890688,
+      "anon_bytes": 137256960
+    },
+    {
+      "at_ns": 26900769922,
+      "current_bytes": 139890688,
+      "anon_bytes": 137363456
+    },
+    {
+      "at_ns": 27001252493,
+      "current_bytes": 139845632,
+      "anon_bytes": 137015296
+    },
+    {
+      "at_ns": 27101050612,
+      "current_bytes": 139296768,
+      "anon_bytes": 136466432
+    },
+    {
+      "at_ns": 27200433775,
+      "current_bytes": 132255744,
+      "anon_bytes": 129441792
+    },
+    {
+      "at_ns": 27300846761,
+      "current_bytes": 132771840,
+      "anon_bytes": 129830912
+    },
+    {
+      "at_ns": 27400280446,
+      "current_bytes": 132767744,
+      "anon_bytes": 129830912
+    },
+    {
+      "at_ns": 27500766270,
+      "current_bytes": 132112384,
+      "anon_bytes": 129159168
+    },
+    {
+      "at_ns": 27600194570,
+      "current_bytes": 131592192,
+      "anon_bytes": 128647168
+    },
+    {
+      "at_ns": 27700709992,
+      "current_bytes": 131592192,
+      "anon_bytes": 128647168
+    },
+    {
+      "at_ns": 27800929353,
+      "current_bytes": 133013504,
+      "anon_bytes": 130174976
+    },
+    {
+      "at_ns": 27900702459,
+      "current_bytes": 133275648,
+      "anon_bytes": 130396160
+    },
+    {
+      "at_ns": 28000832917,
+      "current_bytes": 132464640,
+      "anon_bytes": 129916928
+    },
+    {
+      "at_ns": 28100260632,
+      "current_bytes": 133595136,
+      "anon_bytes": 130961408
+    },
+    {
+      "at_ns": 28200709378,
+      "current_bytes": 133857280,
+      "anon_bytes": 130961408
+    },
+    {
+      "at_ns": 28301102592,
+      "current_bytes": 134656000,
+      "anon_bytes": 131883008
+    },
+    {
+      "at_ns": 28400958403,
+      "current_bytes": 134647808,
+      "anon_bytes": 131702784
+    },
+    {
+      "at_ns": 28501193643,
+      "current_bytes": 133238784,
+      "anon_bytes": 130195456
+    },
+    {
+      "at_ns": 28600491749,
+      "current_bytes": 129454080,
+      "anon_bytes": 126541824
+    },
+    {
+      "at_ns": 28700905829,
+      "current_bytes": 123887616,
+      "anon_bytes": 120975360
+    },
+    {
+      "at_ns": 28800633978,
+      "current_bytes": 123883520,
+      "anon_bytes": 120975360
+    },
+    {
+      "at_ns": 28901223665,
+      "current_bytes": 124596224,
+      "anon_bytes": 121860096
+    },
+    {
+      "at_ns": 29000551617,
+      "current_bytes": 124858368,
+      "anon_bytes": 122339328
+    },
+    {
+      "at_ns": 29101226942,
+      "current_bytes": 129523712,
+      "anon_bytes": 126713856
+    },
+    {
+      "at_ns": 29200897208,
+      "current_bytes": 131096576,
+      "anon_bytes": 128151552
+    },
+    {
+      "at_ns": 29300192049,
+      "current_bytes": 130809856,
+      "anon_bytes": 128155648
+    },
+    {
+      "at_ns": 29400950947,
+      "current_bytes": 130715648,
+      "anon_bytes": 127897600
+    },
+    {
+      "at_ns": 29500221603,
+      "current_bytes": 134123520,
+      "anon_bytes": 131186688
+    },
+    {
+      "at_ns": 29600956978,
+      "current_bytes": 135172096,
+      "anon_bytes": 132435968
+    },
+    {
+      "at_ns": 29701143409,
+      "current_bytes": 137269248,
+      "anon_bytes": 134365184
+    },
+    {
+      "at_ns": 29800451096,
+      "current_bytes": 139104256,
+      "anon_bytes": 136310784
+    },
+    {
+      "at_ns": 29900904618,
+      "current_bytes": 141717504,
+      "anon_bytes": 139030528
+    },
+    {
+      "at_ns": 30000396581,
+      "current_bytes": 142241792,
+      "anon_bytes": 139030528
+    },
+    {
+      "at_ns": 30100347801,
+      "current_bytes": 141627392,
+      "anon_bytes": 138653696
+    },
+    {
+      "at_ns": 30200903932,
+      "current_bytes": 141398016,
+      "anon_bytes": 138653696
+    },
+    {
+      "at_ns": 30300294743,
+      "current_bytes": 141398016,
+      "anon_bytes": 138584064
+    },
+    {
+      "at_ns": 30400861942,
+      "current_bytes": 140308480,
+      "anon_bytes": 137646080
+    },
+    {
+      "at_ns": 30501177919,
+      "current_bytes": 139915264,
+      "anon_bytes": 137084928
+    },
+    {
+      "at_ns": 30600508719,
+      "current_bytes": 139546624,
+      "anon_bytes": 136830976
+    },
+    {
+      "at_ns": 30701100669,
+      "current_bytes": 142934016,
+      "anon_bytes": 139894784
+    },
+    {
+      "at_ns": 30800513048,
+      "current_bytes": 143454208,
+      "anon_bytes": 140521472
+    },
+    {
+      "at_ns": 30901273950,
+      "current_bytes": 143912960,
+      "anon_bytes": 140951552
+    },
+    {
+      "at_ns": 31000715787,
+      "current_bytes": 145948672,
+      "anon_bytes": 142778368
+    },
+    {
+      "at_ns": 31101351947,
+      "current_bytes": 146997248,
+      "anon_bytes": 143933440
+    },
+    {
+      "at_ns": 31200610709,
+      "current_bytes": 147349504,
+      "anon_bytes": 143933440
+    },
+    {
+      "at_ns": 31301020421,
+      "current_bytes": 147111936,
+      "anon_bytes": 144367616
+    },
+    {
+      "at_ns": 31400660206,
+      "current_bytes": 146399232,
+      "anon_bytes": 143663104
+    },
+    {
+      "at_ns": 31501170942,
+      "current_bytes": 146563072,
+      "anon_bytes": 143843328
+    },
+    {
+      "at_ns": 31600521548,
+      "current_bytes": 144117760,
+      "anon_bytes": 141139968
+    },
+    {
+      "at_ns": 31700875890,
+      "current_bytes": 143458304,
+      "anon_bytes": 140537856
+    },
+    {
+      "at_ns": 31800131099,
+      "current_bytes": 143450112,
+      "anon_bytes": 140537856
+    },
+    {
+      "at_ns": 31900519799,
+      "current_bytes": 141078528,
+      "anon_bytes": 138285056
+    },
+    {
+      "at_ns": 32001011865,
+      "current_bytes": 137867264,
+      "anon_bytes": 134811648
+    },
+    {
+      "at_ns": 32100306814,
+      "current_bytes": 138129408,
+      "anon_bytes": 135032832
+    },
+    {
+      "at_ns": 32200679095,
+      "current_bytes": 138129408,
+      "anon_bytes": 135118848
+    },
+    {
+      "at_ns": 32301352924,
+      "current_bytes": 139440128,
+      "anon_bytes": 136556544
+    },
+    {
+      "at_ns": 32400921390,
+      "current_bytes": 139702272,
+      "anon_bytes": 137072640
+    },
+    {
+      "at_ns": 32500378452,
+      "current_bytes": 143892480,
+      "anon_bytes": 141148160
+    },
+    {
+      "at_ns": 32600659873,
+      "current_bytes": 144318464,
+      "anon_bytes": 141148160
+    },
+    {
+      "at_ns": 32701048224,
+      "current_bytes": 143650816,
+      "anon_bytes": 140652544
+    },
+    {
+      "at_ns": 32800324637,
+      "current_bytes": 142340096,
+      "anon_bytes": 139366400
+    },
+    {
+      "at_ns": 32900729653,
+      "current_bytes": 140775424,
+      "anon_bytes": 137850880
+    },
+    {
+      "at_ns": 33002464456,
+      "current_bytes": 140775424,
+      "anon_bytes": 137850880
+    },
+    {
+      "at_ns": 33100820261,
+      "current_bytes": 140775424,
+      "anon_bytes": 137850880
+    },
+    {
+      "at_ns": 33201313259,
+      "current_bytes": 136929280,
+      "anon_bytes": 133865472
+    },
+    {
+      "at_ns": 33300615570,
+      "current_bytes": 136929280,
+      "anon_bytes": 133865472
+    },
+    {
+      "at_ns": 33401917510,
+      "current_bytes": 136835072,
+      "anon_bytes": 133767168
+    },
+    {
+      "at_ns": 33500161118,
+      "current_bytes": 136511488,
+      "anon_bytes": 133779456
+    },
+    {
+      "at_ns": 33600500852,
+      "current_bytes": 139390976,
+      "anon_bytes": 136458240
+    },
+    {
+      "at_ns": 33700857517,
+      "current_bytes": 139390976,
+      "anon_bytes": 136458240
+    },
+    {
+      "at_ns": 33801231308,
+      "current_bytes": 139112448,
+      "anon_bytes": 136396800
+    },
+    {
+      "at_ns": 33900381733,
+      "current_bytes": 135659520,
+      "anon_bytes": 132784128
+    },
+    {
+      "at_ns": 34000874376,
+      "current_bytes": 131825664,
+      "anon_bytes": 128868352
+    },
+    {
+      "at_ns": 34101226118,
+      "current_bytes": 135757824,
+      "anon_bytes": 132853760
+    },
+    {
+      "at_ns": 34200682670,
+      "current_bytes": 139522048,
+      "anon_bytes": 136916992
+    },
+    {
+      "at_ns": 34301160247,
+      "current_bytes": 148697088,
+      "anon_bytes": 145985536
+    },
+    {
+      "at_ns": 34400638666,
+      "current_bytes": 150528000,
+      "anon_bytes": 147668992
+    },
+    {
+      "at_ns": 34501103994,
+      "current_bytes": 152100864,
+      "anon_bytes": 149602304
+    },
+    {
+      "at_ns": 34600572835,
+      "current_bytes": 152342528,
+      "anon_bytes": 149602304
+    },
+    {
+      "at_ns": 34701274914,
+      "current_bytes": 150564864,
+      "anon_bytes": 147607552
+    },
+    {
+      "at_ns": 34800635544,
+      "current_bytes": 149049344,
+      "anon_bytes": 146374656
+    },
+    {
+      "at_ns": 34900974884,
+      "current_bytes": 145731584,
+      "anon_bytes": 142852096
+    },
+    {
+      "at_ns": 35000198517,
+      "current_bytes": 144486400,
+      "anon_bytes": 141582336
+    }
+  ]
+}

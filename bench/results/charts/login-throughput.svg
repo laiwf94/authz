@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="198" viewBox="0 0 760 198" role="img" aria-label="OIDC sign-ins: throughput per vCPU within the SLO">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">OIDC sign-ins: throughput per vCPU within the SLO</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">throughput per vCPU</text>
+<line class="grid" x1="190.0" y1="54.0" x2="190.0" y2="154.0"/>
+<text class="muted" x="190.0" y="168.0" text-anchor="middle">0</text>
+<line class="grid" x1="315.0" y1="54.0" x2="315.0" y2="154.0"/>
+<text class="muted" x="315.0" y="168.0" text-anchor="middle">5</text>
+<line class="grid" x1="440.0" y1="54.0" x2="440.0" y2="154.0"/>
+<text class="muted" x="440.0" y="168.0" text-anchor="middle">10</text>
+<line class="grid" x1="565.0" y1="54.0" x2="565.0" y2="154.0"/>
+<text class="muted" x="565.0" y="168.0" text-anchor="middle">15</text>
+<line class="grid" x1="690.0" y1="54.0" x2="690.0" y2="154.0"/>
+<text class="muted" x="690.0" y="168.0" text-anchor="middle">20</text>
+<text class="muted" x="690" y="184.0" text-anchor="end">requests/s per vCPU</text>
+<text x="182" y="69.0" text-anchor="end">authz gateway</text>
+<rect x="190" y="58.0" width="495.1" height="14" rx="2" fill="#2f6fdb"><title>authz gateway throughput per vCPU: 19.8 requests/s per vCPU</title></rect>
+<text x="689.1" y="69.0">19.8</text>
+<text x="182" y="95.0" text-anchor="end">oauth2-proxy</text>
+<rect x="190" y="84.0" width="498.3" height="14" rx="2" fill="#2f6fdb"><title>oauth2-proxy throughput per vCPU: 19.9 requests/s per vCPU</title></rect>
+<text x="692.3" y="95.0">19.9</text>
+<text x="182" y="121.0" text-anchor="end">Keycloak</text>
+<rect x="190" y="110.0" width="499.8" height="14" rx="2" fill="#2f6fdb"><title>Keycloak throughput per vCPU: 20.0 requests/s per vCPU</title></rect>
+<text x="693.8" y="121.0">20.0</text>
+<text x="182" y="147.0" text-anchor="end">Zitadel</text>
+<text class="muted" x="194" y="147.0">no sweep run within the SLO</text>
+<line class="axis" x1="190" y1="54.0" x2="190" y2="154.0"/>
+</svg>

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="358" viewBox="0 0 760 358" role="img" aria-label="OIDC sign-ins: oidc_login latency by percentile">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">OIDC sign-ins: oidc_login latency by percentile</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">authz gateway</text>
+<rect x="321.5" y="32.0" width="12" height="12" rx="2" fill="#e07b39"/>
+<text x="337.5" y="42.0">oauth2-proxy</text>
+<rect x="445.5" y="32.0" width="12" height="12" rx="2" fill="#2e9b5f"/>
+<text x="461.5" y="42.0">Keycloak</text>
+<rect x="539.5" y="32.0" width="12" height="12" rx="2" fill="#c2417a"/>
+<text x="555.5" y="42.0">Zitadel</text>
+<line class="grid" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="58.0" y="322.0" text-anchor="end">0</text>
+<line class="grid" x1="64.0" y1="266.0" x2="736.0" y2="266.0"/>
+<text class="muted" x="58.0" y="270.0" text-anchor="end">50</text>
+<line class="grid" x1="64.0" y1="214.0" x2="736.0" y2="214.0"/>
+<text class="muted" x="58.0" y="218.0" text-anchor="end">100</text>
+<line class="grid" x1="64.0" y1="162.0" x2="736.0" y2="162.0"/>
+<text class="muted" x="58.0" y="166.0" text-anchor="end">150</text>
+<line class="grid" x1="64.0" y1="110.0" x2="736.0" y2="110.0"/>
+<text class="muted" x="58.0" y="114.0" text-anchor="end">200</text>
+<line class="grid" x1="64.0" y1="58.0" x2="736.0" y2="58.0"/>
+<text class="muted" x="58.0" y="62.0" text-anchor="end">250</text>
+<text class="muted" x="10" y="50.0">ms</text>
+<line class="grid" x1="64.0" y1="58.0" x2="64.0" y2="318.0"/>
+<text class="muted" x="64.0" y="336.0" text-anchor="middle">0%</text>
+<line class="grid" x1="232.0" y1="58.0" x2="232.0" y2="318.0"/>
+<text class="muted" x="232.0" y="336.0" text-anchor="middle">90%</text>
+<line class="grid" x1="400.0" y1="58.0" x2="400.0" y2="318.0"/>
+<text class="muted" x="400.0" y="336.0" text-anchor="middle">99%</text>
+<line class="grid" x1="568.0" y1="58.0" x2="568.0" y2="318.0"/>
+<text class="muted" x="568.0" y="336.0" text-anchor="middle">99.9%</text>
+<line class="grid" x1="736.0" y1="58.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="736.0" y="336.0" text-anchor="middle">99.99%</text>
+<text class="muted" x="736.0" y="352.0" text-anchor="end">percentile</text>
+<polyline fill="none" stroke="#2f6fdb" stroke-width="2" stroke-linejoin="round" points="64.0,275.3 80.8,268.3 97.6,265.0 114.4,259.3 131.2,254.3 148.0,252.6 164.8,251.0 181.6,250.0 198.4,248.8 215.2,247.5 232.0,245.1 248.8,244.3 265.6,241.4 282.4,239.6 299.2,233.5 316.0,230.1 332.8,229.1 349.6,226.7 366.4,225.2 383.2,224.1 400.0,224.1 416.8,219.3 433.6,150.2 450.4,150.2 467.2,150.2"><title>authz gateway</title></polyline>
+<polyline fill="none" stroke="#e07b39" stroke-width="2" stroke-linejoin="round" points="64.0,279.3 80.8,275.1 97.6,272.4 114.4,269.1 131.2,263.8 148.0,258.7 164.8,257.2 181.6,255.2 198.4,254.3 215.2,252.9 232.0,251.7 248.8,249.7 265.6,247.4 282.4,246.4 299.2,243.4 316.0,241.1 332.8,237.9 349.6,235.9 366.4,232.6 383.2,229.0 400.0,229.0 416.8,214.7 433.6,209.8 450.4,209.8 467.2,209.8"><title>oauth2-proxy</title></polyline>
+<polyline fill="none" stroke="#2e9b5f" stroke-width="2" stroke-linejoin="round" points="64.0,283.5 80.8,279.8 97.6,278.3 114.4,276.2 131.2,274.2 148.0,271.0 164.8,266.0 181.6,263.2 198.4,261.6 215.2,260.1 232.0,258.9 248.8,257.6 265.6,257.1 282.4,255.6 299.2,254.3 316.0,253.5 332.8,250.0 349.6,244.6 366.4,243.9 383.2,243.7 400.0,243.7 416.8,240.0 433.6,228.3 450.4,228.3 467.2,228.3"><title>Keycloak</title></polyline>
+<polyline fill="none" stroke="#c2417a" stroke-width="2" stroke-linejoin="round" points="64.0,214.1 80.8,191.0 97.6,183.3 114.4,174.5 131.2,167.9 148.0,163.3 164.8,157.0 181.6,151.7 198.4,146.7 215.2,143.1 232.0,134.7 248.8,128.0 265.6,124.4 282.4,122.0 299.2,119.9 316.0,119.4 332.8,118.6 349.6,114.1 366.4,110.3 383.2,93.6 400.0,93.6 416.8,90.8 433.6,86.5 450.4,86.5 467.2,86.5"><title>Zitadel</title></polyline>
+<line class="axis" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+</svg>

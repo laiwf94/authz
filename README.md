@@ -680,6 +680,33 @@ chain of folders, each folder holding 20 unrelated viewers:
 Cached results never go stale: the cache key includes the snapshot revision, and a
 snapshot never changes.
 
+## Benchmarks
+
+[BENCHMARKS.md](BENCHMARKS.md) is the published run: authz against SpiceDB
+and OpenFGA on permission checks, authz gateway against oauth2-proxy,
+Keycloak and Zitadel on forward-auth and sign-in, and authz mcp against
+agentgateway and Kong on MCP tool calls. Every product runs in a container
+limited to 2 vCPUs and 4 GB, with the same seeded dataset of a million
+relationships, under open-loop load corrected for coordinated omission.
+The tables give p50, p99, throughput per vCPU, memory, cold start and
+image size, and the method section has the commands to measure them
+again.
+
+```console
+$ make bench-publish   # every product up, proved, measured and torn down; writes bench/results and BENCHMARKS.md
+$ make bench-check     # BENCHMARKS.md is what bench/results gives (CI runs this)
+```
+
+The first run (5 December 2026) meets one of the six roadmap targets for
+authz, the image size. Its 1m-relationship checks hold 823 MB idle and
+take 13 s to start, because the store is in memory and rebuilt from the
+log; its checks cost a few milliseconds of CPU each at that size, so 500 a second
+on 2 vCPUs reaches a 1 s p99 (SpiceDB and OpenFGA did not keep up with
+that rate at all). The disk store (week 6), checkpoints (week 7) and the
+reverse index and faster engine (week 11) are the plan's answers;
+[bench/README.md](bench/README.md) has the harness and the CI regression
+gate that holds the gains.
+
 ## Code map
 
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model, the

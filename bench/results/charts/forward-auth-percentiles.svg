@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="358" viewBox="0 0 760 358" role="img" aria-label="Forward-auth decisions: forward_auth latency by percentile">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;fill:#1f2328}
+.title{font-size:14px;font-weight:600}
+.muted{fill:#59636e}
+.grid{stroke:#d1d9e0;stroke-width:1}
+.axis{stroke:#818b98;stroke-width:1}
+@media (prefers-color-scheme:dark){text{fill:#e6edf3}.muted{fill:#9198a1}.grid{stroke:#3d444d}.axis{stroke:#656c76}}
+</style>
+<text class="title" x="10" y="20">Forward-auth decisions: forward_auth latency by percentile</text>
+<rect x="190.0" y="32.0" width="12" height="12" rx="2" fill="#2f6fdb"/>
+<text x="206.0" y="42.0">authz gateway</text>
+<rect x="321.5" y="32.0" width="12" height="12" rx="2" fill="#e07b39"/>
+<text x="337.5" y="42.0">oauth2-proxy</text>
+<line class="grid" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="58.0" y="322.0" text-anchor="end">0</text>
+<line class="grid" x1="64.0" y1="231.3" x2="736.0" y2="231.3"/>
+<text class="muted" x="58.0" y="235.3" text-anchor="end">10</text>
+<line class="grid" x1="64.0" y1="144.7" x2="736.0" y2="144.7"/>
+<text class="muted" x="58.0" y="148.7" text-anchor="end">20</text>
+<line class="grid" x1="64.0" y1="58.0" x2="736.0" y2="58.0"/>
+<text class="muted" x="58.0" y="62.0" text-anchor="end">30</text>
+<text class="muted" x="10" y="50.0">ms</text>
+<line class="grid" x1="64.0" y1="58.0" x2="64.0" y2="318.0"/>
+<text class="muted" x="64.0" y="336.0" text-anchor="middle">0%</text>
+<line class="grid" x1="232.0" y1="58.0" x2="232.0" y2="318.0"/>
+<text class="muted" x="232.0" y="336.0" text-anchor="middle">90%</text>
+<line class="grid" x1="400.0" y1="58.0" x2="400.0" y2="318.0"/>
+<text class="muted" x="400.0" y="336.0" text-anchor="middle">99%</text>
+<line class="grid" x1="568.0" y1="58.0" x2="568.0" y2="318.0"/>
+<text class="muted" x="568.0" y="336.0" text-anchor="middle">99.9%</text>
+<line class="grid" x1="736.0" y1="58.0" x2="736.0" y2="318.0"/>
+<text class="muted" x="736.0" y="336.0" text-anchor="middle">99.99%</text>
+<text class="muted" x="736.0" y="352.0" text-anchor="end">percentile</text>
+<polyline fill="none" stroke="#2f6fdb" stroke-width="2" stroke-linejoin="round" points="64.0,316.6 80.8,314.3 97.6,312.3 114.4,310.9 131.2,309.9 148.0,309.0 164.8,308.0 181.6,307.4 198.4,306.8 215.2,306.3 232.0,305.9 248.8,305.6 265.6,305.4 282.4,305.1 299.2,304.9 316.0,304.5 332.8,304.1 349.6,303.4 366.4,302.2 383.2,300.2 400.0,297.2 416.8,295.1 433.6,292.8 450.4,289.7 467.2,286.5 484.0,282.7 500.8,276.5 517.6,268.7 534.4,260.1 551.2,234.6 568.0,224.2 584.8,207.5 601.6,180.8 618.4,174.4 635.2,138.9 652.0,113.4 668.8,105.0 685.6,97.2 702.4,96.6 719.2,77.0 736.0,77.0"><title>authz gateway</title></polyline>
+<polyline fill="none" stroke="#e07b39" stroke-width="2" stroke-linejoin="round" points="64.0,315.1 80.8,311.5 97.6,309.9 114.4,307.8 131.2,306.2 148.0,305.2 164.8,304.4 181.6,303.8 198.4,303.3 215.2,302.8 232.0,302.3 248.8,301.9 265.6,301.3 282.4,300.7 299.2,299.3 316.0,297.8 332.8,295.8 349.6,293.4 366.4,290.9 383.2,288.7 400.0,285.9 416.8,283.3 433.6,279.9 450.4,277.5 467.2,273.9 484.0,271.0 500.8,268.4 517.6,264.3 534.4,262.7 551.2,260.0 568.0,256.9 584.8,253.3 601.6,245.9 618.4,242.0 635.2,236.5 652.0,232.9 668.8,230.3 685.6,226.1 702.4,223.9 719.2,223.5 736.0,223.5"><title>oauth2-proxy</title></polyline>
+<line class="axis" x1="64.0" y1="318.0" x2="736.0" y2="318.0"/>
+</svg>

@@ -1,0 +1,30 @@
+{
+  "command": [
+    "docker",
+    "compose",
+    "-f",
+    "bench/products/compose.yaml",
+    "--profile",
+    "openfga",
+    "up",
+    "--no-deps",
+    "--no-log-prefix",
+    "openfga"
+  ],
+  "url": "http://127.0.0.1:18081/healthz",
+  "runs_ns": [
+    1432328951,
+    1411020743,
+    1441906907,
+    1345095447,
+    1402394402,
+    1509158915,
+    1406246719,
+    1386363203,
+    1400273682,
+    1382041901
+  ],
+  "min_ns": 1345095447,
+  "median_ns": 1402394402,
+  "max_ns": 1509158915
+}

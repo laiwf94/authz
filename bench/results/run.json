@@ -1,0 +1,279 @@
+{
+ "title": "authz against SpiceDB and OpenFGA on checks, authz gateway against oauth2-proxy, Keycloak and Zitadel on forward-auth and sign-in, and authz mcp against agentgateway and Kong on MCP tool calls",
+ "date": "2026-12-05",
+ "commit": "8ca7b53ac779",
+ "hardware": {
+  "machine": "local",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "vcpus": 4,
+  "memory": "16 GB",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v1252",
+  "docker": "29.9.3",
+  "cgroup": "v1",
+  "go": "go1.27.4"
+ },
+ "limits": {
+  "cpus": 2,
+  "memory": "4 GB"
+ },
+ "dataset": {
+  "size": "1m",
+  "seed": 1,
+  "relationships": 999999,
+  "users": 23466
+ },
+ "setup": [
+  "docker compose -f bench/products/compose.yaml --profile registry up -d --quiet-pull registry",
+  "KEEP=1 N=2000 SIZE=1m bench/products/verify.sh",
+  "KEEP=1 NO_BUILD=1 bench/products/verify-mcp.sh",
+  "KEEP=1 SIZE=1m USERS=500 bench/products/verify-identity.sh",
+  "ZITADEL_LOGIN_START=$(cat bench/products/state/zitadel-login-start)",
+  "docker tag authz:bench localhost:5000/authz:bench",
+  "docker push -q localhost:5000/authz:bench",
+  "docker tag authz-bench-keycloak:26.8.2 localhost:5000/authz-bench-keycloak:26.8.2",
+  "docker push -q localhost:5000/authz-bench-keycloak:26.8.2"
+ ],
+ "images": "images.json",
+ "scenarios": [
+  {
+   "key": "check",
+   "title": "Permission checks",
+   "about": "Nine checks to one bulk check of ten over the document-sharing graph, keys drawn Zipf 1.1 so a few documents and users are hot, each product asked through its own API at minimize-latency consistency. The memory figures are the server's container: SpiceDB's and OpenFGA's PostgreSQL is not counted, while authz holds its store in its own process.",
+   "op": "check",
+   "slo_p99_ms": 10,
+   "products": [
+    {
+     "name": "authz",
+     "version": "8ca7b53ac779",
+     "image": "localhost:5000/authz:bench",
+     "load": "check/authz.json",
+     "sweep": [
+      "check/authz-1000.json"
+     ],
+     "memory_idle": "check/authz-idle.json",
+     "memory_load": "check/authz-load.json",
+     "cold_start": "check/authz-cold.json"
+    },
+    {
+     "name": "SpiceDB",
+     "version": "v1.57.1",
+     "image": "authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
+     "load": "check/spicedb.json",
+     "memory_idle": "check/spicedb-idle.json",
+     "memory_load": "check/spicedb-load.json",
+     "cold_start": "check/spicedb-cold.json"
+    },
+    {
+     "name": "OpenFGA",
+     "version": "v1.23.0",
+     "image": "openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
+     "load": "check/openfga.json",
+     "memory_idle": "check/openfga-idle.json",
+     "memory_load": "check/openfga-load.json",
+     "cold_start": "check/openfga-cold.json"
+    }
+   ]
+  },
+  {
+   "key": "forward-auth",
+   "title": "Forward-auth decisions",
+   "about": "The question a reverse proxy asks before passing a request on, for app.bench.example with the session cookie of one of twenty users signed in through Keycloak before the run: authz gateway answers 200 with the user's identity headers and a signed token, oauth2-proxy 202 with its X-Auth-Request headers. Both keep their sessions as in production, the gateway in its own log and oauth2-proxy in Redis, whose memory is not counted.",
+   "op": "forward_auth",
+   "slo_p99_ms": 10,
+   "products": [
+    {
+     "name": "authz gateway",
+     "version": "8ca7b53ac779",
+     "image": "localhost:5000/authz:bench",
+     "load": "forward-auth/authz.json",
+     "sweep": [
+      "forward-auth/authz-2000.json",
+      "forward-auth/authz-4000.json",
+      "forward-auth/authz-8000.json"
+     ],
+     "memory_idle": "forward-auth/authz-idle.json",
+     "memory_load": "forward-auth/authz-load.json",
+     "cold_start": "forward-auth/authz-cold.json"
+    },
+    {
+     "name": "oauth2-proxy",
+     "version": "v7.15.6",
+     "image": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+     "load": "forward-auth/oauth2-proxy.json",
+     "sweep": [
+      "forward-auth/oauth2-proxy-2000.json",
+      "forward-auth/oauth2-proxy-4000.json"
+     ],
+     "memory_idle": "forward-auth/oauth2-proxy-idle.json",
+     "memory_load": "forward-auth/oauth2-proxy-load.json",
+     "cold_start": "forward-auth/oauth2-proxy-cold.json"
+    }
+   ]
+  },
+  {
+   "key": "login",
+   "title": "OIDC sign-ins",
+   "about": "A whole browser sign-in with a user's name and password, from the first request to the session cookie, users drawn from the imported sign-in population. Through authz gateway and oauth2-proxy it includes Keycloak's login and the code exchange; straight at Keycloak and at Zitadel it ends at the redirect with the code. Each product's memory is its own container's: Keycloak's in the sign-ins through the gateway and oauth2-proxy is not counted, nor any product's PostgreSQL.",
+   "op": "oidc_login",
+   "slo_p99_ms": 1000,
+   "products": [
+    {
+     "name": "authz gateway",
+     "version": "8ca7b53ac779",
+     "image": "localhost:5000/authz:bench",
+     "load": "login/authz.json",
+     "sweep": [
+      "login/authz-20.json",
+      "login/authz-40.json",
+      "login/authz-80.json"
+     ],
+     "memory_idle": "login/authz-idle.json",
+     "memory_load": "login/authz-load.json"
+    },
+    {
+     "name": "oauth2-proxy",
+     "version": "v7.15.6",
+     "image": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+     "load": "login/oauth2-proxy.json",
+     "sweep": [
+      "login/oauth2-proxy-20.json",
+      "login/oauth2-proxy-40.json",
+      "login/oauth2-proxy-80.json"
+     ],
+     "memory_idle": "login/oauth2-proxy-idle.json",
+     "memory_load": "login/oauth2-proxy-load.json"
+    },
+    {
+     "name": "Keycloak",
+     "version": "26.8.2",
+     "image": "localhost:5000/authz-bench-keycloak:26.8.2",
+     "load": "login/keycloak.json",
+     "sweep": [
+      "login/keycloak-20.json",
+      "login/keycloak-40.json",
+      "login/keycloak-80.json"
+     ],
+     "memory_idle": "login/keycloak-idle.json",
+     "memory_load": "login/keycloak-load.json",
+     "cold_start": "login/keycloak-cold.json"
+    },
+    {
+     "name": "Zitadel",
+     "version": "v4.20.6",
+     "image": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+     "load": "login/zitadel.json",
+     "sweep": [
+      "login/zitadel-20.json"
+     ],
+     "memory_idle": "login/zitadel-idle.json",
+     "memory_load": "login/zitadel-load.json",
+     "cold_start": "login/zitadel-cold.json"
+    }
+   ]
+  },
+  {
+   "key": "mcp",
+   "title": "MCP tool calls",
+   "about": "tools/call of echo and translate in the 2026-07-28 revision, with the agent's key, through each gateway to the same MCP fake, and straight at the fake for the baseline the added latency is taken from. Each gateway checks the key and its tool rule on every call.",
+   "op": "mcp_call",
+   "slo_p99_ms": 10,
+   "baseline": "upstream alone",
+   "products": [
+    {
+     "name": "upstream alone",
+     "version": "8ca7b53ac779",
+     "load": "mcp/fake.json",
+     "sweep": [
+      "mcp/fake-500.json",
+      "mcp/fake-1000.json",
+      "mcp/fake-2000.json",
+      "mcp/fake-4000.json"
+     ]
+    },
+    {
+     "name": "authz",
+     "version": "8ca7b53ac779",
+     "image": "localhost:5000/authz:bench",
+     "load": "mcp/authz.json",
+     "sweep": [
+      "mcp/authz-500.json",
+      "mcp/authz-1000.json"
+     ],
+     "memory_idle": "mcp/authz-idle.json",
+     "memory_load": "mcp/authz-load.json"
+    },
+    {
+     "name": "agentgateway",
+     "version": "v1.7.0",
+     "image": "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
+     "load": "mcp/agentgateway.json",
+     "sweep": [
+      "mcp/agentgateway-500.json",
+      "mcp/agentgateway-1000.json",
+      "mcp/agentgateway-2000.json"
+     ],
+     "memory_idle": "mcp/agentgateway-idle.json",
+     "memory_load": "mcp/agentgateway-load.json"
+    },
+    {
+     "name": "Kong",
+     "version": "3.15.0.9",
+     "image": "kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466",
+     "load": "mcp/kong.json",
+     "sweep": [
+      "mcp/kong-500.json",
+      "mcp/kong-1000.json",
+      "mcp/kong-2000.json"
+     ],
+     "memory_idle": "mcp/kong-idle.json",
+     "memory_load": "mcp/kong-load.json"
+    }
+   ]
+  }
+ ],
+ "targets": [
+  {
+   "name": "check p99 under 5 ms",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "p99",
+   "max": 5
+  },
+  {
+   "name": "forward-auth p99 under 1 ms",
+   "scenario": "forward-auth",
+   "product": "authz gateway",
+   "metric": "p99",
+   "max": 1
+  },
+  {
+   "name": "MCP added p99 under 1 ms",
+   "scenario": "mcp",
+   "product": "authz",
+   "metric": "added_p99",
+   "max": 1
+  },
+  {
+   "name": "idle memory under 30 MB",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "memory_idle",
+   "max": 30
+  },
+  {
+   "name": "cold start under 100 ms",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "cold_start",
+   "max": 100
+  },
+  {
+   "name": "image under 25 MB",
+   "scenario": "check",
+   "product": "authz",
+   "metric": "image",
+   "max": 25
+  }
+ ]
+}

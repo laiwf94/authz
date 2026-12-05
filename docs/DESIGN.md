@@ -253,6 +253,38 @@ This is linear in the number of objects of the type. For very large types the
 production answer is a reverse index (subject to resources), maintained from
 the watch stream, like Zanzibar's Leopard index for nested groups.
 
+## The published benchmark (bench/)
+
+One harness measures the whole product against the products it is
+compared with (#86): `make bench-publish` runs the plan in
+`bench/publish.json` from a clean clone and writes `bench/results` and
+`BENCHMARKS.md`, and CI's `make bench-check` holds the committed report to
+its results byte for byte. Choices that shape the numbers:
+
+- **Open loop.** Requests are sent at a fixed rate whatever the server's
+  speed and timed from when they were due, so a stall shows as latency
+  for every request queued behind it rather than as fewer requests.
+- **Containers with the same limits.** Each product runs from a pinned
+  image, limited to 2 vCPUs and 4 GB, with its recommended production
+  settings, and is proved to answer correctly (the same sampled checks
+  from all three authorization products, real sign-ins, tool calls through
+  each gateway) before anything is measured.
+- **A product that does not keep up is published as such.** If it leaves
+  requests unsent or errors past the limit at the scenario's rate, its
+  latencies would leave out exactly the requests that matter, so the
+  report gives what it achieved instead, and the run goes on. Only a run
+  in which nothing succeeded is refused, as a broken setup.
+- **Memory is the container's** `memory.current`, so a product's
+  database (SpiceDB's and OpenFGA's PostgreSQL) is not counted, which
+  favours them against authz's in-process store.
+
+The first run, at 1m relationships, shows where authz stands against its
+targets: the in-memory store is 823 MB idle and its log replay is a 13 s
+cold start, and a check costs a few milliseconds of CPU at that size, so the
+check p99 at 500/s is 1 s. Lookups check candidates one by one (above),
+about 450 ms of CPU each at 1m, which is why `verify.sh` proves lookups at
+4/s there. The weeks after this one are measured against these numbers.
+
 ## Expand
 
 `expand` answers the other question: who holds `doc:plan#view`? It returns

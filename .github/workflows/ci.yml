@@ -27,6 +27,11 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build ./...
+      # The committed BENCHMARKS.md and its charts are exactly what the
+      # committed bench/results give (#86): a report edited by hand, or
+      # results changed without rendering it again, fail here.
+      - name: Benchmark report
+        run: make bench-check
       - name: Format
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: Vet

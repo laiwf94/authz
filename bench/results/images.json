@@ -1,0 +1,143 @@
+[
+  {
+    "reference": "localhost:5000/authz:bench",
+    "index_digest": "sha256:a8d5d7271ec67ae961721124d8ac10bed7a5a17a9a1318f9fea239b53f0cb6f8",
+    "manifest_digest": "sha256:aad5ffd4adf8c87ba1cd2799c0e80bedb58e8bd5e526e00fc565a258c8e9f823",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 3453,
+    "layer_bytes": [
+      83900,
+      12481,
+      445709,
+      29005,
+      67,
+      188,
+      123,
+      162,
+      80,
+      351,
+      314,
+      143347,
+      6269469,
+      98
+    ],
+    "compressed_bytes": 6988747
+  },
+  {
+    "reference": "localhost:5000/authz-bench-keycloak:26.8.2",
+    "index_digest": "sha256:d5f01f199fe917ae6dd1a70228f69e2c2fa0a1431f3656bf0f14507100057b6c",
+    "manifest_digest": "sha256:f356e37eb7dfba87e1e8977d548cce0d4c0658a9b8014df0db0c66869b192f10",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 10371,
+    "layer_bytes": [
+      7262856,
+      84427272,
+      173382771,
+      550,
+      2536074
+    ],
+    "compressed_bytes": 267619894
+  },
+  {
+    "reference": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+    "index_digest": "sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+    "manifest_digest": "sha256:01da265f8e371e6d3043b97829e171f3e4d53f9dc3817be15fb4fc29c92fe2a6",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 4468,
+    "layer_bytes": [
+      124525,
+      12675,
+      290159,
+      257706,
+      32093,
+      67,
+      188,
+      123,
+      162,
+      80,
+      351,
+      311,
+      142002,
+      20363293,
+      178
+    ],
+    "compressed_bytes": 21228381
+  },
+  {
+    "reference": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+    "index_digest": "sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+    "manifest_digest": "sha256:c6070aa39fe6eeafd4f46ccb5ce0728c7945c2703b9099d38ed078050bb4e9f9",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 2255,
+    "layer_bytes": [
+      451,
+      137017,
+      53975028
+    ],
+    "compressed_bytes": 54114751
+  },
+  {
+    "reference": "docker.io/authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
+    "index_digest": "sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba",
+    "manifest_digest": "sha256:4338427719bc947abc803f1fe44d74c7b9b727126ef4ff97b0ef389a13935945",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 2535,
+    "layer_bytes": [
+      607308,
+      5462483,
+      25351127
+    ],
+    "compressed_bytes": 31423453
+  },
+  {
+    "reference": "docker.io/openfga/openfga:v1.23.0@sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
+    "index_digest": "sha256:2a1b4ef95f2f27e6d420f11cf14390b4f537e699de8d18b6a07d8b355e11cf02",
+    "manifest_digest": "sha256:21a374b87008f7af6b76db416415d27f67e5e91767a80909fb2ec4634e154fc2",
+    "media_type": "application/vnd.docker.distribution.manifest.v2+json",
+    "platform": "linux/amd64",
+    "config_bytes": 1819,
+    "layer_bytes": [
+      459889,
+      23637,
+      22315994,
+      5216433
+    ],
+    "compressed_bytes": 28017772
+  },
+  {
+    "reference": "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
+    "index_digest": "sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b",
+    "manifest_digest": "sha256:460dda874be2dfa95fa5713c1f46f26079dce78df576008df704e54a59d5780d",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 3419,
+    "layer_bytes": [
+      3358297,
+      1345967,
+      107901,
+      11729,
+      8489,
+      36534009
+    ],
+    "compressed_bytes": 41369811
+  },
+  {
+    "reference": "docker.io/kong/kong-gateway:3.15.0.9@sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466",
+    "index_digest": "sha256:7380dd7a4d77d636af849c5637bda571854ec0fa346428056735c661525bb466",
+    "manifest_digest": "sha256:c1452f67ef08c799aacb2a3122f70921812a1389f16cbec9f48aec40b27d2ca6",
+    "media_type": "application/vnd.oci.image.manifest.v1+json",
+    "platform": "linux/amd64",
+    "config_bytes": 5884,
+    "layer_bytes": [
+      29793297,
+      107725444,
+      1168
+    ],
+    "compressed_bytes": 137525793
+  }
+]
