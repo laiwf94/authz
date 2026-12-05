@@ -1,11 +1,12 @@
-// Package pins detects tool definitions that change after they were trusted
-// (a "rug pull": a server shows a harmless description, then swaps in one
-// that carries injected instructions or a wider schema).
+// Package pins detects tool and prompt definitions that change after they
+// were trusted (a "rug pull": a server shows a harmless description, then
+// swaps in one that carries injected instructions or a wider schema).
 //
-// The first definition seen for each tool is pinned by its SHA-256 (trust on
-// first use). If the upstream later serves a different definition, the tool
-// is quarantined: hidden from agents and refused, until an administrator
-// approves the new definition by its exact hash. Pins are persisted in a
+// Pins are keyed by kind and name: a tool and a prompt of the same name are
+// pinned apart. The first definition seen for each is pinned by its SHA-256
+// (trust on first use). If the upstream later serves a different
+// definition, it is quarantined: hidden from agents and refused, until an
+// administrator approves the new definition by its exact hash. Pins are persisted in a
 // wal stream, one fsynced record per change and compacted into a snapshot
 // as it grows, so a restart does not reset trust.
 package pins
@@ -30,13 +31,37 @@ import (
 
 // Errors.
 var (
-	ErrNotFound    = errors.New("pins: no such tool")
-	ErrNoChange    = errors.New("pins: tool is not quarantined")
+	ErrNotFound    = errors.New("pins: no such tool or prompt")
+	ErrNoChange    = errors.New("pins: the definition is not quarantined")
 	ErrHashChanged = errors.New("pins: the quarantined definition has a different hash; review it again")
 )
 
-// Pin records the trusted definition of one tool and any pending change.
+// Kind is what a pin is for.
+type Kind string
+
+// Kinds. A tool's kind is empty, so that pin logs written before prompts
+// were pinned read the same and tool records stay as they were.
+const (
+	KindTool   Kind = ""
+	KindPrompt Kind = "prompt"
+)
+
+// String names the kind.
+func (k Kind) String() string {
+	if k == KindTool {
+		return "tool"
+	}
+	return string(k)
+}
+
+func (k Kind) valid() bool { return k == KindTool || k == KindPrompt }
+
+// Pin records the trusted definition of one tool or prompt and any pending
+// change.
 type Pin struct {
+	Kind Kind `json:"kind,omitempty"`
+	// Tool is the name of the tool or prompt. The key stays "tool" so
+	// that logs written before prompts were pinned read the same.
 	Tool       string          `json:"tool"`
 	Hash       string          `json:"hash"`
 	Definition json.RawMessage `json:"definition"`
@@ -62,7 +87,7 @@ func Hash(canonical []byte) string {
 // Store holds pins. It is safe for concurrent use.
 type Store struct {
 	mu   sync.Mutex
-	pins map[string]*Pin
+	pins map[key]*Pin
 	path string // empty: memory only
 	now  func() time.Time
 
@@ -72,6 +97,13 @@ type Store struct {
 	// store holds in memory, so the next write rewrites it whole.
 	resync bool
 }
+
+type key struct {
+	kind Kind
+	name string
+}
+
+func keyOf(p *Pin) key { return key{p.Kind, p.Tool} }
 
 // The pin log is a wal stream at the store's path: one record per change,
 // each the whole pin after it, so the last record for a tool wins on replay.
@@ -83,11 +115,11 @@ func (codec) Marshal(p Pin) ([]byte, error) { return jsonrpc.Marshal(p) }
 
 func (codec) Unmarshal(b []byte) (Pin, error) { return wal.JSON[Pin]{Strict: true}.Unmarshal(b) }
 
-// maxRecord bounds one pin record: two tool definitions and their hashes.
+// maxRecord bounds one pin record: two definitions and their hashes.
 const maxRecord = 4 << 20
 
 // compactAfter is the smallest log, in records, that is compacted; above it
-// a log is rewritten once it holds four records per tool.
+// a log is rewritten once it holds four records per pin.
 const compactAfter = 256
 
 func valid(p Pin) error {
@@ -106,7 +138,7 @@ func Open(path string, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
-	s := &Store{pins: map[string]*Pin{}, path: path, now: now}
+	s := &Store{pins: map[key]*Pin{}, path: path, now: now}
 	if path == "" {
 		return s, nil
 	}
@@ -123,7 +155,13 @@ func Open(path string, now func() time.Time) (*Store, error) {
 	}
 	opts := wal.Options[Pin]{Codec: codec{}, Sync: wal.SyncAlways, MaxRecord: maxRecord, Validate: valid}
 	s.log, err = wal.Open(path, opts, func(p Pin) error {
-		s.pins[p.Tool] = &p
+		// A kind this version does not know is refused in apply, not in
+		// valid: valid's rejection of a last record would drop it as torn,
+		// losing a newer version's pin on a downgrade.
+		if !p.Kind.valid() {
+			return fmt.Errorf("an entry has an unknown kind %q", p.Kind)
+		}
+		s.pins[keyOf(&p)] = &p
 		return nil
 	})
 	if err != nil {
@@ -165,7 +203,7 @@ func readLegacy(path string) ([]*Pin, error) {
 			return nil, fmt.Errorf("pins: %s is damaged: %w", path, err)
 		}
 		for _, p := range list {
-			if p == nil || valid(*p) != nil {
+			if p == nil || p.Kind != KindTool || valid(*p) != nil {
 				return nil, fmt.Errorf("pins: %s has an entry whose hash does not match its definition", path)
 			}
 		}
@@ -192,7 +230,7 @@ func convert(path string, list []*Pin) error {
 	for i, p := range list {
 		recs[i] = *p
 	}
-	sort.Slice(recs, func(i, j int) bool { return recs[i].Tool < recs[j].Tool })
+	sort.Slice(recs, func(i, j int) bool { return less(&recs[i], &recs[j]) })
 	data, err := wal.Encode[Pin](codec{}, maxRecord, recs...)
 	if err != nil {
 		return err
@@ -241,22 +279,58 @@ func (s *Store) Close() error {
 	return s.log.Close()
 }
 
-// Observe records the definition an upstream currently serves for tool and
-// reports whether the tool may be used. New tools are trusted on first use.
-// A failure to persist a new pin is returned, and the tool must then not be
-// used.
+// Of returns the pins of one kind.
+func (s *Store) Of(kind Kind) View { return View{s: s, kind: kind} }
+
+// Prompts returns the prompt pins.
+func (s *Store) Prompts() View { return s.Of(KindPrompt) }
+
+// Observe records the definition an upstream currently serves for tool;
+// see View.Observe.
 func (s *Store) Observe(tool string, canonical []byte) (trusted bool, newlyQuarantined bool, err error) {
+	return s.Of(KindTool).Observe(tool, canonical)
+}
+
+// Approve trusts the quarantined definition of tool; see View.Approve.
+func (s *Store) Approve(tool, hash string) (Pin, error) { return s.Of(KindTool).Approve(tool, hash) }
+
+// Trusted reports whether hash is the trusted definition of tool; see
+// View.Trusted.
+func (s *Store) Trusted(tool, hash string) bool { return s.Of(KindTool).Trusted(tool, hash) }
+
+// Get returns one tool's pin.
+func (s *Store) Get(tool string) (Pin, bool) { return s.Of(KindTool).Get(tool) }
+
+// List returns every tool pin, sorted by tool.
+func (s *Store) List() []Pin { return s.Of(KindTool).List() }
+
+// QuarantinedCount returns the number of quarantined tools.
+func (s *Store) QuarantinedCount() int { return s.Of(KindTool).QuarantinedCount() }
+
+// View is the pins of one kind in a store.
+type View struct {
+	s    *Store
+	kind Kind
+}
+
+// Observe records the definition an upstream currently serves under name
+// and reports whether it may be used. New names are trusted on first use.
+// A failure to persist a new pin is returned, and the definition must then
+// not be used.
+func (v View) Observe(name string, canonical []byte) (trusted bool, newlyQuarantined bool, err error) {
+	s := v.s
 	h := Hash(canonical)
+	k := key{v.kind, name}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.pins[tool]
+	p, ok := s.pins[k]
 	now := s.now().UTC()
 	switch {
 	case !ok:
-		p = &Pin{Tool: tool, Hash: h, Definition: bytes.Clone(canonical), FirstSeen: now, ApprovedAt: now, ApprovedBy: "first-use"}
-		s.pins[tool] = p
+		p = &Pin{Kind: v.kind, Tool: name, Hash: h, Definition: bytes.Clone(canonical), FirstSeen: now, ApprovedAt: now, ApprovedBy: "first-use"}
+		s.pins[k] = p
 		if err := s.writeLocked(p); err != nil {
-			delete(s.pins, tool)
+			delete(s.pins, k)
 			return false, false, err
 		}
 		return true, false, nil
@@ -281,13 +355,14 @@ func (s *Store) Observe(tool string, canonical []byte) (trusted bool, newlyQuara
 	}
 }
 
-// Approve trusts the quarantined definition of tool. hash must be the hash
-// the administrator reviewed, so a definition that changed again in the
-// meantime is not approved by accident.
-func (s *Store) Approve(tool, hash string) (Pin, error) {
+// Approve trusts the quarantined definition under name. hash must be the
+// hash the administrator reviewed, so a definition that changed again in
+// the meantime is not approved by accident.
+func (v View) Approve(name, hash string) (Pin, error) {
+	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.pins[tool]
+	p, ok := s.pins[key{v.kind, name}]
 	if !ok {
 		return Pin{}, ErrNotFound
 	}
@@ -308,49 +383,63 @@ func (s *Store) Approve(tool, hash string) (Pin, error) {
 	return *p, nil
 }
 
-// Trusted reports whether hash is the trusted definition of tool and no
+// Trusted reports whether hash is the trusted definition under name and no
 // different definition is waiting for review.
-func (s *Store) Trusted(tool, hash string) bool {
+func (v View) Trusted(name, hash string) bool {
+	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.pins[tool]
+	p, ok := s.pins[key{v.kind, name}]
 	return ok && p.Hash == hash && p.PendingHash == ""
 }
 
 // Get returns one pin.
-func (s *Store) Get(tool string) (Pin, bool) {
+func (v View) Get(name string) (Pin, bool) {
+	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.pins[tool]
+	p, ok := s.pins[key{v.kind, name}]
 	if !ok {
 		return Pin{}, false
 	}
 	return *p, true
 }
 
-// List returns every pin, sorted by tool.
-func (s *Store) List() []Pin {
+// List returns every pin of the kind, sorted by name.
+func (v View) List() []Pin {
+	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Pin, 0, len(s.pins))
-	for _, p := range s.pins {
-		out = append(out, *p)
+	out := []Pin{}
+	for k, p := range s.pins {
+		if k.kind == v.kind {
+			out = append(out, *p)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Tool < out[j].Tool })
 	return out
 }
 
-// QuarantinedCount returns the number of quarantined tools.
-func (s *Store) QuarantinedCount() int {
+// QuarantinedCount returns the number of quarantined pins of the kind.
+func (v View) QuarantinedCount() int {
+	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
-	for _, p := range s.pins {
-		if p.Quarantined() {
+	for k, p := range s.pins {
+		if k.kind == v.kind && p.Quarantined() {
 			n++
 		}
 	}
 	return n
+}
+
+// less orders pins by kind, tools first, then by name.
+func less(a, b *Pin) bool {
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
+	return a.Tool < b.Tool
 }
 
 // writeLocked makes p, the new state of one tool, durable. It appends one
@@ -377,13 +466,13 @@ func (s *Store) writeLocked(p *Pin) error {
 	return nil
 }
 
-// snapshotLocked rewrites the log as one record per tool, atomically.
+// snapshotLocked rewrites the log as one record per pin, atomically.
 func (s *Store) snapshotLocked() error {
 	list := make([]Pin, 0, len(s.pins))
 	for _, p := range s.pins {
 		list = append(list, *p)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Tool < list[j].Tool })
+	sort.Slice(list, func(i, j int) bool { return less(&list[i], &list[j]) })
 	err := s.log.Replace(list)
 	if err == nil {
 		s.ident, err = os.Stat(s.path)

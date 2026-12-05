@@ -72,11 +72,17 @@ func (s *Server) capabilities(legacy bool) map[string]any {
 		if s.resources() != nil {
 			c["resources"] = map[string]any{"subscribe": false, "listChanged": false}
 		}
+		if s.prompts() != nil {
+			c["prompts"] = map[string]any{"listChanged": false}
+		}
 		return c
 	}
 	c := map[string]any{"tools": map[string]any{}}
 	if s.resources() != nil {
 		c["resources"] = map[string]any{}
+	}
+	if s.prompts() != nil {
+		c["prompts"] = map[string]any{}
 	}
 	return c
 }
@@ -133,7 +139,8 @@ func (s *Server) methodNotFound(w http.ResponseWriter, msg *jsonrpc.Message, c *
 }
 
 // checkNameHeader checks that a modern request's Mcp-Name header carries
-// want: params.name of tools/call, params.uri of resources/read.
+// want: params.name of tools/call and prompts/get, params.uri of
+// resources/read.
 func (s *Server) checkNameHeader(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Message, want, field string) bool {
 	hn := r.Header.Values(HeaderName)
 	if len(hn) != 1 {

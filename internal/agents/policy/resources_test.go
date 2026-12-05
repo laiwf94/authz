@@ -55,7 +55,7 @@ func TestResourceRuleErrors(t *testing.T) {
 		return `{"version":1,"rules":[{"id":"r","effect":"allow","agents":["*"],"upstreams":["docs"]` + extra + `}]}`
 	}
 	for _, c := range []struct{ src, want string }{
-		{rule(`,"resources":["file:///a"],"tools":["t"]`), "tools or resources, not both"},
+		{rule(`,"resources":["file:///a"],"tools":["t"]`), "one of tools, resources or prompts"},
 		{rule(`,"resources":[]`), "resources must have 1 to 256"},
 		{rule(`,"resources":[` + strings.Repeat(`"file:///a",`, MaxSelectorItems) + `"file:///b"]`), "resources must have 1 to 256"},
 		{rule(`,"resources":["file:///a/*/b"]`), `"*" may only end`},

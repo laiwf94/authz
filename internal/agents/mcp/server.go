@@ -360,6 +360,14 @@ func (s *Server) modern(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Mes
 			return
 		}
 		s.resourcesRead(w, r, msg, c, params)
+	case MethodPromptsList:
+		s.promptsList(w, r, msg, c, params)
+	case MethodPromptsGet:
+		name, _ := params["name"].(string)
+		if s.prompts() != nil && !s.checkNameHeader(w, r, msg, name, "params.name") {
+			return
+		}
+		s.promptsGet(w, r, msg, c, params)
 	default:
 		s.writeError(w, http.StatusNotFound, msg.ID, jsonrpc.NewError(jsonrpc.CodeMethodNotFound, "Method not found: %s", msg.Method))
 	}
@@ -439,6 +447,10 @@ func (s *Server) legacy(w http.ResponseWriter, r *http.Request, msg *jsonrpc.Mes
 		s.resourcesList(w, r, msg, c, params)
 	case MethodResourcesRead:
 		s.resourcesRead(w, r, msg, c, params)
+	case MethodPromptsList:
+		s.promptsList(w, r, msg, c, params)
+	case MethodPromptsGet:
+		s.promptsGet(w, r, msg, c, params)
 	default:
 		s.writeError(w, http.StatusOK, msg.ID, jsonrpc.NewError(jsonrpc.CodeMethodNotFound, "Method not found: %s", msg.Method))
 	}

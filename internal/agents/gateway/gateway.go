@@ -132,7 +132,8 @@ type upstream struct {
 	failedAt  time.Time // last failed refresh
 	lastErr   error
 
-	res resourceCache // its resources/list (resources.go)
+	res     resourceCache // its resources/list (resources.go)
+	prompts promptCache   // its prompts/list (prompts.go)
 }
 
 type upTool struct {
@@ -227,6 +228,9 @@ func New(opt Options) (*Gateway, error) {
 	})
 	g.m.Gauge("toolgate_approvals_pending", "Approval requests awaiting a decision.", func() float64 { return float64(g.approvals.PendingCount()) })
 	g.m.Gauge("toolgate_tools_quarantined", "Tools whose definition changed and awaits review.", func() float64 { return float64(opt.Pins.QuarantinedCount()) })
+	g.m.Gauge("toolgate_prompts_quarantined", "Prompts whose definition changed and awaits review.", func() float64 {
+		return float64(opt.Pins.Prompts().QuarantinedCount())
+	})
 	g.m.Gauge("toolgate_sessions_open", "Open legacy MCP sessions.", func() float64 { return float64(g.server.SessionCount()) })
 	g.m.Gauge("toolgate_audit_records", "Records in the audit log.", func() float64 { n, _ := opt.Audit.Head(); return float64(n) })
 	if err := g.startWebhooks(); err != nil {

@@ -81,6 +81,8 @@ func (g *Gateway) adminRoutes() []adminRoute {
 		{"POST /admin/approvals/{id}/deny", approve, g.decide(false)},
 		{"GET /admin/tools", watch, g.listTools},
 		{"POST /admin/tools/{name}/approve", operate, g.approveTool},
+		{"GET /admin/prompts", watch, g.listPrompts},
+		{"POST /admin/prompts/{name}/approve", operate, g.approvePrompt},
 		{"GET /admin/policy", read, g.getPolicy},
 		{"POST /admin/policy/reload", operate, g.reloadPolicy},
 		{"POST /admin/explain", read, g.explainCall},
@@ -326,11 +328,12 @@ func (g *Gateway) auditExport(w http.ResponseWriter, r *http.Request) error {
 	return err
 }
 
-// Refresh lists every upstream's tools now, so that definition changes are
-// noticed without waiting for an agent request.
+// Refresh lists every upstream's tools and prompts now, so that definition
+// changes are noticed without waiting for an agent request.
 func (g *Gateway) Refresh(ctx context.Context) {
 	for _, name := range g.upNames {
 		_, _ = g.toolsOf(ctx, g.ups[name])
+		_, _ = g.promptsOf(ctx, g.ups[name])
 	}
 }
 

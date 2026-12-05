@@ -29,8 +29,8 @@ server work through it unchanged.
 Some things are left out on purpose. The gateway does not try to detect
 prompt injection in content (no classifier can promise that; it limits what an
 injected agent can do instead). It does not relay interactive requests from
-upstreams (sampling, elicitation), resources or prompts, and it does not run
-as a replicated fleet. The last is discussed under
+upstreams (sampling, elicitation), and it does not run as a replicated
+fleet. The last is discussed under
 [Going wider than one process](#going-wider-than-one-process).
 
 ## Threat model
@@ -200,6 +200,55 @@ text but never a `blob`, and `max_bytes` counts each text and blob. Text is
 cut at a character boundary; a blob cannot be cut, so one that does not fit,
 and everything after it, is replaced by a text item with the same `uri`
 saying it was omitted.
+
+### Prompts
+
+`prompts/list` and `prompts/get` pass through under prompt rules: a rule
+names `prompts` instead of `tools` or `resources`, matchers that are a
+prompt name as the upstream lists it, or a prefix ending in `*` (`"*"` alone
+is every prompt). A rule names exactly one of the three, and each kind
+matches only its own requests. Evaluation, time windows and the fields that
+are refused are as for resource rules.
+
+```json
+{"id": "no-admin", "effect": "deny", "agents": ["*"], "upstreams": ["*"], "prompts": ["admin_*"]},
+{"id": "review", "effect": "allow", "scopes": ["files:read"], "upstreams": ["docs"],
+ "prompts": ["review_*"], "output": {"deny_patterns": ["(?i)ignore previous instructions"], "max_bytes": 16384}}
+```
+
+A prompt's messages go straight into the agent's context as instructions,
+which makes a changed prompt the same rug pull as a changed tool
+description. Prompts are therefore namespaced (`docs.review_pr`) and pinned
+exactly as tools are (see [Pinning tool definitions](#pinning-tool-definitions)),
+in the same pin log but under their own kind, so a tool and a prompt of the
+same name never stand in for each other. The canonical definition is the
+name, title, description and arguments (in order: a client shows them in
+that order); icons and `_meta` are dropped. A name an upstream lists twice
+is left out and not pinned. A changed prompt is hidden from every list,
+refused with `-31006` (`data.prompt` names it), audited as
+`prompt_quarantined` and counted in `toolgate_prompts_quarantined`, until
+an operator approves the reviewed hash with
+`POST /admin/prompts/{name}/approve` (compare-and-set, audited as
+`prompt_approved`). Prompt lists are refreshed with the tool lists, in the
+background as well.
+
+A get passes, in order: the name and its upstream (an unknown one is
+`-32602`); the pin; the arguments, which must be strings (at most 64, each
+at most 64 KiB), only the names the pinned definition declares and every
+required one, so an agent cannot hand the upstream an argument nobody
+reviewed; policy (`-31001` with the `rule_id`); the agent's rate limit (the
+tool limits, one bucket per agent and upstream, `scope: "prompt"`) and daily
+quota; a fsynced `prompt_get` audit record, which keeps the arguments only
+as an HMAC; the upstream's concurrency limit; and the get, with the
+upstream's timeout and response cap. The result must be a `messages` array
+of `user` or `assistant` messages with typed content, or the get is an
+upstream error. The rule's `output` then applies to the messages and the
+description: deny patterns refuse the whole result (`-31011`), redaction
+rewrites text but never image or audio data, and `max_bytes` counts each
+text and the encoded size of other content. Messages keep their order and
+role; a text that does not fit is cut at a character boundary and marked,
+and other content that does not fit, like every message after the budget is
+spent, is replaced by a text saying it was omitted.
 
 Argument schemas are a closed subset of JSON Schema 2020-12. Unsupported
 keywords are compile errors rather than being ignored, because an ignored
@@ -525,6 +574,9 @@ delivery altered in transit, or replayed under a new timestamp, is refused.
 
 ## Pinning tool definitions
 
+Prompts are pinned the same way, under their own kind; see
+[Prompts](#prompts).
+
 A tool's definition is everything the model reads about it: name, title,
 description, input and output schema, annotations. The gateway drops icons and
 `_meta` (icon URLs are fetched by clients and are a tracking and SSRF surface)
@@ -624,8 +676,9 @@ A request is routed by how it opens:
 
 Modern requests must carry `_meta.io.modelcontextprotocol/protocolVersion`
 (equal to the header) and `clientCapabilities`; `Mcp-Method` must equal the
-body's method and `Mcp-Name` the tool name, or for `resources/read` the URI
-(after base64 sentinel decoding).
+body's method and `Mcp-Name` the tool name, the prompt name for
+`prompts/get`, or for `resources/read` the URI (after base64 sentinel
+decoding).
 Mismatches are 400 `-32020`, because a load balancer routing on headers and a
 server acting on the body must not disagree. For tools whose schema marks
 arguments with `x-mcp-header`, the gateway checks the agent's
@@ -665,8 +718,9 @@ interactive request the agent never agreed to.
 | Gateway killed during a two-person approval | Partial approvals survive and the same approver still cannot approve twice; the second approval completes the request, the grant runs once, a denial after one approval stands, and a grant that lapsed while the gateway was down is gone. `TestMCPTwoPersonApprovalSurvivesSIGKILL` kills `authz mcp serve` after each approval, after the use, while it is down past the grant's TTL, and while both approvers approve at once as identical calls race for the grant |
 | Pin store cannot be written | New tools not trusted; quarantines still enforced in memory, and written with the next change |
 | Approval log cannot be written | New requests refused (503 `-31004`), decisions fail, a grant that cannot be marked used does not run |
-| Upstream down | Its last good tool and resource lists are still used (pins still checked); a never-reached upstream lists nothing; calls and reads get 502 `-31007` |
-| Upstream without resources | Its "method not found" is an empty resource list, not an error |
+| Upstream down | Its last good tool, resource and prompt lists are still used (pins still checked); a never-reached upstream lists nothing; calls, reads and gets get 502 `-31007` |
+| Upstream without resources or prompts | Its "method not found" is an empty list, not an error |
+| Upstream changes a prompt | Quarantined like a tool: hidden and refused with `-31006` until its new hash is approved |
 | Upstream slow | Call cancelled at `timeout_ms`, 504 `-31008` |
 | Upstream floods | Response capped at `max_response_bytes`, 502 |
 | Upstream redirects | Not followed (the credential would go along), 502 |
@@ -684,6 +738,7 @@ interactive request the agent never agreed to.
 | Schema depth / subschemas / pattern | 32 / 2048 / 1 KiB | Bounds compile and validation cost |
 | Tools per upstream | 1000 | Bounds pin store and list size |
 | Resources per upstream / URI | 1000 / 2048 bytes | Bounds list size and the cost of matching |
+| Prompts per upstream / arguments / argument value | 1000 / 64 / 64 KiB | Bounds pin store, list size and what reaches the upstream |
 | Upstream response | 1 KiB to 16 MiB (default 1 MiB) | Configurable per upstream |
 | Upstream response headers | 64 KiB | A hostile upstream cannot exhaust memory with headers |
 | Upstream timeout | 100 ms to 120 s (default 10 s) | Configurable per upstream |

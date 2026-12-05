@@ -208,6 +208,36 @@ type ResourceRead struct {
 	RequestID     string `json:"request_id,omitempty"`
 }
 
+// PromptGet is one stage of a prompts/get: refused, started or completed.
+// Arguments are kept only as an HMAC, as a tool call's are.
+type PromptGet struct {
+	Agent            string `json:"agent"`
+	Owner            string `json:"owner,omitempty"`
+	Auth             string `json:"auth"`
+	KeyID            string `json:"key_id,omitempty"`
+	Upstream         string `json:"upstream,omitempty"`
+	Prompt           string `json:"prompt,omitempty"`
+	RequestedPrompt  string `json:"requested_prompt,omitempty"`
+	ArgsHMAC         string `json:"args_hmac,omitempty"`
+	Policy           string `json:"policy,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	RuleID           string `json:"rule_id,omitempty"`
+	ConstraintRuleID string `json:"constraint_rule_id,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	Decision         string `json:"decision"`
+	Stage            string `json:"stage"`
+	Outcome          string `json:"outcome,omitempty"`
+	LatencyMS        int64  `json:"latency_ms,omitempty"`
+	ResponseBytes    int    `json:"response_bytes,omitempty"`
+	Redactions       int    `json:"redactions,omitempty"`
+	Result           string `json:"result,omitempty"`
+	ResultPattern    string `json:"result_pattern,omitempty"`
+	Truncated        bool   `json:"truncated,omitempty"`
+	UpstreamCode     int    `json:"upstream_code,omitempty"`
+	Error            string `json:"error,omitempty"`
+	RequestID        string `json:"request_id,omitempty"`
+}
+
 // ApprovalRequested is a call held for a human.
 type ApprovalRequested struct {
 	ApprovalID  string `json:"approval_id"`
@@ -250,6 +280,21 @@ type ToolApproved struct {
 // ToolQuarantined is a tool whose definition changed.
 type ToolQuarantined struct {
 	Tool        string `json:"tool"`
+	TrustedHash string `json:"trusted_hash"`
+	NewHash     string `json:"new_hash"`
+	RequestID   string `json:"request_id,omitempty"`
+}
+
+// PromptApproved is an administrator trusting a changed prompt definition.
+type PromptApproved struct {
+	Prompt    string `json:"prompt"`
+	Hash      string `json:"hash"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+// PromptQuarantined is a prompt whose definition changed.
+type PromptQuarantined struct {
+	Prompt      string `json:"prompt"`
 	TrustedHash string `json:"trusted_hash"`
 	NewHash     string `json:"new_hash"`
 	RequestID   string `json:"request_id,omitempty"`
@@ -323,6 +368,9 @@ const (
 	EventApprovalDecided   = "approval_decided"
 	EventToolApproved      = "tool_approved"
 	EventToolQuarantined   = "tool_quarantined"
+	EventPromptGet         = "prompt_get"
+	EventPromptApproved    = "prompt_approved"
+	EventPromptQuarantined = "prompt_quarantined"
 	EventPolicyApplied     = "policy_applied"
 	EventPolicyRejected    = "policy_rejected"
 	EventStaticKeyCreated  = "static_key_created"
@@ -349,6 +397,9 @@ func (ApprovalRequested) AuditEvent() string    { return EventApprovalRequested 
 func (ApprovalDecided) AuditEvent() string      { return EventApprovalDecided }
 func (ToolApproved) AuditEvent() string         { return EventToolApproved }
 func (ToolQuarantined) AuditEvent() string      { return EventToolQuarantined }
+func (PromptGet) AuditEvent() string            { return EventPromptGet }
+func (PromptApproved) AuditEvent() string       { return EventPromptApproved }
+func (PromptQuarantined) AuditEvent() string    { return EventPromptQuarantined }
 func (PolicyApplied) AuditEvent() string        { return EventPolicyApplied }
 func (PolicyRejected) AuditEvent() string       { return EventPolicyRejected }
 func (StaticKeyCreated) AuditEvent() string     { return EventStaticKeyCreated }
@@ -380,6 +431,9 @@ func Defs() []Def {
 		{TrackAgents, ApprovalDecided{}, 0},
 		{TrackAgents, ToolApproved{}, 0},
 		{TrackAgents, ToolQuarantined{}, 0},
+		{TrackAgents, PromptGet{}, 0},
+		{TrackAgents, PromptApproved{}, 0},
+		{TrackAgents, PromptQuarantined{}, 0},
 		{TrackAgents, PolicyApplied{}, 0},
 		{TrackAgents, PolicyRejected{}, 0},
 		{TrackAgents, StaticKeyCreated{}, 0},

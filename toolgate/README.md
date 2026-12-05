@@ -367,6 +367,25 @@ deny rule names is `-31001`. Contents for other URIs the agent may not read
 are withheld, blobs are never rewritten, and every read is audited as
 `resource_read`. `docs/DESIGN.md`, "Resources", has the details.
 
+Prompts pass through as well, and are pinned like tools, since a prompt's
+messages are instructions the agent's model follows. A rule that names
+`prompts` governs `prompts/list` and `prompts/get`, matching the prompt's
+name as the upstream lists it, exactly or by a prefix ending in `*`; agents
+see it namespaced (`docs.review_pr`), and the rule's `output` block applies
+to the messages:
+
+```json
+{"id": "review", "effect": "allow", "scopes": ["files:read"], "upstreams": ["docs"],
+ "prompts": ["review_*"], "output": {"deny_patterns": ["(?i)ignore previous instructions"], "max_bytes": 16384}}
+```
+
+A prompt whose definition (name, title, description, arguments) changes is
+quarantined: left out of the list and refused with `-31006` until an
+operator approves the new hash with `POST /admin/prompts/{name}/approve`.
+Arguments must be ones the pinned definition declares, with every required
+one present, and every get is audited as `prompt_get` with the arguments
+only as an HMAC. `docs/DESIGN.md`, "Prompts", has the details.
+
 The audit log is append-only JSONL. Each record carries the SHA-256 of the
 previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or
@@ -652,6 +671,8 @@ counted in `toolgate_admin_refusals_total{route}`:
 | `POST /admin/approvals/{id}/deny` | approver | `{"note":"..."}` refuses; retries of the same call are refused too. |
 | `GET /admin/tools` | approver, operator, auditor | Pinned tool definitions; quarantined ones show the pending definition and hash. |
 | `POST /admin/tools/{name}/approve` | operator | `{"hash":"<pending_hash>"}` trusts the reviewed definition (compare-and-set). |
+| `GET /admin/prompts` | approver, operator, auditor | Pinned prompt definitions, as for tools. |
+| `POST /admin/prompts/{name}/approve` | operator | `{"hash":"<pending_hash>"}` trusts the reviewed prompt definition (compare-and-set). |
 | `GET /admin/policy`, `POST /admin/policy/reload` | operator, auditor; operator | Policy hash; reload now (also on SIGHUP and when the file changes). |
 | `POST /admin/explain` | operator, auditor | A call file (`subject`, `call`, optional `now` and `trace_nodes`) decided against the live policy without being made: every rule considered and what it found, the decision, and the `outcome`, `code` and `status` the agent would get. 400 for an invalid call, 415 without `application/json`. |
 | `GET /admin/limits` | operator, auditor | Each rule with `limits`: the limits, how many agents hold state under them and how many are refused now, and per agent the tokens left, `full_in_ms`, calls `used` and `remaining` today and `resets_at`, nearest to being refused first. `?rule=ID`, `?agent=ID`, `?agents=N` (0 to 1000, default 100). 400 for bad parameters, 404 for a rule the policy lacks. |

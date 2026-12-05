@@ -125,20 +125,8 @@ func compileResources(r *Rule, fr fileRule) error {
 	if len(fr.Resources) > MaxSelectorItems {
 		return fmt.Errorf("resources must have 1 to %d entries", MaxSelectorItems)
 	}
-	for _, field := range []struct {
-		set  bool
-		name string
-	}{
-		{fr.Arguments != nil, "arguments"}, {fr.RequiresApproval, "requires_approval"}, {fr.Approvers != nil, "approvers"},
-		{fr.ApprovalsRequired != 0, "approvals_required"}, {fr.Check != nil, "check"}, {fr.When != nil, "when"},
-		{fr.Limits != nil, "limits"},
-	} {
-		if field.set {
-			return fmt.Errorf("%s applies only to tool rules, not to a rule with resources", field.name)
-		}
-	}
-	if r.Effect == Deny && fr.Output != nil {
-		return errors.New("output applies only to allow rules")
+	if err := compileNonTool(r, fr, "resources"); err != nil {
+		return err
 	}
 	for _, m := range fr.Resources {
 		if m == Wildcard {
@@ -153,6 +141,28 @@ func compileResources(r *Rule, fr fileRule) error {
 			return fmt.Errorf("resource %q: %w", m, err)
 		}
 		r.resources = append(r.resources, uriPattern{uri: normURI(base), prefix: prefix})
+	}
+	return nil
+}
+
+// compileNonTool checks that a resource or prompt rule (field names which)
+// has none of the fields that belong to tool calls, and compiles its time
+// windows and output block.
+func compileNonTool(r *Rule, fr fileRule, field string) error {
+	for _, f := range []struct {
+		set  bool
+		name string
+	}{
+		{fr.Arguments != nil, "arguments"}, {fr.RequiresApproval, "requires_approval"}, {fr.Approvers != nil, "approvers"},
+		{fr.ApprovalsRequired != 0, "approvals_required"}, {fr.Check != nil, "check"}, {fr.When != nil, "when"},
+		{fr.Limits != nil, "limits"},
+	} {
+		if f.set {
+			return fmt.Errorf("%s applies only to tool rules, not to a rule with %s", f.name, field)
+		}
+	}
+	if r.Effect == Deny && fr.Output != nil {
+		return errors.New("output applies only to allow rules")
 	}
 	if len(fr.Windows) > MaxWindows {
 		return fmt.Errorf("at most %d windows", MaxWindows)

@@ -49,6 +49,12 @@ toolgate_http_requests_total{server="gateway",route="/mcp",code="200"} 1
 # TYPE toolgate_policy_reloads_total counter
 toolgate_policy_reloads_total{result="applied"} 1
 toolgate_policy_reloads_total{result="rejected"} 0
+# HELP toolgate_prompt_gets_total Prompt gets by outcome.
+# TYPE toolgate_prompt_gets_total counter
+toolgate_prompt_gets_total{upstream="docs",prompt="review",outcome="ok"} 2
+# HELP toolgate_prompts_quarantined_total Prompt definitions quarantined after a change.
+# TYPE toolgate_prompts_quarantined_total counter
+toolgate_prompts_quarantined_total 1
 # HELP toolgate_rate_limited_total Requests refused by a rate limit.
 # TYPE toolgate_rate_limited_total counter
 toolgate_rate_limited_total{scope="agent"} 1
@@ -142,6 +148,9 @@ toolgate_approvals_pending 1
 # HELP toolgate_audit_records Records in the audit log.
 # TYPE toolgate_audit_records gauge
 toolgate_audit_records 128
+# HELP toolgate_prompts_quarantined Prompts whose definition changed and awaits review.
+# TYPE toolgate_prompts_quarantined gauge
+toolgate_prompts_quarantined 1
 # HELP toolgate_rule_limit_agents Agents holding state under a tool rule's limit: a rate bucket that is not full, or calls counted today.
 # TYPE toolgate_rule_limit_agents gauge
 toolgate_rule_limit_agents{rule_id="search-cap",limit="daily"} 3
