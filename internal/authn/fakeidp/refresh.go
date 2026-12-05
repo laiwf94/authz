@@ -12,10 +12,14 @@ import (
 // theft do. EndSessions and SetTokenEndpointDown let tests and the demo make
 // the provider refuse a user or fail altogether.
 
-func (i *IdP) issueRefresh(client string, u *User, sid string) string {
+// issueRefresh issues a refresh token for g's client, user and session,
+// keeping the sign-in, scope and resources the access tokens it is
+// exchanged for carry.
+func (i *IdP) issueRefresh(g *grant) string {
 	t := randomString()
 	i.mu.Lock()
-	i.refreshes[t] = &grant{client: client, user: u, sid: sid}
+	i.refreshes[t] = &grant{client: g.client, user: g.user, sid: g.sid, authTime: g.authTime, acr: g.acr,
+		scope: g.scope, resources: g.resources}
 	i.mu.Unlock()
 	return t
 }
@@ -32,7 +36,8 @@ func (i *IdP) refreshGrant(w http.ResponseWriter, clientID, token string) {
 	access := randomString()
 	now := i.cfg.Now()
 	i.mu.Lock()
-	i.tokens[access] = &grant{client: clientID, user: g.user, expires: now.Add(tokenTTL)}
+	i.tokens[access] = &grant{client: clientID, user: g.user, expires: now.Add(tokenTTL), sid: g.sid, authTime: g.authTime,
+		acr: g.acr, scope: g.scope, resources: g.resources}
 	i.mu.Unlock()
 	atHash := sha256.Sum256([]byte(access))
 	// Core 12.2: same iss and sub, no nonce (this answers no login request).
@@ -46,7 +51,7 @@ func (i *IdP) refreshGrant(w http.ResponseWriter, clientID, token string) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer",
-		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(clientID, g.user, g.sid)})
+		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(g)})
 }
 
 // EndSessions revokes every refresh token of a user, as disabling the user

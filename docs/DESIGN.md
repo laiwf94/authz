@@ -879,6 +879,21 @@ one. Reading and hashing the certificate costs about 1.3 µs in the
 whole check of a certificate-bound ES256 token costs about 65 µs
 (`BenchmarkForwardMTLS`), nearly all of it the token's signature.
 
+**End to end.** `TestAPIForBrowsersAndServices`
+([cmd/authz/api_e2e_test.go](../cmd/authz/api_e2e_test.go)) runs the API
+of [API.md](API.md) through the built `authz fakeidp`, `authz gateway` and
+`authz login`, behind a TLS proxy that forwards the client certificate in
+`Client-Cert`. A browser signs in over OpenID Connect. A developer signs in
+with `authz login` over the device flow and calls with an opaque token
+that is introspected, and is refused once the cached answer outlives
+`authz login logout`. Services call with a JWT from the client credentials
+grant, a DPoP-bound one and a certificate-bound one. Each caller is held to
+the same path rules, and no token, proof, cookie or secret reaches the
+gateway's log or audit chain. `authz fakeidp` issues those service tokens
+(client credentials, bound to the DPoP proof or TLS client certificate
+that comes with the request) and answers introspection for the access
+tokens of its sign-ins, for the resources the client asked for.
+
 ### Developer tokens: authz login (#85)
 
 `authz login` gives a developer an access token for the command line,

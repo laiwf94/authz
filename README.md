@@ -299,7 +299,9 @@ For APIs, an app with `bearer.audiences` takes access tokens: JWTs
 DPoP key or a client certificate. `authz login` gives a developer such a
 token on the command line, through the browser or, over SSH, a device
 code, and keeps it in the system keychain where there is one
-([docs/DESIGN.md](docs/DESIGN.md#developer-tokens-authz-login-85)):
+([docs/DESIGN.md](docs/DESIGN.md#developer-tokens-authz-login-85)).
+[docs/API.md](docs/API.md) protects one API for browsers and services at
+once:
 
 ```console
 $ authz login -issuer https://idp.example -client-id authz-cli

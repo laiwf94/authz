@@ -440,6 +440,51 @@ link the roadmap issue they come from.
     `authz run`, and `wicket/examples/proxies.sh` runs the proxy
     configurations live; both run in CI.
 
+- **APIs: bearer tokens, introspection, DPoP and mTLS** ([#85](https://github.com/laiwf94/authz/issues/85)).
+  An app with `bearer.audiences` takes OAuth access tokens as well as
+  browser sessions, under the same rules. [docs/API.md](docs/API.md) walks
+  through an API protected for browsers and services at once.
+  - RFC 9068 JWT access tokens are verified with the provider (chosen by
+    `iss`): `typ`, an allowed asymmetric `alg` before any key lookup, the
+    signature, an `aud` naming one of the app's audiences, the time claims
+    and `bearer.max_lifetime` (24h by default). An `allow` takes `scopes`
+    and `audiences`, which hold for tokens only; with no user lists the
+    rule is token-only.
+  - Answers follow RFC 6750: 401 `invalid_token` with the reason in
+    `error_description`, 403 `insufficient_scope`, 503 when the provider's
+    keys or introspection endpoint are down, never a sign-in redirect for
+    a token. A request with no credentials gets the `Cookie`, `Bearer` and
+    `DPoP` challenges. New metric `wicket_bearer_tokens_total{result}`.
+  - `bearer.introspect` names a provider whose introspection endpoint
+    (RFC 7662) answers for opaque tokens, cached for at most
+    `introspection.cache_ttl` and never past `exp`, with a negative cache
+    (`negative_ttl`) and coalesced lookups.
+  - DPoP-bound tokens (RFC 9449) with one proof per request: htm and
+    normalized htu, `ath`, a bounded replay cache, optional stateless
+    nonces (`bearer.dpop.nonce`) and `bearer.dpop.required`.
+  - Certificate-bound tokens (RFC 8705, `cnf.x5t#S256`) with the client
+    certificate forwarded by a trusted proxy in `bearer.mtls.format`
+    (`rfc9440`, `escaped-pem`, `base64-der` or `xfcc`).
+  - `authz login` signs a developer in from the terminal (loopback with
+    PKCE, or the device flow over SSH), keeps the tokens in the system
+    keychain or a 0600 file, and prints a fresh access token with
+    `authz login token`. `-resource` asks for an API's audience, and
+    `AUTHZ_LOGIN_SCOPE` sets the default scopes.
+  - `POST /admin/explain` takes an `access_token` and returns the
+    challenge a token caller would get.
+  - `authz fakeidp` issues RFC 9068 JWTs with the client credentials
+    grant to clients with `scopes`, bound to a DPoP key or the TLS client
+    certificate when the client presents one, and makes the access tokens
+    of its other grants introspectable, for the resources the client
+    asked for.
+  - An attack suite refuses 42 known attacks on a protected API (algorithm
+    confusion, audience mix-up, DPoP replay, htu mismatch, stolen
+    certificate thumbprints, an expired introspection cache), each with its
+    exact status, challenge and reason. `TestAPIForBrowsersAndServices`
+    runs a browser, a developer with `authz login`, and services with JWT,
+    DPoP-bound and certificate-bound tokens against one API through the
+    built binaries.
+
 ### Agent gateway (agents)
 
 - **Tool rules that ask the engine** ([#87](https://github.com/laiwf94/authz/issues/87)).

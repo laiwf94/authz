@@ -9,7 +9,9 @@
 // The config file lists the issuer URL, OpenID Connect clients and SAML
 // service providers; see examples/fakeidp.json. Client secrets come from
 // the environment variable named by secret_env; a client marked "public"
-// has none. The demo users are alice,
+// has none. A client's "scopes" are those it may ask for with the client
+// credentials grant; the TLS listener asks clients for a certificate,
+// which binds such a token to it (RFC 8705). The demo users are alice,
 // bob and carol (passwords alice-pass, bob-pass, carol-pass).
 //
 // gencert writes a throwaway CA (ca.pem), a TLS certificate for the hosts
@@ -24,6 +26,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -92,6 +95,7 @@ type fileConfig struct {
 		// Public registers a client without a secret, as a native or
 		// command-line client is ("authz login"); it has no secret_env.
 		Public                 bool     `json:"public"`
+		Scopes                 []string `json:"scopes"`
 		RedirectURIs           []string `json:"redirect_uris"`
 		PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
 	} `json:"clients"`
@@ -129,7 +133,7 @@ func loadConfig(path string, getenv func(string) string) (fakeidp.Config, error)
 			}
 		}
 		cfg.Clients = append(cfg.Clients, fakeidp.Client{ID: c.ID, Secret: secret, RedirectURIs: c.RedirectURIs,
-			PostLogoutRedirectURIs: c.PostLogoutRedirectURIs})
+			PostLogoutRedirectURIs: c.PostLogoutRedirectURIs, Scopes: c.Scopes})
 	}
 	for _, sp := range fc.ServiceProviders {
 		p := fakeidp.ServiceProvider{EntityID: sp.EntityID, ACSURL: sp.ACSURL, SignResponse: sp.SignResponse,
@@ -188,7 +192,12 @@ func run(ctx context.Context, args []string, getenv func(string) string, logOut 
 	}
 	log := slog.New(slog.NewJSONHandler(logOut, nil))
 	hs := &http.Server{Handler: logged(log, idp), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 15 * time.Second}
+		WriteTimeout: 15 * time.Second,
+		// A client may present a certificate, which the token endpoint
+		// binds a service's access token to (RFC 8705, self-signed): it is
+		// asked for and not verified, so browsers and other clients go on
+		// without one.
+		TLSConfig: &tls.Config{ClientAuth: tls.RequestClientCert}}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err

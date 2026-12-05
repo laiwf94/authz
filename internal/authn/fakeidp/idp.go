@@ -5,6 +5,10 @@
 // and optionally encrypted HTTP-POST responses, single logout over
 // HTTP-Redirect and HTTP-POST) for a fixed list of users.
 //
+// Services get RFC 9068 JWT access tokens with the client credentials
+// grant, bound to a DPoP key or a TLS client certificate when they present
+// one; access tokens of the other grants are opaque and introspectable.
+//
 // It is strict where a real provider is strict (exact redirect URIs,
 // single-use codes, PKCE, registered ACS URLs) so tests can't pass only
 // because the fake is lenient. It is not meant for production use.
@@ -83,6 +87,9 @@ type Client struct {
 	// BackchannelLogoutURI, when set, is where Logout posts logout tokens
 	// for this client's sessions (OpenID Connect Back-Channel Logout 1.0).
 	BackchannelLogoutURI string
+	// Scopes are the scopes a confidential client may ask for with the
+	// client credentials grant (service.go), acting for itself.
+	Scopes []string
 }
 
 // ServiceProvider is a registered SAML service provider.
@@ -160,6 +167,10 @@ type IdP struct {
 	// Native clients (device.go).
 	devices     map[string]*deviceGrant // by device code
 	revocations int
+
+	// Services (service.go): the jti of every DPoP proof the token
+	// endpoint took, until the proof expires.
+	dpopJTIs map[string]time.Time
 
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool

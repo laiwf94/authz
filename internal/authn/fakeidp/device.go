@@ -30,12 +30,14 @@ const (
 )
 
 type deviceGrant struct {
-	client   string
-	scope    string
-	userCode string
-	expires  time.Time
-	interval time.Duration
-	lastPoll time.Time
+	client string
+	scope  string
+	// resources are the RFC 8707 resource indicators asked for.
+	resources []string
+	userCode  string
+	expires   time.Time
+	interval  time.Duration
+	lastPoll  time.Time
 	// One of pending, approved and denied.
 	state    string
 	user     *User
@@ -125,12 +127,17 @@ func (i *IdP) deviceAuthorization(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, http.StatusBadRequest, "invalid_scope", "scope must include openid")
 		return
 	}
+	resources, ok := checkResources(r.PostForm["resource"])
+	if !ok {
+		tokenError(w, http.StatusBadRequest, "invalid_target", "resource must be an absolute URI without a fragment")
+		return
+	}
 	now := i.cfg.Now()
 	interval := i.cfg.DeviceInterval
 	if interval <= 0 {
 		interval = DeviceInterval
 	}
-	g := &deviceGrant{client: clientID, scope: scope, userCode: newUserCode(), expires: now.Add(DeviceCodeTTL),
+	g := &deviceGrant{client: clientID, scope: scope, resources: resources, userCode: newUserCode(), expires: now.Add(DeviceCodeTTL),
 		interval: interval, state: "pending"}
 	code := randomString()
 	i.mu.Lock()
@@ -278,9 +285,10 @@ func (i *IdP) deviceToken(w http.ResponseWriter, clientID, code string) {
 		return
 	}
 	delete(i.devices, code) // approved: single use
-	u, authTime := g.user, g.authTime
+	issued := &grant{client: clientID, user: g.user, sid: randomString(), authTime: g.authTime, acr: ACRPassword,
+		scope: g.scope, resources: g.resources}
 	i.mu.Unlock()
-	i.issueTokens(w, clientID, u, randomString(), "", authTime, ACRPassword)
+	i.issueTokens(w, issued)
 }
 
 // DevicePolls returns the user codes of the device requests still open,

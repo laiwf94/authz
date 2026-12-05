@@ -55,8 +55,9 @@ Sign-in flags:
   -client-secret-env VAR for a confidential client: the variable holding its
                          secret, read now and at every refresh, never stored
   -scope "openid offline_access"
-                         the scopes; openid is required, offline_access asks for
-                         the refresh token that "authz login token" renews with
+                         the scopes (default $AUTHZ_LOGIN_SCOPE, or these);
+                         openid is required, offline_access asks for the
+                         refresh token that "authz login token" renews with
   -resource uri          an API the token is for (RFC 8707); repeatable
   -flow auto             loopback (browser), device (a code to enter elsewhere),
                          or auto: device over SSH, without a display or with
@@ -114,7 +115,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fs.StringVar(&o.issuer, "issuer", getenv("AUTHZ_LOGIN_ISSUER"), "")
 		fs.StringVar(&o.clientID, "client-id", getenv("AUTHZ_LOGIN_CLIENT_ID"), "")
 		fs.StringVar(&o.secretEnv, "client-secret-env", "", "")
-		fs.StringVar(&o.scope, "scope", devlogin.DefaultScope, "")
+		fs.StringVar(&o.scope, "scope", def(getenv("AUTHZ_LOGIN_SCOPE"), devlogin.DefaultScope), "")
 		fs.Func("resource", "", func(s string) error { o.resources = append(o.resources, s); return nil })
 		fs.StringVar(&o.flow, "flow", "auto", "")
 		fs.IntVar(&o.port, "port", 0, "")

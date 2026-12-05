@@ -30,6 +30,11 @@ type grant struct {
 	sid         string // the provider session the grant belongs to
 	authTime    time.Time
 	acr         string
+	// scope is the scope the user granted, and resources the RFC 8707
+	// resource indicators the client asked for: an access token issued
+	// for the grant is for those APIs, and its introspection says so.
+	scope     string
+	resources []string
 }
 
 func randomString() string {
@@ -126,17 +131,29 @@ func (i *IdP) checkAuthorize(q url.Values) (string, int) {
 			return "max_age must be a non-negative integer", http.StatusBadRequest
 		}
 	}
+	// The form carries one resource through the sign-in; a client that
+	// needs a token for several APIs asks with the device grant.
+	if len(q["resource"]) > 1 {
+		return "at most one resource at the authorization endpoint", http.StatusBadRequest
+	}
+	if _, ok := checkResources(q["resource"]); !ok {
+		return "resource must be an absolute URI without a fragment", http.StatusBadRequest
+	}
 	return "", 0
 }
 
-var authorizeParams = []string{"client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method", "max_age", "acr_values"}
+var authorizeParams = []string{"client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method", "max_age", "acr_values", "resource"}
+
+// optionalAuthorizeParams are left out of the form when the request does
+// not have them.
+var optionalAuthorizeParams = map[string]bool{"max_age": true, "acr_values": true, "resource": true}
 
 // authorizeHidden carries the request's parameters through the form,
 // leaving out the optional ones it does not have.
 func authorizeHidden(q url.Values) map[string]string {
 	hidden := map[string]string{}
 	for _, k := range authorizeParams {
-		if _, ok := q[k]; ok || (k != "max_age" && k != "acr_values") {
+		if _, ok := q[k]; ok || !optionalAuthorizeParams[k] {
 			hidden[k] = q.Get(k)
 		}
 	}
@@ -184,7 +201,8 @@ func (i *IdP) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 	code := randomString()
 	i.mu.Lock()
 	i.codes[code] = &grant{client: q.Get("client_id"), redirectURI: q.Get("redirect_uri"), challenge: q.Get("code_challenge"),
-		nonce: q.Get("nonce"), user: u, expires: now.Add(codeTTL), sid: randomString(), authTime: authTime, acr: acr}
+		nonce: q.Get("nonce"), user: u, expires: now.Add(codeTTL), sid: randomString(), authTime: authTime, acr: acr,
+		scope: q.Get("scope"), resources: q["resource"]}
 	i.mu.Unlock()
 	target, _ := url.Parse(q.Get("redirect_uri"))
 	tq := target.Query()
@@ -222,8 +240,12 @@ func (i *IdP) token(w http.ResponseWriter, r *http.Request) {
 	case DeviceCodeGrant:
 		i.deviceToken(w, clientID, f.Get("device_code"))
 		return
+	case ClientCredentialsGrant:
+		i.clientCredentials(w, r, clientID)
+		return
 	default:
-		tokenError(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code, refresh_token and device_code")
+		tokenError(w, http.StatusBadRequest, "unsupported_grant_type",
+			"only authorization_code, refresh_token, device_code and client_credentials")
 		return
 	}
 	i.mu.Lock()
@@ -239,28 +261,32 @@ func (i *IdP) token(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
 	}
-	i.issueTokens(w, clientID, g.user, g.sid, g.nonce, g.authTime, g.acr)
+	i.issueTokens(w, g)
 }
 
 // issueTokens answers a grant with an access token, an ID token and a
-// refresh token for u in a new provider session sid. nonce is left out of
-// the ID token when empty (a device grant has none).
-func (i *IdP) issueTokens(w http.ResponseWriter, clientID string, u *User, sid, nonce string, authTime time.Time, acr string) {
+// refresh token for g's user in g's provider session. g's nonce is left
+// out of the ID token when empty (a device grant has none). The access
+// token is opaque; introspection answers for it with g's scope and
+// resources.
+func (i *IdP) issueTokens(w http.ResponseWriter, g *grant) {
+	u := g.user
 	access := randomString()
 	now := i.cfg.Now()
 	i.mu.Lock()
-	i.tokens[access] = &grant{client: clientID, user: u, expires: now.Add(tokenTTL)}
-	i.sessions[sid] = &grant{client: clientID, user: u, sid: sid}
+	i.tokens[access] = &grant{client: g.client, user: u, expires: now.Add(tokenTTL), sid: g.sid, authTime: g.authTime,
+		acr: g.acr, scope: g.scope, resources: g.resources}
+	i.sessions[g.sid] = &grant{client: g.client, user: u, sid: g.sid}
 	i.mu.Unlock()
 	atHash := sha256.Sum256([]byte(access))
 	claims := map[string]any{
-		"iss": i.cfg.Issuer, "sub": u.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
-		"iat": now.Unix(), "sid": sid, "email": u.Email, "email_verified": true,
-		"name": u.Name, "groups": u.Groups, "auth_time": authTime.Unix(), "acr": acr,
+		"iss": i.cfg.Issuer, "sub": u.Username, "aud": g.client, "exp": now.Add(tokenTTL).Unix(),
+		"iat": now.Unix(), "sid": g.sid, "email": u.Email, "email_verified": true,
+		"name": u.Name, "groups": u.Groups, "auth_time": g.authTime.Unix(), "acr": g.acr,
 		"at_hash": base64.RawURLEncoding.EncodeToString(atHash[:16]),
 	}
-	if nonce != "" {
-		claims["nonce"] = nonce
+	if g.nonce != "" {
+		claims["nonce"] = g.nonce
 	}
 	addClaims(claims, u.Claims)
 	idToken, err := i.SignJWT(claims)
@@ -269,7 +295,7 @@ func (i *IdP) issueTokens(w http.ResponseWriter, clientID string, u *User, sid, 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer",
-		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(clientID, u, sid)})
+		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(g)})
 }
 
 // SignJWT signs claims with the IdP's RSA key (RS256).

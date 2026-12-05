@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
-// Token introspection (RFC 7662) for opaque access tokens the test or
-// demo issues with IssueOpaque. The endpoint is POST /introspect; it is
+// Token introspection (RFC 7662) for opaque access tokens: those the test
+// or demo issues with IssueOpaque, and those the authorization code,
+// device and refresh grants issue, which are for the resources the client
+// asked for (or the client itself when it named none). The endpoint is POST /introspect; it is
 // not in the discovery document, so the recorded transcripts of older
 // releases still match, and a relying party names it in its provider's
 // introspection.endpoint.
@@ -85,7 +88,11 @@ func (i *IdP) introspect(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
 	i.introspections++
 	down := i.introDown
-	o := i.opaque[r.PostForm.Get("token")]
+	tok := r.PostForm.Get("token")
+	o := i.opaque[tok]
+	if g := i.tokens[tok]; o == nil && g != nil {
+		o = &opaque{claims: i.grantClaims(g), expires: g.expires}
+	}
 	i.mu.Unlock()
 	if down {
 		tokenError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "the introspection endpoint is down")
@@ -106,4 +113,35 @@ func (i *IdP) introspect(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(b)
+}
+
+// grantClaims are the introspection answer for an access token a grant
+// issued: who signed in, how and when, through which client, for which
+// APIs and with which scope. Callers hold i.mu.
+func (i *IdP) grantClaims(g *grant) map[string]any {
+	var aud any = g.client
+	switch len(g.resources) {
+	case 0:
+	case 1:
+		aud = g.resources[0]
+	default:
+		aud = g.resources
+	}
+	c := map[string]any{"iss": i.cfg.Issuer, "sub": g.user.Username, "username": g.user.Username, "client_id": g.client,
+		"aud": aud, "exp": g.expires.Unix(), "iat": g.expires.Add(-tokenTTL).Unix(), "email": g.user.Email,
+		"groups": g.user.Groups}
+	if g.scope != "" {
+		c["scope"] = strings.Join(strings.Fields(g.scope), " ")
+	}
+	if !g.authTime.IsZero() {
+		c["auth_time"] = g.authTime.Unix()
+	}
+	if g.acr != "" {
+		c["acr"] = g.acr
+	}
+	if g.sid != "" {
+		c["sid"] = g.sid
+	}
+	addClaims(c, g.user.Claims)
+	return c
 }
