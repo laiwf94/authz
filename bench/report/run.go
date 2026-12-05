@@ -157,9 +157,12 @@ type ProductData struct {
 var keyRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // Read reads the manifest at path and every file it names. A load run
-// that did not pass is an error, since its latencies do not measure the
-// product; a sweep run that did not pass only does not count for
-// throughput.
+// that did not pass is a product that did not keep up with the scenario's
+// rate: its latencies are left out of the report, since the requests it
+// never sent are not in them, and what it achieved is said instead. Not
+// one request of the scenario's operation succeeding is an error, since
+// that is a broken setup rather than a slow product. A sweep run that did
+// not pass only does not count for throughput.
 func Read(path string) (*Data, error) {
 	var run Run
 	if err := readJSON(path, &run); err != nil {
@@ -277,12 +280,13 @@ func (d *Data) readProduct(sc Scenario, p Product) (*ProductData, error) {
 	if pd.Load, err = readLoad(d.path(p.Load)); err != nil {
 		return nil, err
 	}
-	if !pd.Load.Pass {
-		return nil, fmt.Errorf("%s: the run did not pass (%d unsent, %d errors), so it does not measure the product",
-			p.Load, pd.Load.Unsent, pd.Load.Total.Errors)
-	}
-	if _, err := pd.Load.op(sc.Op); err != nil {
+	o, err := pd.Load.op(sc.Op)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p.Load, err)
+	}
+	if !pd.Load.Pass && o.OK == 0 {
+		return nil, fmt.Errorf("%s: no request succeeded (%d unsent, %d errors), so it does not measure the product",
+			p.Load, pd.Load.Unsent, o.Errors)
 	}
 	for _, s := range p.Sweep {
 		r, err := readLoad(d.path(s))

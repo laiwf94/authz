@@ -378,8 +378,17 @@ Throughput per vCPU is the highest achieved rate among the product's
 sweep runs that passed with the headline p99 within the SLO, divided by
 its CPUs; a sweep with no such run says so. Idle memory is the median of
 `memory.current`, memory under load the largest reading. A load run that
-did not pass is refused, since its latencies do not measure the product.
-Targets are checked and marked met or not met.
+did not pass is a product that did not keep up with the scenario's rate
+(requests left unsent, or more errors than authzbench allows): its p50,
+p99 and added latencies read "did not keep up", a sentence under the
+table gives the rate it achieved, its unsent requests and its errors, its
+latency bars are marked and it has no percentile line, since the requests
+it never sent are not in its histograms. Its memory, cold start and image
+are published as for any product, and the every-operation table gives the
+requests it did send. A load run in which not one request of the headline
+operation succeeded is refused instead, as a broken setup rather than a
+slow product. Targets are checked and marked met or not met; a latency
+target on a product that did not keep up is not met.
 
 **The charts** are SVG written with the standard library: p50 and p99
 bars, latency by percentile drawn from the histograms in the result
@@ -428,7 +437,9 @@ needs docker with compose, jq, curl and go, and ports 5000, 13000, 14180,
    same rate and with the same authzbench flags: idle memory, a load run
    at the scenario's `rate` with memory sampled from the product's
    container beside it, a sweep at the rising `sweep` rates that stops at
-   the first run that fails or misses `slo_p99_ms`, and cold starts
+   the first run that fails or misses `slo_p99_ms` (none for a product
+   whose load run did not keep up, which is published as such rather than
+   stopping the run), and cold starts
    (stop the service, then `authzcollect coldstart` of `docker compose up`
    in the foreground until the health URL answers, `cold_runs` times, then
    bring it back up). The scenarios are checks (authz, SpiceDB, OpenFGA),
@@ -460,7 +471,9 @@ command's trimmed output (which must not be empty) in a variable of that
 name for the steps and scenarios after it, and the method section shows
 it as `NAME=$(command)`. `ca` names the PEM file of the CA Keycloak and
 authz gateway serve certificates of (`products/tls/ca.pem`, made by
-verify-identity.sh): every wait checks an https URL against it, every cold
+verify-identity.sh): every wait for an https URL checks it against the CA,
+read at that wait, so the http waits before verify-identity.sh has made it
+(the registry's, from a clean clone) do not need it; every cold
 start passes it to `authzcollect coldstart -cacert`, and the scenarios
 give it to authzbench as `-cacert ${CA}`. A cold start's `timeout`
 bounds one start (30 s if not set), two minutes for Keycloak and

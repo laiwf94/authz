@@ -37,6 +37,9 @@ type fake struct {
 	// failRate makes authzbench at this rate or above write a result
 	// that did not pass and exit 1.
 	failRate float64
+	// slow makes the authzbench runs whose -label holds it write a result
+	// that did not pass and exit 1, as a product that does not keep up.
+	slow string
 	// exit makes a command whose line contains the key exit with the
 	// value; err makes it fail to start.
 	exit map[string]int
@@ -93,7 +96,7 @@ func (f *fake) result(c Cmd) (int, error) {
 			}
 		}
 		rate, _ := strconv.ParseFloat(arg("-rate"), 64)
-		if f.failRate > 0 && rate >= f.failRate {
+		if (f.failRate > 0 && rate >= f.failRate) || (f.slow != "" && strings.Contains(arg("-label"), f.slow)) {
 			f.copy(src, arg("-out"), func(m map[string]any) {
 				if op != nil {
 					op(m)
@@ -379,7 +382,10 @@ func TestRunFailures(t *testing.T) {
 		{"setup", &fake{exit: map[string]int{"setup-products": 2}}, "setup: setup-products exited 2", true, false},
 		{"setup start", &fake{err: map[string]error{"setup-products": boom}}, "setup: boom", true, false},
 		{"idle memory", &fake{exit: map[string]int{"-duration 2s": 1}}, "scenario check: authz: idle memory", true, false},
-		{"load", &fake{exit: map[string]int{"-label check-authz-500": 1}}, "load at 500/s: authzbench exited 1", true, false},
+		{"load", &fake{exit: map[string]int{"-label check-authz-500": 2}}, "load at 500/s: authzbench exited 2", true, false},
+		{"load start", &fake{err: map[string]error{"-label check-authz-500": boom}}, "load at 500/s: boom", true, false},
+		// Exit 1 with no result file written: the report cannot read it.
+		{"load without result", &fake{exit: map[string]int{"-label check-authz-500": 1}}, "check/authz.json", true, true},
 		{"memory under load", &fake{exit: map[string]int{"-duration 6s": 1}}, "memory under load exited 1", true, false},
 		{"sweep setup", &fake{exit: map[string]int{"-rate 2000": 2}}, "sweep at 2000/s: authzbench exited 2", true, false},
 		{"sweep start", &fake{err: map[string]error{"-rate 1000": boom}}, "boom", true, false},
@@ -403,6 +409,42 @@ func TestRunFailures(t *testing.T) {
 				t.Errorf("cold start after step ran: %v, want %v", got, tc.after)
 			}
 		})
+	}
+}
+
+// A product that does not keep up with the scenario's rate is measured all
+// the same: the run goes on, its sweep is skipped, its cold start is
+// measured, and the report says it did not keep up.
+func TestRunDidNotKeepUp(t *testing.T) {
+	x := &fake{t: t, slow: "check-authz-500"}
+	p := newPublisher(t, testPlan(ready(t)), x)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v\n%s", err, strings.Join(x.cmds, "\n"))
+	}
+	if x.index("-label check-authz-1000") >= 0 {
+		t.Errorf("a product that did not keep up was swept:\n%s", strings.Join(x.cmds, "\n"))
+	}
+	if x.index("-label check-other-1000") < 0 || x.index("authzcollect coldstart -url http://a/readyz") < 0 {
+		t.Errorf("the run did not go on:\n%s", strings.Join(x.cmds, "\n"))
+	}
+	if !strings.Contains(p.Log.(*strings.Builder).String(), "-- authz did not keep up at 500/s: no sweep\n") {
+		t.Errorf("log:\n%s", p.Log)
+	}
+	var run report.Run
+	b, _ := os.ReadFile(filepath.Join(p.Results, "run.json"))
+	if err := json.Unmarshal(b, &run); err != nil {
+		t.Fatal(err)
+	}
+	authz := run.Scenarios[0].Products[0]
+	if authz.Load != "check/authz.json" || authz.Sweep != nil || authz.ColdStart != "check/authz-cold.json" || authz.MemoryLoad == "" {
+		t.Errorf("authz in check: %+v", authz)
+	}
+	md, err := os.ReadFile(p.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(md), "authz did not keep up with 500 requests per second") {
+		t.Errorf("the report does not say authz did not keep up:\n%s", md)
 	}
 }
 

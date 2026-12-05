@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -310,7 +311,6 @@ func TestReadErrors(t *testing.T) {
 		{"unknown metric", func(r *Run) { r.Targets[0].Metric = "p42" }, "unknown metric"},
 		{"max and min", func(r *Run) { r.Targets[0].Min = 1 }, "one of max or min"},
 		{"missing load file", func(r *Run) { r.Scenarios[0].Products[0].Load = "nope.json" }, "nope.json"},
-		{"failed load run", func(r *Run) { r.Scenarios[0].Products[0].Load = "check/spicedb-1000.json" }, "did not pass"},
 		{"no such op", func(r *Run) { r.Scenarios[1].Op = "check" }, "no operation check"},
 		{"sweep op", func(r *Run) { r.Scenarios[0].Products[0].Sweep = []string{"mcp/fake.json"} }, "no operation check"},
 		{"missing sweep", func(r *Run) { r.Scenarios[0].Products[0].Sweep = []string{"nope.json"} }, "nope.json"},
@@ -330,43 +330,25 @@ func TestReadErrors(t *testing.T) {
 		{"no cold start", func(r *Run) { r.Targets[7].Product = "OpenFGA" }, "no cold start file"},
 		{"no image", func(r *Run) { r.Targets[8].Scenario, r.Targets[8].Product = "mcp", "upstream alone" }, "has no image"},
 	}
-	base, err := os.ReadFile("testdata/run/run.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	abs, _ := filepath.Abs("testdata/run")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var r Run
-			json.Unmarshal(base, &r)
-			// Absolute paths, so the manifest can live in a temporary
-			// directory and still name the fixture's files.
-			if r.Images != "" {
-				r.Images = filepath.Join(abs, r.Images)
-			}
-			c.edit(&r)
-			for i := range r.Scenarios {
-				for j := range r.Scenarios[i].Products {
-					p := &r.Scenarios[i].Products[j]
-					for _, f := range []*string{&p.Load, &p.MemoryIdle, &p.MemoryLoad, &p.ColdStart} {
-						if *f != "" {
-							*f = filepath.Join(abs, *f)
-						}
-					}
-					for k := range p.Sweep {
-						p.Sweep[k] = filepath.Join(abs, p.Sweep[k])
-					}
-				}
-			}
-			b, _ := json.Marshal(r)
-			path := filepath.Join(t.TempDir(), "run.json")
-			os.WriteFile(path, b, 0o644)
-			_, err := Read(path)
+			_, err := Read(editedRun(t, c.edit))
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got %v, want an error with %q", err, c.want)
 			}
 		})
 	}
+	t.Run("no request succeeded", func(t *testing.T) {
+		dir := t.TempDir()
+		r := loadResult(nil, 10, false, opSpec{"check", 1, time.Millisecond})
+		r.Ops[0].Errors, r.Ops[0].OK = r.Ops[0].OK, 0
+		b, _ := json.Marshal(r)
+		os.WriteFile(filepath.Join(dir, "l.json"), b, 0o644)
+		_, err := Read(editedRun(t, func(r *Run) { r.Scenarios[0].Products[1].Load = filepath.Join(dir, "l.json") }))
+		if err == nil || !strings.Contains(err.Error(), "no request succeeded") {
+			t.Fatalf("got %v", err)
+		}
+	})
 	t.Run("missing manifest", func(t *testing.T) {
 		if _, err := Read(filepath.Join(t.TempDir(), "run.json")); err == nil {
 			t.Fatal("read a missing manifest")
@@ -389,6 +371,133 @@ func TestReadErrors(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
+}
+
+// editedRun writes the fixture's manifest, changed by edit, to a temporary
+// directory and returns its path. Its files are named by absolute paths,
+// so the manifest still finds the fixture's results; edit may name others
+// absolutely.
+func editedRun(t *testing.T, edit func(r *Run)) string {
+	t.Helper()
+	base, err := os.ReadFile("testdata/run/run.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs, _ := filepath.Abs("testdata/run")
+	var r Run
+	if err := json.Unmarshal(base, &r); err != nil {
+		t.Fatal(err)
+	}
+	join := func(f *string) {
+		if *f != "" && !filepath.IsAbs(*f) {
+			*f = filepath.Join(abs, *f)
+		}
+	}
+	join(&r.Images)
+	edit(&r)
+	for i := range r.Scenarios {
+		for j := range r.Scenarios[i].Products {
+			p := &r.Scenarios[i].Products[j]
+			for _, f := range []*string{&p.Load, &p.MemoryIdle, &p.MemoryLoad, &p.ColdStart} {
+				join(f)
+			}
+			for k := range p.Sweep {
+				join(&p.Sweep[k])
+			}
+		}
+	}
+	b, _ := json.Marshal(r)
+	path := filepath.Join(t.TempDir(), "run.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A product whose load run did not keep up is published as such: no
+// latency, added latency or throughput, a sentence saying what it achieved,
+// no percentile line, its latency bars marked, and a latency target on it
+// not met; its memory and cold start still are. A baseline that did not
+// keep up leaves the added latencies out.
+func TestReportDidNotKeepUp(t *testing.T) {
+	slow := filepath.Join(t.TempDir(), "fake-slow.json")
+	b, _ := json.Marshal(loadResult(nil, 200, false, opSpec{"mcp_call", 1, time.Millisecond}))
+	if err := os.WriteFile(slow, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := editedRun(t, func(r *Run) {
+		r.Scenarios[0].Products[1].Load = "check/spicedb-1000.json"
+		r.Scenarios[0].Products[1].Sweep = nil
+		r.Scenarios[1].Products[0].Load = slow
+		r.Targets[0].Product = "SpiceDB"
+	})
+	d, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spicedb := d.Scenarios[0].Products[1]
+	if spicedb.Kept() || !d.Scenarios[0].Products[0].Kept() {
+		t.Fatal("Kept is wrong")
+	}
+	dir := t.TempDir()
+	files, err := d.Render(filepath.Join(dir, "B.md"), filepath.Join(dir, "charts"), "run.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(files[0].Body)
+	l := spicedb.Load
+	for _, want := range []string{
+		"| SpiceDB | v1.57.1 | did not keep up | did not keep up | none within the SLO | ",
+		fmt.Sprintf("SpiceDB did not keep up with 1000 requests per second: it answered %s/s, with 12 of %s requests never sent and 0 errors, so it has no latency at that rate and was not swept to higher rates.",
+			num(l.Achieved), thousands(l.Scheduled)),
+		"| " + d.Run.Targets[0].Name + " | did not keep up | ",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	if !strings.Contains(md, "| SpiceDB | check | ") {
+		t.Error("the operations table lacks the requests SpiceDB did send")
+	}
+	// The MCP scenario's baseline did not keep up: no added latency for anyone.
+	mcp := md[strings.Index(md, "## "+d.Scenarios[1].Title):]
+	mcp = mcp[:strings.Index(mcp, "<details>")]
+	for _, p := range d.Scenarios[1].Products[1:] {
+		if !strings.Contains(mcp, "| "+p.Name+" | "+p.Version+" | ") {
+			t.Fatalf("no row for %s:\n%s", p.Name, mcp)
+		}
+	}
+	for _, p := range d.Scenarios[1].Products {
+		o := d.Scenarios[1].headline(p)
+		row := "| " + p.Name + " | " + p.Version + " | " + ms(o.Latency.P50) + " ms | " + ms(o.Latency.P99) + " ms |  |  |"
+		if p == d.Scenarios[1].Baseline {
+			row = "| " + p.Name + " | " + p.Version + " | did not keep up | did not keep up |  |  |"
+		}
+		if !strings.Contains(mcp, row) {
+			t.Errorf("no row %q: added latencies were given over a baseline that did not keep up?\n%s", row, mcp)
+		}
+	}
+	v, ok, err := d.measure(Target{Scenario: "mcp", Product: d.Scenarios[1].Products[1].Name, Metric: "added_p99", Max: 1})
+	if err != nil || ok || !math.IsNaN(v) {
+		t.Errorf("added p99 over a baseline that did not keep up = %v, %v, %v", v, ok, err)
+	}
+	for _, f := range files[1:] {
+		svg := string(f.Body)
+		switch {
+		case strings.HasSuffix(f.Path, "check-latency.svg"):
+			if !strings.Contains(svg, "did not keep up") {
+				t.Error("the latency chart does not say SpiceDB did not keep up")
+			}
+		case strings.HasSuffix(f.Path, "check-percentiles.svg"):
+			if strings.Contains(svg, "SpiceDB") {
+				t.Error("the percentile chart has a line for SpiceDB")
+			}
+		case strings.HasSuffix(f.Path, "check-throughput.svg"):
+			if !strings.Contains(svg, "did not keep up") {
+				t.Error("the throughput chart does not say SpiceDB did not keep up")
+			}
+		}
+	}
 }
 
 // A report without targets, images, sweeps, memory or cold starts has

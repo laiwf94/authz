@@ -126,7 +126,11 @@ func (r *renderer) targets() {
 		if !ok {
 			verdict = "**not met**"
 		}
-		r.p("| %s | %s %s | %s %s | %s |\n", cell(t.Name), num(v), unit, limit, unit, verdict)
+		measured := num(v) + " " + unit
+		if math.IsNaN(v) {
+			measured = "did not keep up"
+		}
+		r.p("| %s | %s | %s %s | %s |\n", cell(t.Name), measured, limit, unit, verdict)
 	}
 	r.p("\n")
 }
@@ -181,8 +185,11 @@ func (r *renderer) scenario(s *ScenarioData) {
 	for _, p := range s.Products {
 		o := s.headline(p)
 		row := []string{cell(p.Name), cell(p.Version), ms(o.Latency.P50) + " ms", ms(o.Latency.P99) + " ms"}
+		if !p.Kept() {
+			row[2], row[3] = "did not keep up", "did not keep up"
+		}
 		if s.Baseline != nil {
-			if p == s.Baseline {
+			if p == s.Baseline || !p.Kept() || !s.Baseline.Kept() {
 				row = append(row, "", "")
 			} else {
 				row = append(row, ms(s.added(p, 0.5))+" ms", ms(s.added(p, 0.99))+" ms")
@@ -193,7 +200,7 @@ func (r *renderer) scenario(s *ScenarioData) {
 			switch {
 			case th.Run != nil:
 				row = append(row, fmt.Sprintf("%s/s", num(th.PerVCPU)))
-			case th.Tried > 0:
+			case th.Tried > 0 || !p.Kept():
 				row = append(row, "none within the SLO")
 			default:
 				row = append(row, "")
@@ -228,6 +235,14 @@ func (r *renderer) scenario(s *ScenarioData) {
 		r.p("| %s |\n", strings.Join(row, " | "))
 	}
 	r.p("\n")
+	for _, p := range s.Products {
+		if p.Kept() {
+			continue
+		}
+		l := p.Load
+		r.p("%s did not keep up with %s requests per second: it answered %s/s, with %s of %s requests never sent and %s errors, so it has no latency at that rate and was not swept to higher rates. Every operation below gives the requests it did send.\n\n",
+			p.Name, plain(l.Config.Rate), num(l.Achieved), thousands(l.Unsent), thousands(l.Scheduled), thousands(l.Total.Errors))
+	}
 	if hasSweep {
 		r.p("Throughput per vCPU is the highest rate a product sustained in its sweep with no request left unsent, errors within authzbench's limit and `%s` p99 within %s ms, divided by its vCPUs.\n\n", op, plain(s.SLO))
 	}
@@ -240,13 +255,22 @@ func (r *renderer) scenario(s *ScenarioData) {
 		Series: []Series{{Name: "p50"}, {Name: "p99"}}}
 	for _, p := range s.Products {
 		o := s.headline(p)
-		lat.Series[0].Values = append(lat.Series[0].Values, float64(o.Latency.P50)/1e6)
-		lat.Series[1].Values = append(lat.Series[1].Values, float64(o.Latency.P99)/1e6)
+		p50, p99, why := float64(o.Latency.P50)/1e6, float64(o.Latency.P99)/1e6, ""
+		if !p.Kept() {
+			p50, p99, why = math.NaN(), math.NaN(), "did not keep up"
+		}
+		for i, v := range []float64{p50, p99} {
+			lat.Series[i].Values = append(lat.Series[i].Values, v)
+			lat.Series[i].Missing = append(lat.Series[i].Missing, why)
+		}
 	}
 	r.chart(s.Key+"-latency.svg", s.Title+" latency, p50 and p99", lat.SVG())
 
 	pc := PercentileChart{Title: s.Title + ": " + op + " latency by percentile", Unit: "ms"}
 	for _, p := range s.Products {
+		if !p.Kept() {
+			continue
+		}
 		h := s.headline(p).Latency.Hist
 		l := Line{Name: p.Name}
 		for _, q := range percentiles(h.Count()) {
@@ -266,6 +290,8 @@ func (r *renderer) scenario(s *ScenarioData) {
 				v = th.PerVCPU
 			case th.Tried > 0:
 				why = "no sweep run within the SLO"
+			case !p.Kept():
+				why = "did not keep up"
 			}
 			tc.Series[0].Values = append(tc.Series[0].Values, v)
 			tc.Series[0].Missing = append(tc.Series[0].Missing, why)

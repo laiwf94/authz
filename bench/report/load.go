@@ -86,6 +86,12 @@ func (r *LoadResult) op(name string) (*OpLoad, error) {
 	return nil, fmt.Errorf("no operation %s in the run", name)
 }
 
+// Kept reports whether the product kept up with the scenario's rate in its
+// load run, with errors within authzbench's limit. The latencies of a run
+// that did not are not published: the requests it never sent, or sent
+// late, are not in them as they would be in production.
+func (p *ProductData) Kept() bool { return p.Load.Pass }
+
 // headline is the scenario's operation in the product's load run.
 func (s *ScenarioData) headline(p *ProductData) *OpLoad {
 	o, _ := p.Load.op(s.Op) // checked by Read
@@ -134,6 +140,8 @@ func (s *ScenarioData) added(p *ProductData, q float64) int64 {
 const mb = 1e6
 
 // measure is a target's measured value in its unit and whether it is met.
+// A latency target of a product that did not keep up, or one added over a
+// baseline that did not, is NaN and not met.
 func (d *Data) measure(t Target) (float64, bool, error) {
 	s := d.scenario(t.Scenario)
 	if s == nil {
@@ -146,13 +154,20 @@ func (d *Data) measure(t Target) (float64, bool, error) {
 	ms := func(ns int64) float64 { return float64(ns) / 1e6 }
 	var v float64
 	switch t.Metric {
-	case "p50":
-		v = ms(s.headline(p).Latency.P50)
-	case "p99":
+	case "p50", "p99":
+		if !p.Kept() {
+			return math.NaN(), false, nil
+		}
 		v = ms(s.headline(p).Latency.P99)
+		if t.Metric == "p50" {
+			v = ms(s.headline(p).Latency.P50)
+		}
 	case "added_p50", "added_p99":
 		if s.Baseline == nil || s.Baseline == p {
 			return 0, false, fmt.Errorf("%s needs a baseline other than the product in scenario %s", t.Metric, t.Scenario)
+		}
+		if !p.Kept() || !s.Baseline.Kept() {
+			return math.NaN(), false, nil
 		}
 		q := 0.99
 		if t.Metric == "added_p50" {

@@ -221,7 +221,19 @@ func (p *Publisher) product(ctx context.Context, sc PlanScenario, m PlanMeasurem
 			return rp, err
 		}
 	}
-	loadErr := p.must(ctx, "load at "+num(sc.Rate)+"/s", bench(sc.Rate, m.Duration, rp.Load))
+	// A product that does not keep up with the scenario's rate, or has more
+	// errors than authzbench allows (exit 1), is measured all the same: the
+	// result file says what it achieved and the report shows it as not
+	// keeping up. Its sweep, at higher rates still, is skipped.
+	load := bench(sc.Rate, m.Duration, rp.Load)
+	fmt.Fprintf(p.Log, "-- load at %s/s: %s\n", num(sc.Rate), quoteArgs(load.Args))
+	code, loadErr := p.Exec.Run(ctx, load)
+	if loadErr != nil {
+		loadErr = fmt.Errorf("load at %s/s: %w", num(sc.Rate), loadErr)
+	} else if code != 0 && code != 1 {
+		loadErr = fmt.Errorf("load at %s/s: %s exited %d", num(sc.Rate), filepath.Base(load.Args[0]), code)
+	}
+	kept := code == 0
 	if sampler != nil {
 		code, err := sampler.Wait()
 		if err == nil && code != 0 {
@@ -235,7 +247,12 @@ func (p *Publisher) product(ctx context.Context, sc PlanScenario, m PlanMeasurem
 		return rp, loadErr
 	}
 
-	for _, rate := range sc.Sweep {
+	sweep := sc.Sweep
+	if !kept {
+		fmt.Fprintf(p.Log, "-- %s did not keep up at %s/s: no sweep\n", pr.Name, num(sc.Rate))
+		sweep = nil
+	}
+	for _, rate := range sweep {
 		out := file("-" + num(rate))
 		fmt.Fprintf(p.Log, "-- sweep at %s/s\n", num(rate))
 		code, err := p.Exec.Run(ctx, bench(rate, m.SweepDuration, out))
