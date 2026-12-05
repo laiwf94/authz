@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
+	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authz/engine"
@@ -59,7 +60,13 @@ type Options struct {
 	// signs upstream tokens and the JWKS publishes the keys it verifies
 	// with (current, next and the retired keys inside their overlap). Call
 	// RefreshKeys after the ring rotates or prunes.
-	Upstream   *keys.Ring
+	Upstream *keys.Ring
+	// ClientKeys returns the key ring that signs the client assertions of
+	// providers with client_auth private_key_jwt, one per algorithm; their
+	// public keys are published at /jwks/client for providers to fetch.
+	// It is called on every load that has such a provider, and may create
+	// the ring. Nil refuses those providers.
+	ClientKeys func(alg keys.Alg) (*keys.Ring, error)
 	Logger     *slog.Logger
 	Metrics    *metrics.Registry
 	AdminToken string // empty: the admin API must only be reachable on loopback
@@ -181,7 +188,8 @@ func (s *Server) Reload(ctx context.Context) error {
 	cfg, err := s.opts.Load()
 	if err == nil {
 		var rt *runtime
-		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay}); err == nil {
+		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay,
+			clientKeys: s.opts.ClientKeys}); err == nil {
 			s.sessions.SetTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
 			s.rt.Store(rt)
 			s.audit(ctx, audit.Envelope{Action: "config.load"},
@@ -216,6 +224,7 @@ func (s *Server) routes() {
 	s.route(s.public, "GET /sessions", s.handleSessionsPage)
 	s.route(s.public, "POST /sessions/end", s.limited(s.handleEndSession))
 	s.route(s.public, "GET /.well-known/jwks.json", s.handleJWKS)
+	s.route(s.public, "GET /jwks/client", s.handleClientJWKS)
 	s.route(s.public, "GET /healthz", s.handleHealth)
 	s.route(s.public, "/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "no such endpoint")
@@ -435,6 +444,16 @@ func (s *Server) handleJWKS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.Write(s.upstreamKeys().jwks)
+}
+
+// handleClientJWKS publishes the keys providers verify this gateway's
+// client assertions with (private_key_jwt): every client ring's current
+// and next keys and its retired keys inside their overlap. With no
+// provider using private_key_jwt the set is empty.
+func (s *Server) handleClientJWKS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Write(oidc.ClientJWKS(s.now(), s.rt.Load().clientRings...))
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {

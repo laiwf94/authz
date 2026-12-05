@@ -206,7 +206,7 @@ func TestCheckClientAuth(t *testing.T) {
 	expect(t, checkDoc(t, none), want{"$.providers[0].client_auth", SeverityWarning, "never sent"})
 	public := strings.Replace(none, `, "client_secret_env": "SECRET"`, ``, 1)
 	expect(t, checkDoc(t, public))
-	bad := strings.Replace(goodDoc, `"client_id": "c"`, `"client_id": "c", "client_auth": "private_key_jwt"`, 1)
+	bad := strings.Replace(goodDoc, `"client_id": "c"`, `"client_id": "c", "client_auth": "tls_client_auth"`, 1)
 	expect(t, checkDoc(t, bad), want{"$.providers[0].client_auth", SeverityError, "is not one of"})
 }
 

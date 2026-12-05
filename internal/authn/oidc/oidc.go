@@ -23,6 +23,7 @@ import (
 
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/platform/jose"
+	"github.com/laiwf94/authz/internal/platform/keys"
 )
 
 // Defaults.
@@ -45,19 +46,26 @@ var DefaultAlgorithms = []string{"RS256", "PS256", "ES256"}
 
 // Config describes one OpenID provider.
 type Config struct {
-	ID               string
-	Issuer           string
-	ClientID         string
-	ClientSecret     string
-	ClientAuth       string // client_secret_basic (default), client_secret_post or none
-	RedirectURL      string
-	Scopes           []string
-	Algorithms       []string
-	EmailClaim       string
-	NameClaim        string
-	GroupsClaim      string
-	UseUserinfo      bool
-	TrustedAudiences []string
+	ID           string
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	ClientAuth   string // client_secret_basic (default), client_secret_post, private_key_jwt or none
+	// ClientKeys signs the client assertions of private_key_jwt: its
+	// current key signs, and the gateway publishes its keys at
+	// /jwks/client. It must hold ES256, RS256 or EdDSA keys.
+	ClientKeys *keys.Ring
+	// AssertionAudience is the aud of a client assertion: token_endpoint
+	// (the default) or issuer.
+	AssertionAudience string
+	RedirectURL       string
+	Scopes            []string
+	Algorithms        []string
+	EmailClaim        string
+	NameClaim         string
+	GroupsClaim       string
+	UseUserinfo       bool
+	TrustedAudiences  []string
 	// Claims names the claims a login keeps in Identity.Claims, for the
 	// claim conditions of the apps that accept this provider
 	// (policy.Policy.ClaimNames). Others are not kept.
@@ -82,6 +90,11 @@ type Metadata struct {
 	IntrospectionEndpoint string   `json:"introspection_endpoint"`
 	ResponseTypes         []string `json:"response_types_supported"`
 	CodeChallengeMethods  []string `json:"code_challenge_methods_supported"`
+	// TokenEndpointAuthMethods and TokenEndpointAuthSigningAlgs say which
+	// client authentication methods, and which assertion algorithms, the
+	// token endpoint accepts (RFC 8414 section 2).
+	TokenEndpointAuthMethods     []string `json:"token_endpoint_auth_methods_supported"`
+	TokenEndpointAuthSigningAlgs []string `json:"token_endpoint_auth_signing_alg_values_supported"`
 }
 
 // Provider talks to one OpenID provider. It is safe for concurrent use.
@@ -110,10 +123,17 @@ func New(cfg Config) (*Provider, error) {
 	case "":
 		cfg.ClientAuth = ClientSecretBasic
 	case ClientSecretBasic, ClientSecretPost, ClientAuthNone:
+	case PrivateKeyJWT:
+		if err := checkClientKeys(&cfg); err != nil {
+			return nil, err
+		}
 	default:
-		return nil, fmt.Errorf("client_auth %q is not one of client_secret_basic, client_secret_post, none", cfg.ClientAuth)
+		return nil, fmt.Errorf("client_auth %q is not one of client_secret_basic, client_secret_post, private_key_jwt, none", cfg.ClientAuth)
 	}
-	if cfg.ClientAuth != ClientAuthNone && cfg.ClientSecret == "" {
+	if cfg.ClientAuth != PrivateKeyJWT && cfg.AssertionAudience != "" {
+		return nil, fmt.Errorf("an assertion audience is only used with private_key_jwt, not %s", cfg.ClientAuth)
+	}
+	if (cfg.ClientAuth == ClientSecretBasic || cfg.ClientAuth == ClientSecretPost) && cfg.ClientSecret == "" {
 		return nil, fmt.Errorf("a client secret is required for %s", cfg.ClientAuth)
 	}
 	if err := requireHTTPS("redirect URL", cfg.RedirectURL); err != nil {
@@ -240,6 +260,9 @@ func (p *Provider) fetchMetadata(ctx context.Context) (*Metadata, error) {
 	}
 	if len(m.CodeChallengeMethods) > 0 && !contains(m.CodeChallengeMethods, "S256") {
 		return nil, fail(ReasonDiscovery, "provider does not support PKCE with S256")
+	}
+	if err := checkClientAuthMetadata(&p.cfg, &m); err != nil {
+		return nil, fail(ReasonDiscovery, "%v", err)
 	}
 	if p.cfg.UseUserinfo && m.UserinfoEndpoint == "" {
 		return nil, fail(ReasonDiscovery, "userinfo is enabled but the provider has no userinfo_endpoint")
@@ -382,6 +405,10 @@ func (p *Provider) clientPost(ctx context.Context, endpoint string, form url.Val
 		form.Set("client_secret", p.cfg.ClientSecret)
 	case ClientAuthNone:
 		form.Set("client_id", p.cfg.ClientID)
+	case PrivateKeyJWT:
+		if err := p.addAssertion(ctx, form); err != nil {
+			return nil, 0, err
+		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()

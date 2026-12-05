@@ -122,6 +122,7 @@ func TestKeysFileSectionChecks(t *testing.T) {
 		"longer session": {`"keys_file": "k.json", "session"`, "$.gateway.cookie_overlap", "absolute timeout 72h0m0s", true},
 		"token ttl":      {`"keys_file": "k.json", "signing_rotate_every": "10s", "signing_overlap": "30s"`, "$.gateway.signing_overlap", "shorter than upstream_token_ttl 1m0s", true},
 		"fast signing":   {`"keys_file": "k.json", "signing_rotate_every": "1m", "signing_overlap": "2m"`, "$.gateway.signing_rotate_every", "may cache the JWKS", true},
+		"client overlap": {`"keys_file": "k.json", "client_rotate_every": "1h", "client_overlap": "0s"`, "$.gateway.client_overlap", "needs an overlap", false},
 	} {
 		members := c.members
 		wd := wicketDoc

@@ -41,3 +41,9 @@ internal/authn/server/server_test.go + if b, ok := l.lim.Tokens("new", l.limit);
 # from the old head, which chainContinues checks (#247).
 toolgate/cmd/toolgate/main_test.go - if head2["head"] != head1["head"] {
 cmd/authz/internal/mcp/mcp_test.go + if !chainContinues(t, s, head1, head2) {
+
+# client_auth "private_key_jwt" became a supported method in week 6 (#88):
+# the check that an unknown method is refused names one that is still
+# unknown.
+wicket/internal/config/problems_test.go - bad := strings.Replace(goodDoc, `"client_id": "c"`, `"client_id": "c", "client_auth": "private_key_jwt"`, 1)
+internal/authn/config/problems_test.go + bad := strings.Replace(goodDoc, `"client_id": "c"`, `"client_id": "c", "client_auth": "tls_client_auth"`, 1)

@@ -45,7 +45,7 @@ func checkResources(rs []string) ([]string, bool) {
 // which the token endpoint has authenticated.
 func (i *IdP) clientCredentials(w http.ResponseWriter, r *http.Request, clientID string) {
 	c := i.client(clientID)
-	if c.Secret == "" {
+	if c.Secret == "" && c.JWKSURI == "" {
 		tokenError(w, http.StatusBadRequest, "unauthorized_client", "a public client cannot use the client credentials grant")
 		return
 	}

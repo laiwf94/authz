@@ -22,6 +22,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/keyfile"
 	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/saml"
+	keyring "github.com/laiwf94/authz/internal/platform/keys"
 )
 
 // DefaultTimeout bounds the online checks of one provider.
@@ -127,9 +128,20 @@ func (c *checker) oidc(ctx context.Context, client *http.Client) {
 	if c.cfg.Public == nil || c.p.Issuer == "" || c.p.ClientID == "" {
 		return // already reported; the provider can't be built
 	}
+	// The gateway signs private_key_jwt assertions with a ring of its
+	// keys file; a ring of the same algorithm made for the check shows
+	// whether the provider accepts them.
+	var ring *keyring.Ring
+	if c.p.ClientAuth == oidc.PrivateKeyJWT {
+		var err error
+		if ring, err = keyring.NewRing(keyring.Alg(c.p.ClientKeyAlgorithm()), keyring.Policy{}, time.Now()); err != nil {
+			c.r.Errorf(c.path+".client_key_alg", "%v", err)
+			return
+		}
+	}
 	op, err := oidc.New(oidc.Config{
 		ID: c.p.ID, Issuer: c.p.Issuer, ClientID: c.p.ClientID, ClientSecret: c.p.ClientSecret,
-		ClientAuth: c.p.ClientAuth, RedirectURL: c.cfg.PublicURL + "/callback/" + c.p.ID, Scopes: c.p.Scopes,
+		ClientAuth: c.p.ClientAuth, ClientKeys: ring, AssertionAudience: c.p.ClientAssertionAudience, RedirectURL: c.cfg.PublicURL + "/callback/" + c.p.ID, Scopes: c.p.Scopes,
 		Algorithms: c.p.Algorithms, UseUserinfo: c.p.Userinfo, HTTPClient: client, Now: c.o.Now,
 	})
 	if err != nil {

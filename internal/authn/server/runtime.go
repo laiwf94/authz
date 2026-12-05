@@ -19,6 +19,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authn/redirect"
 	"github.com/laiwf94/authz/internal/authn/saml"
+	"github.com/laiwf94/authz/internal/platform/keys"
 )
 
 // runtime is everything built from one configuration file. A reload builds
@@ -31,6 +32,9 @@ type runtime struct {
 	apps       map[string]*app
 	appsByHost map[string]*app
 	redirects  *redirect.Validator
+	// clientRings are the key rings of the providers that authenticate
+	// with private_key_jwt, published at /jwks/client.
+	clientRings []*keys.Ring
 }
 
 type provider struct {
@@ -57,6 +61,9 @@ type buildOptions struct {
 	httpClient func(p *config.Provider) (*http.Client, error)
 	now        func() time.Time
 	replay     *saml.ReplayCache
+	// clientKeys returns the client key ring for an algorithm
+	// (Options.ClientKeys); nil refuses private_key_jwt providers.
+	clientKeys func(alg keys.Alg) (*keys.Ring, error)
 }
 
 func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*runtime, error) {
@@ -92,9 +99,18 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 		p := &provider{id: pc.ID, kind: pc.Type, display: pc.DisplayName, postLogout: pc.PostLogoutRedirectURL}
 		switch pc.Type {
 		case config.ProviderOIDC:
+			var ring *keys.Ring
+			if pc.ClientAuth == oidc.PrivateKeyJWT {
+				if ring, err = clientRing(pc, o); err != nil {
+					return nil, fmt.Errorf("provider %s: %w", pc.ID, err)
+				}
+				if !slices.Contains(rt.clientRings, ring) {
+					rt.clientRings = append(rt.clientRings, ring)
+				}
+			}
 			p.oidc, err = oidc.New(oidc.Config{
 				ID: pc.ID, Issuer: pc.Issuer, ClientID: pc.ClientID, ClientSecret: pc.ClientSecret,
-				ClientAuth: pc.ClientAuth, RedirectURL: cfg.PublicURL + "/callback/" + pc.ID, Scopes: pc.Scopes,
+				ClientAuth: pc.ClientAuth, ClientKeys: ring, AssertionAudience: pc.ClientAssertionAudience, RedirectURL: cfg.PublicURL + "/callback/" + pc.ID, Scopes: pc.Scopes,
 				Algorithms: pc.Algorithms, EmailClaim: pc.EmailClaim, NameClaim: pc.NameClaim,
 				GroupsClaim: pc.GroupsClaim, UseUserinfo: pc.Userinfo, TrustedAudiences: pc.TrustedAudiences,
 				Claims: claims[pc.ID], Skew: skew, HTTPClient: client, Now: o.now,
@@ -147,6 +163,23 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 		}
 	}
 	return rt, nil
+}
+
+// clientRing is the key ring a private_key_jwt provider signs its client
+// assertions with.
+func clientRing(pc *config.Provider, o buildOptions) (*keys.Ring, error) {
+	alg := keys.Alg(pc.ClientKeyAlgorithm())
+	if o.clientKeys == nil {
+		return nil, fmt.Errorf("client_auth private_key_jwt needs a client key ring; set the gateway's keys_file")
+	}
+	r, err := o.clientKeys(alg)
+	if err != nil {
+		return nil, fmt.Errorf("client key ring: %w", err)
+	}
+	if r == nil || r.Alg() != alg {
+		return nil, fmt.Errorf("client key ring: no %s ring", alg)
+	}
+	return r, nil
 }
 
 func providerClient(pc *config.Provider, o buildOptions) (*http.Client, error) {

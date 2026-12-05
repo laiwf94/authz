@@ -84,6 +84,11 @@ The main image (the root `Dockerfile`) contains the same binary, so
   `WICKET_COOKIE_KEYS` and `WICKET_SIGNING_KEYS` into the new rings, so
   signed-in users stay signed in and upstreams keep the keys they cached.
   Without them the gateway behaves exactly as wicket did.
+  Two variables wicket did not have rotate the keys file's client rings,
+  which sign the `private_key_jwt` assertions of providers with
+  `client_auth: "private_key_jwt"` and are published at `/jwks/client`
+  (see docs/OPERATIONS.md): `WICKET_CLIENT_ROTATE_EVERY` (default 168h)
+  and `WICKET_CLIENT_OVERLAP` (default 1h).
 - **The endpoints, cookies and headers** are the same. That includes the
   `__Host-wicket` cookie, so signed-in users stay signed in across the
   upgrade, and sessions in an existing `WICKET_SESSION_FILE` are kept.

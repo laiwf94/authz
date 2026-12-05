@@ -64,6 +64,13 @@ type Settings struct {
 	// SigningOverlap is WICKET_SIGNING_OVERLAP: how long a retired signing
 	// key stays published.
 	SigningOverlap pcfg.Duration `json:"signing_overlap"`
+	// ClientRotateEvery is WICKET_CLIENT_ROTATE_EVERY: how long a key on
+	// the client rings, which sign the private_key_jwt assertions of
+	// providers, stays current; 0 never rotates it.
+	ClientRotateEvery pcfg.Duration `json:"client_rotate_every"`
+	// ClientOverlap is WICKET_CLIENT_OVERLAP: how long a retired client key
+	// stays published at /jwks/client.
+	ClientOverlap pcfg.Duration `json:"client_overlap"`
 	// TrustedProxies is WICKET_TRUSTED_PROXIES.
 	TrustedProxies []string `json:"trusted_proxies"`
 	// LoginRate is WICKET_LOGIN_RATE.
@@ -164,6 +171,7 @@ func defaultSettings(s *Settings) {
 	s.DrainTimeout = pcfg.Duration(httpserver.DefaultDrainTimeout)
 	s.CookieRotateEvery, s.CookieOverlap = pcfg.Duration(DefaultCookiePolicy.RotateEvery), pcfg.Duration(DefaultCookiePolicy.Overlap)
 	s.SigningRotateEvery, s.SigningOverlap = pcfg.Duration(DefaultSigningPolicy.RotateEvery), pcfg.Duration(DefaultSigningPolicy.Overlap)
+	s.ClientRotateEvery, s.ClientOverlap = pcfg.Duration(DefaultClientPolicy.RotateEvery), pcfg.Duration(DefaultClientPolicy.Overlap)
 }
 
 func (s *Settings) cookiePolicy() keys.Policy {
@@ -172,6 +180,10 @@ func (s *Settings) cookiePolicy() keys.Policy {
 
 func (s *Settings) signingPolicy() keys.Policy {
 	return keys.Policy{RotateEvery: time.Duration(s.SigningRotateEvery), Overlap: time.Duration(s.SigningOverlap)}
+}
+
+func (s *Settings) clientPolicy() keys.Policy {
+	return keys.Policy{RotateEvery: time.Duration(s.ClientRotateEvery), Overlap: time.Duration(s.ClientOverlap)}
 }
 
 func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
@@ -252,6 +264,9 @@ func checkKeys(s *Settings, c *pcfg.Checker) {
 	}
 	if err := s.signingPolicy().Check(); err != nil {
 		c.Errorf(c.Field("signing_overlap"), "%s", policyError(err))
+	}
+	if err := s.clientPolicy().Check(); err != nil {
+		c.Errorf(c.Field("client_overlap"), "%s", policyError(err))
 	}
 	if s.KeysFile == "" {
 		return

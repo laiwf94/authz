@@ -72,6 +72,14 @@ func redirectAllowed(c *Client, redirect string) bool {
 // and a client registered without a secret (a public client) by its
 // client_id alone.
 func (i *IdP) clientAuth(r *http.Request) (string, bool) {
+	if r.PostForm.Has("client_assertion") || r.PostForm.Has("client_assertion_type") {
+		if _, _, basic := r.BasicAuth(); basic || r.PostForm.Has("client_secret") {
+			return "", false // one method per request (RFC 6749 section 2.3)
+		}
+		id, err := i.assertionClient(r.Context(), r.PostForm.Get("client_id"),
+			r.PostForm.Get("client_assertion_type"), r.PostForm.Get("client_assertion"))
+		return id, err == nil
+	}
 	clientID, secret, basic := r.BasicAuth()
 	if basic {
 		clientID, _ = url.QueryUnescape(clientID)
@@ -80,7 +88,7 @@ func (i *IdP) clientAuth(r *http.Request) (string, bool) {
 		clientID, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
 	}
 	c := i.client(clientID)
-	if c == nil || subtle.ConstantTimeCompare([]byte(c.Secret), []byte(secret)) != 1 {
+	if c == nil || c.JWKSURI != "" || subtle.ConstantTimeCompare([]byte(c.Secret), []byte(secret)) != 1 {
 		return "", false
 	}
 	return clientID, true

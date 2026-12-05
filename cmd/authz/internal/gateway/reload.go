@@ -49,7 +49,7 @@ func Schema(getenv func(string) string) *pcfg.Schema {
 func sectionSettings(s *Settings) (settings, error) {
 	st := settings{addr: s.Addr, adminAddr: s.AdminAddr, adminToken: s.AdminToken.Value(), sessionFile: s.SessionFile,
 		auditLog: s.AuditLog, auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), signingKeys: slices.Clone(s.SigningKeys), loginRate: s.LoginRate}
-	st.keysFile, st.cookiePol, st.signingPol = s.KeysFile, s.cookiePolicy(), s.signingPolicy()
+	st.keysFile, st.cookiePol, st.signingPol, st.clientPol = s.KeysFile, s.cookiePolicy(), s.signingPolicy(), s.clientPolicy()
 	if s.KeysFile == "" || s.CookieKeys.IsSet() {
 		var err error
 		if st.cookieKeys, err = cookieKeys(s.CookieKeys.Value()); err != nil {
@@ -324,6 +324,9 @@ func restartOnly(a, b settings) []string {
 	}
 	if a.signingPol != b.signingPol {
 		out = append(out, "signing_rotation")
+	}
+	if a.clientPol != b.clientPol {
+		out = append(out, "client_rotation")
 	}
 	if !slices.Equal(a.trusted, b.trusted) {
 		out = append(out, "trusted_proxies")

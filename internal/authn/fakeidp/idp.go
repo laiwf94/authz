@@ -90,6 +90,10 @@ type Client struct {
 	// Scopes are the scopes a confidential client may ask for with the
 	// client credentials grant (service.go), acting for itself.
 	Scopes []string
+	// JWKSURI, when set, makes the client authenticate with
+	// private_key_jwt (clientauth.go): assertions signed by a key of the
+	// JWK Set published there. Its secret is then not accepted.
+	JWKSURI string
 }
 
 // ServiceProvider is a registered SAML service provider.
@@ -120,8 +124,8 @@ type Config struct {
 	Clients          []Client
 	ServiceProviders []ServiceProvider
 	Now              func() time.Time
-	// BackchannelClient sends back-channel logout requests; nil uses
-	// http.DefaultClient.
+	// BackchannelClient sends back-channel logout requests and fetches
+	// the JWK Sets of private_key_jwt clients; nil uses http.DefaultClient.
 	BackchannelClient *http.Client
 	// IgnoreMaxAge makes the IdP behave like one that keeps its own
 	// session and ignores max_age and ForceAuthn: every login reports the
@@ -172,6 +176,12 @@ type IdP struct {
 	// endpoint took, until the proof expires.
 	dpopJTIs map[string]time.Time
 
+	// private_key_jwt clients (clientauth.go).
+	clientKeys       map[string]*clientKeySet // by client id
+	clientKeyFetches int
+	assertionJTIs    map[string]time.Time // "client jti" until the assertion expires
+	assertions       int
+
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
 	ignoreACR    bool
@@ -201,6 +211,7 @@ func New(cfg Config) (*IdP, error) {
 	i := &IdP{cfg: cfg, rsaKey: rk, cert: cert, codes: map[string]*grant{}, tokens: map[string]*grant{},
 		refreshes: map[string]*grant{}, sessions: map[string]*grant{}, samlSessions: map[string]*samlSession{},
 		pendingLogout: map[string]string{}, logoutResults: map[string]string{}, firstLogin: map[string]time.Time{},
+		clientKeys: map[string]*clientKeySet{}, assertionJTIs: map[string]time.Time{},
 		ignoreMaxAge: cfg.IgnoreMaxAge, ignoreACR: cfg.IgnoreACR}
 	i.mux = http.NewServeMux()
 	i.mux.HandleFunc("GET /.well-known/openid-configuration", i.discovery)

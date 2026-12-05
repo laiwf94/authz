@@ -29,6 +29,9 @@
 //	WICKET_COOKIE_OVERLAP   how long its retired keys open cookies (default 48h)
 //	WICKET_SIGNING_ROTATE_EVERY rotation period of the upstream ring (default 24h; 0s never)
 //	WICKET_SIGNING_OVERLAP  how long its retired keys stay published (default 24h)
+//	WICKET_CLIENT_ROTATE_EVERY rotation period of the client rings that sign private_key_jwt
+//	                        assertions to providers (default 168h; 0s never)
+//	WICKET_CLIENT_OVERLAP   how long their retired keys stay published (default 1h)
 //	WICKET_TRUSTED_PROXIES  CIDRs whose X-Forwarded-For is believed (default loopback)
 //	WICKET_LOGIN_RATE       login requests per minute per client address (default 30)
 //	WICKET_LOG_LEVEL        debug, info, warn or error (default info)
@@ -139,6 +142,10 @@ else comes from the environment:
   WICKET_COOKIE_OVERLAP   how long a retired cookie key keeps opening cookies (default 48h)
   WICKET_SIGNING_ROTATE_EVERY  how long a signing key stays current (default 24h; 0s never)
   WICKET_SIGNING_OVERLAP  how long a retired signing key stays published (default 24h)
+  WICKET_CLIENT_ROTATE_EVERY  how long a key of the keys file's client rings, which sign the
+                          private_key_jwt assertions of providers and are published at
+                          /jwks/client, stays current (default 168h; 0s never)
+  WICKET_CLIENT_OVERLAP   how long a retired client key stays published (default 1h)
   WICKET_TRUSTED_PROXIES  CIDRs whose X-Forwarded-For is believed (default loopback)
   WICKET_LOGIN_RATE       login requests per minute per client address (default 30)
   WICKET_LOG_LEVEL        debug, info, warn or error (default info)
@@ -265,6 +272,7 @@ type settings struct {
 	keysFile    string      // WICKET_KEYS_FILE: cookies and upstream tokens on its rings
 	cookiePol   keys.Policy // WICKET_COOKIE_ROTATE_EVERY and _OVERLAP
 	signingPol  keys.Policy // WICKET_SIGNING_ROTATE_EVERY and _OVERLAP
+	clientPol   keys.Policy // WICKET_CLIENT_ROTATE_EVERY and _OVERLAP
 	trusted     []netip.Prefix
 	loginRate   int
 	logLevel    slog.Level
@@ -272,7 +280,8 @@ type settings struct {
 }
 
 func loadSettings(getenv func(string) string) (settings, error) {
-	s := settings{addr: ":4180", adminAddr: "127.0.0.1:4181", cookiePol: DefaultCookiePolicy, signingPol: DefaultSigningPolicy}
+	s := settings{addr: ":4180", adminAddr: "127.0.0.1:4181", cookiePol: DefaultCookiePolicy, signingPol: DefaultSigningPolicy,
+		clientPol: DefaultClientPolicy}
 	if s.configPath = getenv("WICKET_CONFIG"); s.configPath == "" {
 		return s, errors.New("WICKET_CONFIG is required")
 	}
@@ -309,6 +318,7 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	}{
 		{"WICKET_COOKIE_ROTATE_EVERY", "WICKET_COOKIE_OVERLAP", &s.cookiePol},
 		{"WICKET_SIGNING_ROTATE_EVERY", "WICKET_SIGNING_OVERLAP", &s.signingPol},
+		{"WICKET_CLIENT_ROTATE_EVERY", "WICKET_CLIENT_OVERLAP", &s.clientPol},
 	} {
 		for name, d := range map[string]*time.Duration{p.every: &p.pol.RotateEvery, p.overlap: &p.pol.Overlap} {
 			if v := getenv(name); v != "" {
@@ -492,11 +502,14 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		upstream *keys.Ring
 		fk       *fileKeys
 	)
+	// Client rings sign the private_key_jwt assertions of providers; they
+	// live in the keys file, so without one such providers are refused.
+	var clientKeys func(keys.Alg) (*keys.Ring, error)
 	if st.keysFile != "" {
 		if fk, err = openFileKeys(h, st, clk, log); err != nil {
 			return err
 		}
-		cookies, upstream = fk.cookies, fk.upstream
+		cookies, upstream, clientKeys = fk.cookies, fk.upstream, fk.clientRing
 	} else {
 		if upstream, err = configuredUpstream(st, clk(), log, watcher != nil); err != nil {
 			return err
@@ -562,7 +575,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			}
 			return load()
 		},
-		Sessions: sessions, Keys: cookies, Upstream: upstream, Logger: log, Metrics: h.Registry(),
+		Sessions: sessions, Keys: cookies, Upstream: upstream, ClientKeys: clientKeys, Logger: log, Metrics: h.Registry(),
 		AdminToken: st.adminToken, TrustedProxies: st.trusted, LoginRate: st.loginRate, Now: now,
 		Audit: auditLog, Engine: h.Engine,
 	})
@@ -584,7 +597,8 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		defer func() { stopKeys(); <-stopped }()
 		log.Info("cookies and upstream tokens on key rings", "keys_file", st.keysFile,
 			"cookie_rotate_every", st.cookiePol.RotateEvery.String(), "cookie_overlap", st.cookiePol.Overlap.String(),
-			"signing_rotate_every", st.signingPol.RotateEvery.String(), "signing_overlap", st.signingPol.Overlap.String())
+			"signing_rotate_every", st.signingPol.RotateEvery.String(), "signing_overlap", st.signingPol.Overlap.String(),
+			"client_rotate_every", st.clientPol.RotateEvery.String(), "client_overlap", st.clientPol.Overlap.String())
 	}
 	// Sessions at providers with revalidate set are confirmed with their
 	// refresh tokens on a schedule, beside the serving loop.

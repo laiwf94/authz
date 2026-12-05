@@ -103,21 +103,28 @@ type Provider struct {
 	DisplayName string `json:"display_name"`
 
 	// OpenID Connect.
-	Issuer                string     `json:"issuer"`
-	ClientID              string     `json:"client_id"`
-	ClientSecretEnv       string     `json:"client_secret_env"`
-	ClientSecretFile      string     `json:"client_secret_file"`
-	ClientAuth            string     `json:"client_auth"`
-	Scopes                []string   `json:"scopes"`
-	Algorithms            []string   `json:"algorithms"`
-	EmailClaim            string     `json:"email_claim"`
-	NameClaim             string     `json:"name_claim"`
-	GroupsClaim           string     `json:"groups_claim"`
-	Userinfo              bool       `json:"userinfo"`
-	TrustedAudiences      []string   `json:"trusted_audiences"`
-	CAFile                string     `json:"ca_file"`
-	PostLogoutRedirectURL string     `json:"post_logout_redirect_url"`
-	Revalidate            Revalidate `json:"revalidate"`
+	Issuer           string `json:"issuer"`
+	ClientID         string `json:"client_id"`
+	ClientSecretEnv  string `json:"client_secret_env"`
+	ClientSecretFile string `json:"client_secret_file"`
+	ClientAuth       string `json:"client_auth"`
+	// ClientKeyAlg is the algorithm of the client key ring that signs the
+	// assertions of client_auth "private_key_jwt": ES256 (the default),
+	// RS256 or EdDSA. Providers sharing an algorithm share a ring.
+	ClientKeyAlg string `json:"client_key_alg"`
+	// ClientAssertionAudience is the aud of those assertions:
+	// "token_endpoint" (the default) or "issuer".
+	ClientAssertionAudience string     `json:"client_assertion_audience"`
+	Scopes                  []string   `json:"scopes"`
+	Algorithms              []string   `json:"algorithms"`
+	EmailClaim              string     `json:"email_claim"`
+	NameClaim               string     `json:"name_claim"`
+	GroupsClaim             string     `json:"groups_claim"`
+	Userinfo                bool       `json:"userinfo"`
+	TrustedAudiences        []string   `json:"trusted_audiences"`
+	CAFile                  string     `json:"ca_file"`
+	PostLogoutRedirectURL   string     `json:"post_logout_redirect_url"`
+	Revalidate              Revalidate `json:"revalidate"`
 	// Introspection says how the provider is asked about opaque access
 	// tokens, for apps whose bearer.introspect names it.
 	Introspection Introspection `json:"introspection"`
@@ -893,6 +900,14 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 		}
 	}
 	secretSet := p.ClientSecretEnv != "" || p.ClientSecretFile != ""
+	if p.ClientAuth != "private_key_jwt" {
+		if p.ClientKeyAlg != "" {
+			pc.Errorf(path+".client_key_alg", "only used with client_auth \"private_key_jwt\"")
+		}
+		if p.ClientAssertionAudience != "" {
+			pc.Errorf(path+".client_assertion_audience", "only used with client_auth \"private_key_jwt\"")
+		}
+	}
 	switch p.ClientAuth {
 	case "", "client_secret_basic", "client_secret_post":
 		if !secretSet {
@@ -902,8 +917,22 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 		if secretSet {
 			pc.Warnf(path+".client_auth", "the client secret is never sent with client_auth \"none\"")
 		}
+	case "private_key_jwt":
+		if secretSet {
+			pc.Errorf(path+".client_auth", "a client secret is never sent with client_auth \"private_key_jwt\"; remove client_secret_env and client_secret_file")
+		}
+		switch p.ClientKeyAlg {
+		case "", "ES256", "RS256", "EdDSA":
+		default:
+			pc.Errorf(path+".client_key_alg", "%q is not one of ES256, RS256, EdDSA", p.ClientKeyAlg)
+		}
+		switch p.ClientAssertionAudience {
+		case "", "token_endpoint", "issuer":
+		default:
+			pc.Errorf(path+".client_assertion_audience", "%q is not one of token_endpoint, issuer", p.ClientAssertionAudience)
+		}
 	default:
-		pc.Errorf(path+".client_auth", "%q is not one of client_secret_basic, client_secret_post, none", p.ClientAuth)
+		pc.Errorf(path+".client_auth", "%q is not one of client_secret_basic, client_secret_post, private_key_jwt, none", p.ClientAuth)
 	}
 	if len(p.Scopes) > 0 {
 		hasOpenID := false
@@ -932,7 +961,7 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 func (p *Provider) validateSAML(path string, pc *Result) {
 	for name, set := range map[string]bool{"issuer": p.Issuer != "", "client_id": p.ClientID != "",
 		"client_secret_env": p.ClientSecretEnv != "", "client_secret_file": p.ClientSecretFile != "",
-		"client_auth": p.ClientAuth != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,
+		"client_auth": p.ClientAuth != "", "client_key_alg": p.ClientKeyAlg != "", "client_assertion_audience": p.ClientAssertionAudience != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,
 		"email_claim": p.EmailClaim != "", "name_claim": p.NameClaim != "", "groups_claim": p.GroupsClaim != "",
 		"userinfo": p.Userinfo, "trusted_audiences": len(p.TrustedAudiences) > 0,
 		"post_logout_redirect_url": p.PostLogoutRedirectURL != "", "revalidate": p.Revalidate != (Revalidate{}),
@@ -989,4 +1018,14 @@ func (r *Revalidate) validate(path string, absolute time.Duration, pc *Result) {
 	default:
 		pc.Errorf(path+".on_failure", "%q is not %q or %q", r.OnFailure, RevalidateEnd, RevalidateGrace)
 	}
+}
+
+// ClientKeyAlgorithm is the algorithm of the client key ring a
+// private_key_jwt provider signs its assertions with: client_key_alg, or
+// ES256.
+func (p *Provider) ClientKeyAlgorithm() string {
+	if p.ClientKeyAlg == "" {
+		return "ES256"
+	}
+	return p.ClientKeyAlg
 }

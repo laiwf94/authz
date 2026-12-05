@@ -1028,6 +1028,22 @@ file, the same `keys.File` `authz serve` keeps its consistency ring in:
   after a rotation it has not heard of yet, so a token is never signed by a
   key the published set lacks. A rotation period under the JWKS cache
   lifetime (5 minutes) is warned about.
+- Providers with `client_auth` `private_key_jwt` (week 6, #88) sign their
+  client assertions (RFC 7523: iss and sub the client id, aud the token
+  endpoint or, with `client_assertion_audience` `issuer`, the issuer, a
+  fresh jti, one minute of validity) from a `client-es256`,
+  `client-rs256` or `client-eddsa` ring, one per `client_key_alg`. A ring
+  is added through `Server.Options.ClientKeys` the first time a loaded
+  configuration needs it, so a gateway with no such provider writes no
+  client keys; `/jwks/client` publishes the rings the running
+  configuration uses, read at request time, so it follows rotations
+  without a refresh (`WICKET_CLIENT_ROTATE_EVERY`, default 168h, and
+  `WICKET_CLIENT_OVERLAP`, default 1h). A provider whose discovery
+  document lists `token_endpoint_auth_methods_supported` without
+  `private_key_jwt`, or `token_endpoint_auth_signing_alg_values_supported`
+  without the ring's algorithm, fails discovery. Without a keys file the
+  provider is refused, since a key made per process would change at every
+  restart.
 - A ring the file lacks is created from `cookie_keys` or `signing_keys`
   when they are set (`keys.Spec.Seed`): the first key stays current and the
   others are retired for the overlap, so the first start with a keys file

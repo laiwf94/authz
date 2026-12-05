@@ -45,6 +45,7 @@ and set how often each ring rotates and how long a retired key verifies:
 | `session`     | `cookie_rotate_every`, `WICKET_COOKIE_ROTATE_EVERY` (24h)  | `cookie_overlap`, `WICKET_COOKIE_OVERLAP` (48h) |
 | `upstream`    | `signing_rotate_every`, `WICKET_SIGNING_ROTATE_EVERY` (24h) | `signing_overlap`, `WICKET_SIGNING_OVERLAP` (24h) |
 | `agent`       | `signing_rotate_every`, `TOOLGATE_SIGNING_ROTATE_EVERY` (24h) | `signing_overlap`, `TOOLGATE_SIGNING_OVERLAP` (24h) |
+| `client-es256`, `client-rs256`, `client-eddsa` | `client_rotate_every`, `WICKET_CLIENT_ROTATE_EVERY` (168h) | `client_overlap`, `WICKET_CLIENT_OVERLAP` (1h) |
 
 A period of `0s` never rotates. The shortest period is 1s, and a ring that
 rotates must have an overlap. Choose the overlap from the longest-lived
@@ -62,6 +63,18 @@ credential the ring protects:
   5-minute JWKS cache and an overlap under the token lifetime.
 - `agent`: at least the longest agent token lifetime in the agents config's
   tokens section. `authz check` warns when it is shorter.
+- `client-*`: the gateway's keys for `private_key_jwt` client
+  authentication towards providers. A ring is added the first time the
+  gateway configuration has a provider with `client_auth:
+  "private_key_jwt"` signing with its algorithm (`client_key_alg`: ES256,
+  the default, RS256 or EdDSA), and its keys are published at
+  `/jwks/client`; register that URL as the client's JWKS URL at the
+  provider. Assertions live one minute, so any overlap covers them; what
+  matters is that the provider refetches `/jwks/client` at least once a
+  rotation period, because the next key is published a whole period
+  before it signs. A provider that takes uploaded keys instead of a URL
+  needs a period of `0s` and a new upload before each manual rotation.
+  Without a keys file a `private_key_jwt` provider is refused.
 
 ### Moving to a key ring file
 

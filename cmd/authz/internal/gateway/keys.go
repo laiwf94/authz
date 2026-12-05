@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/cmd/authz/internal/part"
+	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/server"
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/seal"
@@ -27,6 +28,13 @@ var DefaultCookiePolicy = keys.Policy{RotateEvery: 24 * time.Hour, Overlap: 48 *
 // JWKS (5 minutes).
 var DefaultSigningPolicy = keys.Policy{RotateEvery: 24 * time.Hour, Overlap: 24 * time.Hour}
 
+// DefaultClientPolicy is how the client rings of a keys_file rotate unless
+// client_rotate_every and client_overlap say otherwise: a new key every
+// week, published a week before it signs, so a provider that refetches
+// /jwks/client weekly always has it; a retired key stays an hour, far
+// longer than an assertion lives (oidc.AssertionLifetime).
+var DefaultClientPolicy = keys.Policy{RotateEvery: 7 * 24 * time.Hour, Overlap: time.Hour}
+
 // jwksMaxAge is the Cache-Control max-age of /.well-known/jwks.json. A ring
 // that rotates faster may sign with a key an upstream's cached set lacks.
 const jwksMaxAge = 5 * time.Minute
@@ -37,6 +45,14 @@ func cookieSpec(p keys.Policy) keys.Spec {
 
 func signingSpec(p keys.Policy) keys.Spec {
 	return keys.Spec{Name: keys.RingUpstream, Alg: keys.ES256, Policy: p}
+}
+
+// clientRingName is the ring of a keys_file whose alg keys sign client
+// assertions: client-es256, client-rs256 or client-eddsa.
+func clientRingName(alg keys.Alg) string { return "client-" + strings.ToLower(string(alg)) }
+
+func clientSpec(alg keys.Alg, p keys.Policy) keys.Spec {
+	return keys.Spec{Name: clientRingName(alg), Alg: alg, Policy: p}
 }
 
 // signingKeys reads the signing_keys PEM files, first one signing.
@@ -84,9 +100,24 @@ func configuredUpstream(st settings, now time.Time, log *slog.Logger, fromFile b
 
 // fileKeys is the gateway's keys on the rings of a keys_file.
 type fileKeys struct {
-	file     *keys.File
-	cookies  *seal.Keyring
-	upstream *keys.Ring
+	file      *keys.File
+	cookies   *seal.Keyring
+	upstream  *keys.Ring
+	clientPol keys.Policy
+}
+
+// clientRing is the client ring for alg, added to the keys file the first
+// time a configuration has a private_key_jwt provider signing with alg.
+// Once added it rotates with the others.
+func (fk *fileKeys) clientRing(alg keys.Alg) (*keys.Ring, error) {
+	if !slices.Contains(oidc.ClientKeyAlgs, alg) {
+		return nil, fmt.Errorf("client assertions are not signed with %s", alg)
+	}
+	rings, err := fk.file.Ensure(clientSpec(alg, fk.clientPol))
+	if err != nil {
+		return nil, err
+	}
+	return rings[0], nil
 }
 
 // openFileKeys puts session cookies on the session ring and upstream
@@ -129,7 +160,7 @@ func openFileKeys(h part.Host, st settings, now func() time.Time, log *slog.Logg
 	if err != nil {
 		return nil, err
 	}
-	return &fileKeys{file: kf, cookies: cookies, upstream: rings[1]}, nil
+	return &fileKeys{file: kf, cookies: cookies, upstream: rings[1], clientPol: st.clientPol}, nil
 }
 
 // start rotates the rings until ctx ends, refreshing the server's
@@ -151,6 +182,12 @@ func (fk *fileKeys) start(ctx context.Context, srv *server.Server, path string, 
 				log.Info("key ring rotated", "keys_file", path, "ring", name, "signing_kid", fk.upstream.Current().ID())
 			case keys.RingSession:
 				log.Info("key ring rotated", "keys_file", path, "ring", name)
+			default:
+				for _, alg := range oidc.ClientKeyAlgs {
+					if name == clientRingName(alg) {
+						log.Info("key ring rotated", "keys_file", path, "ring", name)
+					}
+				}
 			}
 		}
 	})
