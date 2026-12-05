@@ -420,8 +420,12 @@ It checks `openfga-model.json` against the pinned CLI's
 three products on fresh volumes, loads the dataset into each, loads part of
 it again, and cross-checks. Last it runs `authzbench` against each
 product's own API: check 40, bulk check 20, lookup 20 and write 20 at
-`BENCH_RATE` (20 a second) for `BENCH_DURATION` (10 s), which must keep up
-with no error at all (the result files are left in the work directory
+`BENCH_RATE` (20 a second at 10k and 100k, 4 a second at any other size)
+for `BENCH_DURATION` (10 s), which must keep up with no error at all. The
+lower rate is for authz's lookups, which check candidates one by one until
+the reverse index of week 11 (#104): about 450 ms of CPU each at 1m, so at
+20 a second the lookups take nearly both CPUs and the checks queue behind
+them past the 5 s request deadline (the result files are left in the work directory
 with `KEEP=1`). That is a proof that every operation of the benchmark
 works on every product, not a measurement. Its runs on a 4 vCPU container, with authz
 running on the host (`AUTHZ_URL`) and SpiceDB, OpenFGA and their databases

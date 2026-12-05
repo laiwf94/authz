@@ -89,12 +89,23 @@ echo "== authzbench against each: check, bulk check, lookup, write"
 # every operation of the benchmark, through its own API, without an error.
 # The rate is one every product keeps up with on 2 CPUs: SpiceDB's
 # lookups take about 170 ms each at 100k, and at 100/s it falls behind.
+# That is 20/s at 10k and 100k, and 4/s at any other size: authz's lookups check candidates one by one until
+# the reverse index of week 11 (#104), about 450 ms of CPU each at 1m, so
+# 20/s (four lookups a second) needs nearly both CPUs and its checks queue
+# behind them past the 5 s request deadline. BENCH_RATE overrides both.
+rate=${BENCH_RATE:-}
+if [[ -z $rate ]]; then
+  case $SIZE in
+    10k|100k) rate=20 ;;
+    *) rate=4 ;;
+  esac
+fi
 go build -o "$WORK/authzbench" "$REPO/bench/cmd/authzbench"
 keyspace=$("$data" manifest -size "$SIZE" | jq -r '.authzbench_flags | join(" ")')
 bench() { # TARGET URL [FLAGS...]
   # shellcheck disable=SC2086
   "$WORK/authzbench" -target "$1" -api "$2" "${@:3}" $keyspace -zipf 1.1 \
-    -mix check=40,bulk_check=20,lookup=20,write=20 -rate "${BENCH_RATE:-20}" \
+    -mix check=40,bulk_check=20,lookup=20,write=20 -rate "$rate" \
     -warmup 2s -duration "${BENCH_DURATION:-10s}" -workers 16 -max-error-rate 0 \
     -label "$1-$SIZE" -out "$WORK/bench-$1.json"
 }
