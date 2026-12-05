@@ -7,7 +7,15 @@
 # it. bench/README.md, "The regression gate", says how.
 #
 # Run by hand with `baseline` set, it measures main 20 times on this runner
-# class instead and uploads a new thresholds.json to commit.
+# class instead and uploads a new thresholds.json to commit. A push to main
+# does the same when the committed baseline was recorded on another runner
+# class (its runner label is not github-ubuntu-latest), so the bands come
+# from the runners that apply them without anyone dispatching the workflow.
+#
+# The demo job shows the gate doing its job: bench/gate/demo.sh compares a
+# tree with itself, which must pass, and with a copy whose check engine is
+# deliberately slowed, which must fail. It runs when the gate, its
+# thresholds, the check engine or this workflow change.
 name: bench
 
 on:
@@ -59,19 +67,71 @@ jobs:
           if-no-files-found: ignore
 
   baseline:
-    if: github.event_name == 'workflow_dispatch' && inputs.baseline
+    if: (github.event_name == 'workflow_dispatch' && inputs.baseline) || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Needed
+        id: needed
+        run: |
+          label=$(jq -r '.recorded.runner.label // ""' bench/thresholds.json)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$label" = github-ubuntu-latest ]; then
+            echo "the committed baseline was recorded on github-ubuntu-latest: nothing to record"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "recording a baseline (committed one: ${label:-none})"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-go@v5
+        if: steps.needed.outputs.run == 'true'
         with:
           go-version-file: go.mod
       - name: Baseline
+        if: steps.needed.outputs.run == 'true'
         run: |
           go run ./bench/cmd/authzgate baseline -label github-ubuntu-latest -o "$RUNNER_TEMP/thresholds.json"
           cat "$RUNNER_TEMP/thresholds.json"
       - uses: actions/upload-artifact@v4
+        if: steps.needed.outputs.run == 'true'
         with:
           name: thresholds
           path: ${{ runner.temp }}/thresholds.json
+
+  demo:
+    if: github.event_name != 'workflow_dispatch' || !inputs.baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changed
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] \
+            || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD^)
+          fi
+          if git diff --name-only "$BASE" HEAD -- bench/gate bench/cmd/authzgate bench/thresholds.json \
+            internal/authz/check .github/workflows/bench.yml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "the gate, its thresholds and the check engine are unchanged"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-go@v5
+        if: steps.changed.outputs.run == 'true'
+        with:
+          go-version-file: go.mod
+      - name: Gate demonstration
+        if: steps.changed.outputs.run == 'true'
+        run: OUT="$RUNNER_TEMP/demo" ./bench/gate/demo.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.changed.outputs.run == 'true'
+        with:
+          name: gate-demo
+          path: ${{ runner.temp }}/demo
+          if-no-files-found: ignore

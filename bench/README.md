@@ -334,7 +334,10 @@ same limit as a cheap floor on every job.
 **Recording a baseline.** Run the bench workflow by hand with `baseline`
 set: it measures main 20 times on `ubuntu-latest` and uploads the new
 `thresholds.json` as an artifact (and prints it), to be committed with the
-reason. Locally, `go run ./bench/cmd/authzgate baseline` rewrites
+reason. A push to main records one the same way whenever the committed
+baseline's runner label is not `github-ubuntu-latest`, so a baseline
+measured anywhere else is replaced by the runners' own on the next push,
+once its artifact is committed. Locally, `go run ./bench/cmd/authzgate baseline` rewrites
 `bench/thresholds.json` from the working tree, and `authzgate check`
 measures a tree against the stored runs, which is only meaningful on the
 baseline's own runner class: it refuses another CPU model or count unless
@@ -342,6 +345,26 @@ given `-any-runner`.
 
 The exit status is 0 when no metric fails, 1 when one does, and 2 when a
 tree does not build or a run cannot be made.
+
+**The gate, shown failing.** `bench/gate/demo.sh` copies the tree three
+times and slows one copy's check engine on purpose: every node a check
+visits spins through `SPIN` (1,000) multiply-adds first, which allocates
+nothing. Over the gate's fifteen `check/` numbers at 8 rounds a side, it
+requires the unchanged copy against the base to pass (an A/A run), and the
+slowed copy to fail with `check/raw`, `check/engine` and
+`check/engine/token` ns/op as regressions and no B/op or allocs/op
+failing. The bench workflow's `demo` job runs it when the gate, its
+thresholds, the check engine or the workflow change. On the dev container
+(4 vCPUs) it took a minute:
+
+| SPIN | A/A | check/raw | check/engine | check/engine/token | deep-folders-10 | cached |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 500 | pass (largest move +4.7%) | +31.4% | +28.6% | +27.5% | +24.4% | +25.0% |
+| 1000 (default) | pass (largest move +3.3%) | +40.3% | +40.1% | +28.2% | +49.6% | +41.7% |
+| 1500 | pass | +69.3% | +57.9% | +61.8% | +61.4% | +90.3% |
+
+Each slowed number was a regression, at p 0.00047 (0.00097 for cached at
+500), and every B/op and allocs/op passed.
 
 ## The report
 
