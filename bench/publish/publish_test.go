@@ -559,6 +559,19 @@ func TestRunCA(t *testing.T) {
 	if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Errorf("an untrusted certificate: %v", err)
 	}
+	// Before a setup step has made the CA, a plain http wait does not read
+	// it, as the registry's wait in a clean clone does not; an https wait
+	// still fails on it.
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer plain.Close()
+	p = &Publisher{Plan: &Plan{CA: filepath.Join(dir, "not-yet.pem")}, WaitFor: 5 * time.Second}
+	if err := p.wait(context.Background(), plain.URL); err != nil {
+		t.Errorf("an http wait before the CA exists: %v", err)
+	}
+	if err := p.wait(context.Background(), srv.URL); err == nil || !strings.Contains(err.Error(), "the plan's CA") {
+		t.Errorf("an https wait before the CA exists: %v", err)
+	}
+
 	// A CA file that holds no certificate fails the wait.
 	plan.CA = filepath.Join(dir, "none.pem")
 	if err := newPublisher(t, plan, &fake{t: t}).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "the plan's CA") {

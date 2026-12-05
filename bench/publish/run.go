@@ -347,15 +347,17 @@ func (p *Publisher) capture(ctx context.Context, what, name string, c Cmd, vars 
 	return nil
 }
 
-// client is the HTTP client the waits use: p.HTTP, or one that checks
-// https URLs against the plan's CA, when it has one, instead of the
-// system's. The CA is read at each wait, as a setup step makes it.
-func (p *Publisher) client() (*http.Client, error) {
+// client is the HTTP client a wait for url uses: p.HTTP, or one that
+// checks an https url against the plan's CA, when it has one, instead of
+// the system's. The CA is read at each https wait, as a setup step makes
+// it: from a clean clone it does not exist until verify-identity.sh has
+// run, so a plain http wait before then (the registry's) must not need it.
+func (p *Publisher) client(url string) (*http.Client, error) {
 	if p.HTTP != nil {
 		return p.HTTP, nil
 	}
 	c := &http.Client{Timeout: 2 * time.Second}
-	if p.Plan == nil || p.Plan.CA == "" {
+	if p.Plan == nil || p.Plan.CA == "" || !strings.HasPrefix(strings.ToLower(url), "https://") {
 		return c, nil
 	}
 	pool, err := collect.CertPool(p.Plan.CA)
@@ -370,7 +372,7 @@ func (p *Publisher) client() (*http.Client, error) {
 
 // wait polls url until it answers 200 or WaitFor passes.
 func (p *Publisher) wait(ctx context.Context, url string) error {
-	client, err := p.client()
+	client, err := p.client(url)
 	if err != nil {
 		return err
 	}
