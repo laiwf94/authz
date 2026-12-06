@@ -141,7 +141,8 @@ func (c *checker) oidc(ctx context.Context, client *http.Client) {
 	}
 	op, err := oidc.New(oidc.Config{
 		ID: c.p.ID, Issuer: c.p.Issuer, ClientID: c.p.ClientID, ClientSecret: c.p.ClientSecret,
-		ClientAuth: c.p.ClientAuth, ClientKeys: ring, AssertionAudience: c.p.ClientAssertionAudience, RedirectURL: c.cfg.PublicURL + "/callback/" + c.p.ID, Scopes: c.p.Scopes,
+		ClientAuth: c.p.ClientAuth, ClientKeys: ring, AssertionAudience: c.p.ClientAssertionAudience,
+		PAR: c.p.PAR, PARFallback: c.p.PARFallback, RedirectURL: c.cfg.PublicURL + "/callback/" + c.p.ID, Scopes: c.p.Scopes,
 		Algorithms: c.p.Algorithms, UseUserinfo: c.p.Userinfo, HTTPClient: client, Now: c.o.Now,
 	})
 	if err != nil {

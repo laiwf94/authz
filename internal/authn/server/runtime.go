@@ -110,7 +110,8 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 			}
 			p.oidc, err = oidc.New(oidc.Config{
 				ID: pc.ID, Issuer: pc.Issuer, ClientID: pc.ClientID, ClientSecret: pc.ClientSecret,
-				ClientAuth: pc.ClientAuth, ClientKeys: ring, AssertionAudience: pc.ClientAssertionAudience, RedirectURL: cfg.PublicURL + "/callback/" + pc.ID, Scopes: pc.Scopes,
+				ClientAuth: pc.ClientAuth, ClientKeys: ring, AssertionAudience: pc.ClientAssertionAudience,
+				PAR: pc.PAR, PARFallback: pc.PARFallback, RedirectURL: cfg.PublicURL + "/callback/" + pc.ID, Scopes: pc.Scopes,
 				Algorithms: pc.Algorithms, EmailClaim: pc.EmailClaim, NameClaim: pc.NameClaim,
 				GroupsClaim: pc.GroupsClaim, UseUserinfo: pc.Userinfo, TrustedAudiences: pc.TrustedAudiences,
 				Claims: claims[pc.ID], Skew: skew, HTTPClient: client, Now: o.now,

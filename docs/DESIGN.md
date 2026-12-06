@@ -1063,6 +1063,25 @@ file, the same `keys.File` `authz serve` keeps its consistency ring in:
   without the ring's algorithm, fails discovery. Without a keys file the
   provider is refused, since a key made per process would change at every
   restart.
+- Pushed authorization requests (RFC 9126, week 6, #88): a login posts its
+  whole authorization request (response type, redirect URI, scope, state,
+  nonce, the PKCE challenge, max_age and acr_values) to the provider's
+  `pushed_authorization_request_endpoint` with the provider's client
+  authentication, and the browser is sent to the authorization endpoint
+  with only `client_id` and the `request_uri` of the answer, which must be
+  1-1024 printable ASCII characters with a positive `expires_in`. The
+  provider's `par` setting chooses when: `auto` (the default) pushes when
+  the discovery document says `require_pushed_authorization_requests`,
+  `always` pushes every login (for a provider that requires PAR of this
+  client alone, which discovery can't show), `never` pushes none. Discovery
+  fails, with the reason, for a provider that requires PAR without an
+  endpoint, one that requires it of a gateway set to `never`, a gateway set
+  to `always` against a provider without the endpoint, and an endpoint that
+  is not https. `par_fallback` is the rule for a push that gets no answer
+  (unreachable, 429 or 5xx): `refuse` (the default) fails the login with
+  `par_failed` (502), `redirect` sends the request through the browser and
+  logs a warning, unless the provider requires PAR. A refusal (400, 401) or
+  a client assertion that can't be made never falls back.
 - A ring the file lacks is created from `cookie_keys` or `signing_keys`
   when they are set (`keys.Spec.Seed`): the first key stays current and the
   others are retired for the overlap, so the first start with a keys file

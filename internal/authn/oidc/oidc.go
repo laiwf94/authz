@@ -58,14 +58,19 @@ type Config struct {
 	// AssertionAudience is the aud of a client assertion: token_endpoint
 	// (the default) or issuer.
 	AssertionAudience string
-	RedirectURL       string
-	Scopes            []string
-	Algorithms        []string
-	EmailClaim        string
-	NameClaim         string
-	GroupsClaim       string
-	UseUserinfo       bool
-	TrustedAudiences  []string
+	// PAR says when an authorization request is pushed (RFC 9126, par.go):
+	// auto (the default), always or never. PARFallback says what a login
+	// does when a push gets no answer: refuse (the default) or redirect.
+	PAR              string
+	PARFallback      string
+	RedirectURL      string
+	Scopes           []string
+	Algorithms       []string
+	EmailClaim       string
+	NameClaim        string
+	GroupsClaim      string
+	UseUserinfo      bool
+	TrustedAudiences []string
 	// Claims names the claims a login keeps in Identity.Claims, for the
 	// claim conditions of the apps that accept this provider
 	// (policy.Policy.ClaimNames). Others are not kept.
@@ -95,6 +100,11 @@ type Metadata struct {
 	// token endpoint accepts (RFC 8414 section 2).
 	TokenEndpointAuthMethods     []string `json:"token_endpoint_auth_methods_supported"`
 	TokenEndpointAuthSigningAlgs []string `json:"token_endpoint_auth_signing_alg_values_supported"`
+	// PAREndpoint and RequirePAR are RFC 9126 section 5's
+	// pushed_authorization_request_endpoint and
+	// require_pushed_authorization_requests.
+	PAREndpoint string `json:"pushed_authorization_request_endpoint"`
+	RequirePAR  bool   `json:"require_pushed_authorization_requests"`
 }
 
 // Provider talks to one OpenID provider. It is safe for concurrent use.
@@ -132,6 +142,9 @@ func New(cfg Config) (*Provider, error) {
 	}
 	if cfg.ClientAuth != PrivateKeyJWT && cfg.AssertionAudience != "" {
 		return nil, fmt.Errorf("an assertion audience is only used with private_key_jwt, not %s", cfg.ClientAuth)
+	}
+	if err := checkPAR(&cfg); err != nil {
+		return nil, err
 	}
 	if (cfg.ClientAuth == ClientSecretBasic || cfg.ClientAuth == ClientSecretPost) && cfg.ClientSecret == "" {
 		return nil, fmt.Errorf("a client secret is required for %s", cfg.ClientAuth)
@@ -264,6 +277,9 @@ func (p *Provider) fetchMetadata(ctx context.Context) (*Metadata, error) {
 	if err := checkClientAuthMetadata(&p.cfg, &m); err != nil {
 		return nil, fail(ReasonDiscovery, "%v", err)
 	}
+	if err := checkPARMetadata(&p.cfg, &m); err != nil {
+		return nil, fail(ReasonDiscovery, "%v", err)
+	}
 	if p.cfg.UseUserinfo && m.UserinfoEndpoint == "" {
 		return nil, fail(ReasonDiscovery, "userinfo is enabled but the provider has no userinfo_endpoint")
 	}
@@ -309,33 +325,15 @@ type AuthOptions struct {
 	ACRValues []string
 }
 
-// AuthURLWith is AuthURL with max_age and acr_values.
+// AuthURLWith is AuthURL with max_age and acr_values. It is
+// AuthorizationRequest's URL: a pushed request when the provider requires
+// one or Config.PAR says so.
 func (p *Provider) AuthURLWith(ctx context.Context, state, nonce, verifier string, o AuthOptions) (string, error) {
-	m, err := p.Discover(ctx)
+	r, err := p.AuthorizationRequest(ctx, state, nonce, verifier, o)
 	if err != nil {
 		return "", err
 	}
-	u, err := url.Parse(m.AuthorizationEndpoint)
-	if err != nil {
-		return "", fail(ReasonDiscovery, "authorization_endpoint: %v", err)
-	}
-	q := u.Query()
-	q.Set("response_type", "code")
-	q.Set("client_id", p.cfg.ClientID)
-	q.Set("redirect_uri", p.cfg.RedirectURL)
-	q.Set("scope", strings.Join(p.cfg.Scopes, " "))
-	q.Set("state", state)
-	q.Set("nonce", nonce)
-	q.Set("code_challenge", Challenge(verifier))
-	q.Set("code_challenge_method", "S256")
-	if o.MaxAge >= 0 {
-		q.Set("max_age", strconv.FormatInt(o.MaxAge, 10))
-	}
-	if len(o.ACRValues) > 0 {
-		q.Set("acr_values", strings.Join(o.ACRValues, " "))
-	}
-	u.RawQuery = q.Encode()
-	return u.String(), nil
+	return r.URL, nil
 }
 
 // MaxRefreshTokenBytes bounds a refresh token this relying party keeps. Real

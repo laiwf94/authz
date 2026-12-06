@@ -114,17 +114,25 @@ type Provider struct {
 	ClientKeyAlg string `json:"client_key_alg"`
 	// ClientAssertionAudience is the aud of those assertions:
 	// "token_endpoint" (the default) or "issuer".
-	ClientAssertionAudience string     `json:"client_assertion_audience"`
-	Scopes                  []string   `json:"scopes"`
-	Algorithms              []string   `json:"algorithms"`
-	EmailClaim              string     `json:"email_claim"`
-	NameClaim               string     `json:"name_claim"`
-	GroupsClaim             string     `json:"groups_claim"`
-	Userinfo                bool       `json:"userinfo"`
-	TrustedAudiences        []string   `json:"trusted_audiences"`
-	CAFile                  string     `json:"ca_file"`
-	PostLogoutRedirectURL   string     `json:"post_logout_redirect_url"`
-	Revalidate              Revalidate `json:"revalidate"`
+	ClientAssertionAudience string `json:"client_assertion_audience"`
+	// PAR says when a login's authorization request is pushed to the
+	// provider (RFC 9126): "auto" (the default) when its discovery
+	// document requires it, "always", or "never". PARFallback says what
+	// a login does when a push gets no answer: "refuse" (the default) or
+	// "redirect", which sends the request through the browser unless the
+	// provider requires PAR.
+	PAR                   string     `json:"par"`
+	PARFallback           string     `json:"par_fallback"`
+	Scopes                []string   `json:"scopes"`
+	Algorithms            []string   `json:"algorithms"`
+	EmailClaim            string     `json:"email_claim"`
+	NameClaim             string     `json:"name_claim"`
+	GroupsClaim           string     `json:"groups_claim"`
+	Userinfo              bool       `json:"userinfo"`
+	TrustedAudiences      []string   `json:"trusted_audiences"`
+	CAFile                string     `json:"ca_file"`
+	PostLogoutRedirectURL string     `json:"post_logout_redirect_url"`
+	Revalidate            Revalidate `json:"revalidate"`
 	// Introspection says how the provider is asked about opaque access
 	// tokens, for apps whose bearer.introspect names it.
 	Introspection Introspection `json:"introspection"`
@@ -934,6 +942,20 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 	default:
 		pc.Errorf(path+".client_auth", "%q is not one of client_secret_basic, client_secret_post, private_key_jwt, none", p.ClientAuth)
 	}
+	switch p.PAR {
+	case "", "auto", "always", "never":
+	default:
+		pc.Errorf(path+".par", "%q is not one of auto, always, never", p.PAR)
+	}
+	switch p.PARFallback {
+	case "", "refuse":
+	case "redirect":
+		if p.PAR == "never" {
+			pc.Errorf(path+".par_fallback", "only used when requests are pushed, not with par \"never\"")
+		}
+	default:
+		pc.Errorf(path+".par_fallback", "%q is not one of refuse, redirect", p.PARFallback)
+	}
 	if len(p.Scopes) > 0 {
 		hasOpenID := false
 		for j, s := range p.Scopes {
@@ -961,7 +983,8 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 func (p *Provider) validateSAML(path string, pc *Result) {
 	for name, set := range map[string]bool{"issuer": p.Issuer != "", "client_id": p.ClientID != "",
 		"client_secret_env": p.ClientSecretEnv != "", "client_secret_file": p.ClientSecretFile != "",
-		"client_auth": p.ClientAuth != "", "client_key_alg": p.ClientKeyAlg != "", "client_assertion_audience": p.ClientAssertionAudience != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,
+		"client_auth": p.ClientAuth != "", "client_key_alg": p.ClientKeyAlg != "", "client_assertion_audience": p.ClientAssertionAudience != "",
+		"par": p.PAR != "", "par_fallback": p.PARFallback != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,
 		"email_claim": p.EmailClaim != "", "name_claim": p.NameClaim != "", "groups_claim": p.GroupsClaim != "",
 		"userinfo": p.Userinfo, "trusted_audiences": len(p.TrustedAudiences) > 0,
 		"post_logout_redirect_url": p.PostLogoutRedirectURL != "", "revalidate": p.Revalidate != (Revalidate{}),

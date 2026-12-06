@@ -204,7 +204,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if su != nil {
 			o = oidc.AuthOptions{MaxAge: su.MaxAgeSeconds(), ACRValues: su.ACRValues}
 		}
-		target, err = p.oidc.AuthURLWith(r.Context(), st.State, st.Nonce, st.Verifier, o)
+		var ar *oidc.AuthRequest
+		if ar, err = p.oidc.AuthorizationRequest(r.Context(), st.State, st.Nonce, st.Verifier, o); err == nil {
+			target = ar.URL
+			if ar.Fallback != nil {
+				// par_fallback "redirect": the provider's PAR endpoint
+				// gave no answer, so the request goes through the browser.
+				s.log.WarnContext(r.Context(), "pushed authorization request failed; sending the request through the browser",
+					"provider", p.id, "reason", reasonOf(ar.Fallback), "error", ar.Fallback.Error())
+			}
+		}
 	case config.ProviderSAML:
 		// The IdP answers with a cross-site POST, which carries only
 		// SameSite=None cookies. The cookie is still Secure, HttpOnly,
@@ -295,7 +304,7 @@ func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, rt *runtime
 	}
 	status := http.StatusBadRequest
 	switch reason {
-	case oidc.ReasonDiscovery, oidc.ReasonJWKS, oidc.ReasonTokenExchange, oidc.ReasonUserinfo:
+	case oidc.ReasonDiscovery, oidc.ReasonJWKS, oidc.ReasonTokenExchange, oidc.ReasonUserinfo, oidc.ReasonPAR:
 		status = http.StatusBadGateway
 	case "session_store_full", "session_store_unavailable":
 		status = http.StatusServiceUnavailable

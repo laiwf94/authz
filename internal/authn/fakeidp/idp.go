@@ -1,5 +1,6 @@
 // Package fakeidp is a small identity provider for tests and the demo. It
-// speaks OpenID Connect (discovery, authorize with PKCE, token, JWKS,
+// speaks OpenID Connect (discovery, authorize with PKCE, pushed
+// authorization requests, token, JWKS,
 // userinfo, end-session, back-channel logout, the device grant, loopback
 // redirects for native clients, revocation) and SAML 2.0 (metadata, HTTP-Redirect SSO, signed
 // and optionally encrypted HTTP-POST responses, single logout over
@@ -136,6 +137,9 @@ type Config struct {
 	// it never asks for the OTP and always reports ACRPassword (SAML:
 	// PasswordProtectedTransport).
 	IgnoreACR bool
+	// RequirePAR makes the IdP require pushed authorization requests
+	// (par.go); SetRequirePAR changes it.
+	RequirePAR bool
 	// DeviceInterval is the polling interval the device authorization
 	// endpoint gives clients; zero is DeviceInterval (five seconds).
 	DeviceInterval time.Duration
@@ -182,6 +186,12 @@ type IdP struct {
 	assertionJTIs    map[string]time.Time // "client jti" until the assertion expires
 	assertions       int
 
+	// Pushed authorization requests (par.go), by request_uri.
+	pushed     map[string]*pushedRequest
+	pushes     int
+	requirePAR bool
+	parDown    bool
+
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
 	ignoreACR    bool
@@ -212,6 +222,7 @@ func New(cfg Config) (*IdP, error) {
 		refreshes: map[string]*grant{}, sessions: map[string]*grant{}, samlSessions: map[string]*samlSession{},
 		pendingLogout: map[string]string{}, logoutResults: map[string]string{}, firstLogin: map[string]time.Time{},
 		clientKeys: map[string]*clientKeySet{}, assertionJTIs: map[string]time.Time{},
+		pushed: map[string]*pushedRequest{}, requirePAR: cfg.RequirePAR,
 		ignoreMaxAge: cfg.IgnoreMaxAge, ignoreACR: cfg.IgnoreACR}
 	i.mux = http.NewServeMux()
 	i.mux.HandleFunc("GET /.well-known/openid-configuration", i.discovery)
@@ -219,6 +230,7 @@ func New(cfg Config) (*IdP, error) {
 	i.mux.HandleFunc("GET /authorize", i.authorizeForm)
 	i.mux.HandleFunc("POST /authorize", i.authorizeSubmit)
 	i.mux.HandleFunc("POST /token", i.token)
+	i.mux.HandleFunc("POST /par", i.par)
 	i.mux.HandleFunc("GET /userinfo", i.userinfo)
 	i.mux.HandleFunc("POST /introspect", i.introspect)
 	i.mux.HandleFunc("GET /logout", i.endSession)

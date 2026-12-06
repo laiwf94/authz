@@ -60,6 +60,8 @@ func (i *IdP) discovery(w http.ResponseWriter, _ *http.Request) {
 		"end_session_endpoint":                             iss + "/logout",
 		"device_authorization_endpoint":                    iss + "/device_authorization",
 		"revocation_endpoint":                              iss + "/revoke",
+		"pushed_authorization_request_endpoint":            iss + "/par",
+		"require_pushed_authorization_requests":            i.parRequired(),
 		"response_types_supported":                         []string{"code"},
 		"subject_types_supported":                          []string{"public"},
 		"id_token_signing_alg_values_supported":            []string{"RS256"},
@@ -162,13 +164,27 @@ func authorizeHidden(q url.Values) map[string]string {
 }
 
 func (i *IdP) authorizeForm(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q, pushed, msg := i.authorizeRequest(r.URL.Query())
+	if msg != "" {
+		httpError(w, http.StatusBadRequest, msg)
+		return
+	}
 	if msg, status := i.checkAuthorize(q); status != 0 {
 		httpError(w, status, msg)
 		return
 	}
 	renderLogin(w, http.StatusOK, loginView{Action: i.cfg.Issuer + "/authorize", Protocol: "OpenID Connect",
-		Hidden: authorizeHidden(q), OTP: i.wantsMFA(strings.Fields(q.Get("acr_values")))})
+		Hidden: formHidden(r.URL.Query(), q, pushed), OTP: i.wantsMFA(strings.Fields(q.Get("acr_values")))})
+}
+
+// formHidden is what the sign-in form carries: the request_uri of a
+// pushed request, which is resolved again when the form comes back, or
+// the request's own parameters.
+func formHidden(sent, q url.Values, pushed bool) map[string]string {
+	if pushed {
+		return map[string]string{"client_id": sent.Get("client_id"), "request_uri": sent.Get("request_uri")}
+	}
+	return authorizeHidden(q)
 }
 
 func (i *IdP) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
@@ -177,20 +193,30 @@ func (i *IdP) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "bad form")
 		return
 	}
-	q := r.PostForm
+	form := r.PostForm
+	q, pushed, msg := i.authorizeRequest(form)
+	if msg != "" {
+		httpError(w, http.StatusBadRequest, msg)
+		return
+	}
 	if msg, status := i.checkAuthorize(q); status != 0 {
 		httpError(w, status, msg)
 		return
 	}
 	mfa := i.wantsMFA(strings.Fields(q.Get("acr_values")))
-	u, ok := i.user(q.Get("username"), q.Get("password"))
-	if !ok || !checkOTP(u, mfa, q.Get("otp")) {
+	u, ok := i.user(form.Get("username"), form.Get("password"))
+	if !ok || !checkOTP(u, mfa, form.Get("otp")) {
 		msg := "Wrong username or password."
 		if ok {
 			msg = "Wrong or missing one-time code."
 		}
 		renderLogin(w, http.StatusUnauthorized, loginView{Action: i.cfg.Issuer + "/authorize", Protocol: "OpenID Connect",
-			Error: msg, Hidden: authorizeHidden(q), OTP: mfa})
+			Error: msg, Hidden: formHidden(form, q, pushed), OTP: mfa})
+		return
+	}
+	// A request_uri is good for one sign-in (RFC 9126 section 4).
+	if pushed && !i.usePushed(form.Get("request_uri")) {
+		httpError(w, http.StatusBadRequest, ReasonRequestURIUnknown)
 		return
 	}
 	acr := ACRPassword
