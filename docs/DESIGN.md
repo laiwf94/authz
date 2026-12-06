@@ -1082,6 +1082,26 @@ file, the same `keys.File` `authz serve` keeps its consistency ring in:
   `par_failed` (502), `redirect` sends the request through the browser and
   logs a warning, unless the provider requires PAR. A refusal (400, 401) or
   a client assertion that can't be made never falls back.
+- Multi-tenant issuers (week 6, #88): a provider that serves many tenants
+  from one discovery document and key set, each tenant's tokens naming
+  their own issuer (Entra ID's `organizations` and `common` endpoints), is
+  configured with `issuer_template`, the issuer with `{tenantid}` where
+  the tenant goes, and `tenants`, an allow-list of 1-1000 tenant ids of
+  letters, digits, `.`, `_` and `-` (`tenant_claim`, `tid` by default,
+  names the claim that carries it). Discovery takes a document whose
+  issuer is the configured `issuer` or exactly the template. Every ID,
+  logout and access token, and every introspection answer, is checked
+  after its signature: a missing or malformed tenant is
+  `<prefix>tenant_missing`, a tenant not on the list
+  `<prefix>tenant_not_allowed` naming it, and an `iss` that is not the
+  template filled with the token's own tenant `<prefix>wrong_issuer`
+  naming both, so one tenant's token can't pass as another's. A subject is
+  unique only within its issuer, so such a provider's users are
+  `<tenant>/<sub>`, in sessions, headers, refreshes and back-channel
+  logouts alike. Bearer tokens are routed by each allowed tenant's issuer,
+  and a token whose issuer fits the template for an unlisted tenant goes
+  to that provider so it is refused as `access_token_tenant_not_allowed`
+  rather than as an unknown issuer.
 - A ring the file lacks is created from `cookie_keys` or `signing_keys`
   when they are set (`keys.Spec.Seed`): the first key stays current and the
   others are retired for the overlap, so the first start with a keys file

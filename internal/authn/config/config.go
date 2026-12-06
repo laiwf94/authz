@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authn/redirect"
 	"github.com/laiwf94/authz/internal/platform/jose"
@@ -103,11 +104,19 @@ type Provider struct {
 	DisplayName string `json:"display_name"`
 
 	// OpenID Connect.
-	Issuer           string `json:"issuer"`
-	ClientID         string `json:"client_id"`
-	ClientSecretEnv  string `json:"client_secret_env"`
-	ClientSecretFile string `json:"client_secret_file"`
-	ClientAuth       string `json:"client_auth"`
+	Issuer string `json:"issuer"`
+	// IssuerTemplate makes the provider multi-tenant: the issuer of each
+	// tenant's tokens with {tenantid} where the tenant goes, such as
+	// "https://login.microsoftonline.com/{tenantid}/v2.0". Tenants is the
+	// allow-list of tenants accepted and TenantClaim the claim that names
+	// a token's tenant ("tid" by default).
+	IssuerTemplate   string   `json:"issuer_template"`
+	Tenants          []string `json:"tenants"`
+	TenantClaim      string   `json:"tenant_claim"`
+	ClientID         string   `json:"client_id"`
+	ClientSecretEnv  string   `json:"client_secret_env"`
+	ClientSecretFile string   `json:"client_secret_file"`
+	ClientAuth       string   `json:"client_auth"`
 	// ClientKeyAlg is the algorithm of the client key ring that signs the
 	// assertions of client_auth "private_key_jwt": ES256 (the default),
 	// RS256 or EdDSA. Providers sharing an algorithm share a ring.
@@ -888,6 +897,14 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 	} else {
 		requireHTTPS(pc, path+".issuer", p.Issuer)
 	}
+	if err := oidc.CheckTenants(p.IssuerTemplate, p.Tenants, p.TenantClaim); err != nil {
+		var se *oidc.SettingError
+		if errors.As(err, &se) {
+			pc.Errorf(path+"."+se.Setting, "%s", se.Msg)
+		} else {
+			pc.Errorf(path, "%v", err)
+		}
+	}
 	if p.ClientID == "" {
 		pc.Errorf(path, "client_id is required")
 	}
@@ -981,7 +998,8 @@ func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Res
 }
 
 func (p *Provider) validateSAML(path string, pc *Result) {
-	for name, set := range map[string]bool{"issuer": p.Issuer != "", "client_id": p.ClientID != "",
+	for name, set := range map[string]bool{"issuer": p.Issuer != "", "issuer_template": p.IssuerTemplate != "",
+		"tenants": len(p.Tenants) > 0, "tenant_claim": p.TenantClaim != "", "client_id": p.ClientID != "",
 		"client_secret_env": p.ClientSecretEnv != "", "client_secret_file": p.ClientSecretFile != "",
 		"client_auth": p.ClientAuth != "", "client_key_alg": p.ClientKeyAlg != "", "client_assertion_audience": p.ClientAssertionAudience != "",
 		"par": p.PAR != "", "par_fallback": p.PARFallback != "", "scopes": len(p.Scopes) > 0, "algorithms": len(p.Algorithms) > 0,

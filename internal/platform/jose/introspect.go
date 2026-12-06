@@ -79,6 +79,15 @@ func (in *Introspection) Expiry() (NumericDate, bool) {
 	return *in.claims.Expiry, true
 }
 
+// Issuer is the iss of an active token's response, or "" when it names
+// none.
+func (in *Introspection) Issuer() string {
+	if !in.Active {
+		return ""
+	}
+	return in.claims.Issuer
+}
+
 // Verify checks an introspected token as VerifyAccessToken checks a JWT,
 // for one resource server: active, iss (when the response names one) the
 // expected issuer, an aud among e.Audiences, exp and nbf with skew, iat

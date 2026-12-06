@@ -231,13 +231,24 @@ func (p *Provider) IntrospectAccessToken(ctx context.Context, raw string, o Acce
 	if life <= 0 {
 		life = DefaultAccessTokenLifetime
 	}
-	a, err := in.Verify(jose.AccessExpect{Issuer: p.cfg.Issuer, Audiences: o.Audiences,
+	a, err := in.Verify(jose.AccessExpect{Issuer: p.introspectedIssuer(in), Audiences: o.Audiences,
 		Now: p.cfg.Now(), Skew: p.cfg.Skew, MaxLifetime: life})
 	if err != nil {
 		return nil, cached, &Error{Reason: ReasonAccessTokenPrefix + jose.AccessReason(err), Err: err}
 	}
-	at, err = p.accessToken(a)
+	at, err = p.accessToken(a, true)
 	return at, cached, err
+}
+
+// introspectedIssuer is the issuer an introspection answer is verified
+// against: the configured one, or for a multi-tenant provider the answer's
+// own when it has the template's shape; accessToken then holds the
+// answer's tenant to it.
+func (p *Provider) introspectedIssuer(in *jose.Introspection) string {
+	if iss := in.Issuer(); iss != "" {
+		return p.expectIssuer(iss)
+	}
+	return p.cfg.Issuer
 }
 
 // introspect makes one introspection request.

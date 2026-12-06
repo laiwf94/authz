@@ -46,11 +46,22 @@ var DefaultAlgorithms = []string{"RS256", "PS256", "ES256"}
 
 // Config describes one OpenID provider.
 type Config struct {
-	ID           string
-	Issuer       string
-	ClientID     string
-	ClientSecret string
-	ClientAuth   string // client_secret_basic (default), client_secret_post, private_key_jwt or none
+	ID string
+	// Issuer is the provider's issuer identifier: discovery is fetched
+	// from it, and every token must name it as iss unless IssuerTemplate
+	// is set.
+	Issuer string
+	// IssuerTemplate makes the provider multi-tenant (issuer.go): the
+	// issuer of each tenant's tokens, with TenantPlaceholder where the
+	// tenant goes. Tenants is the allow-list of tenants accepted, and
+	// TenantClaim the claim that names a token's tenant (tid by default).
+	IssuerTemplate string
+	Tenants        []string
+	TenantClaim    string
+	tenants        map[string]bool
+	ClientID       string
+	ClientSecret   string
+	ClientAuth     string // client_secret_basic (default), client_secret_post, private_key_jwt or none
 	// ClientKeys signs the client assertions of private_key_jwt: its
 	// current key signs, and the gateway publishes its keys at
 	// /jwks/client. It must hold ES256, RS256 or EdDSA keys.
@@ -144,6 +155,9 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("an assertion audience is only used with private_key_jwt, not %s", cfg.ClientAuth)
 	}
 	if err := checkPAR(&cfg); err != nil {
+		return nil, err
+	}
+	if err := checkTenants(&cfg); err != nil {
 		return nil, err
 	}
 	if (cfg.ClientAuth == ClientSecretBasic || cfg.ClientAuth == ClientSecretPost) && cfg.ClientSecret == "" {
@@ -250,8 +264,13 @@ func (p *Provider) fetchMetadata(ctx context.Context) (*Metadata, error) {
 		return nil, fail(ReasonDiscovery, "decoding metadata: %v", err)
 	}
 	// Discovery section 4.3: the issuer in the document must be exactly the
-	// one we asked, or a provider could claim another's identity.
-	if m.Issuer != p.cfg.Issuer {
+	// one we asked, or a provider could claim another's identity. A
+	// multi-tenant provider may publish its issuer template instead.
+	if !p.metadataIssuer(m.Issuer) {
+		if p.MultiTenant() {
+			return nil, fail(ReasonDiscovery, "metadata issuer %q is neither the configured issuer %q nor the issuer template %q",
+				printable(m.Issuer, 200), p.cfg.Issuer, p.cfg.IssuerTemplate)
+		}
 		return nil, fail(ReasonDiscovery, "metadata issuer %q does not match configured issuer %q", m.Issuer, p.cfg.Issuer)
 	}
 	for field, v := range map[string]string{"authorization_endpoint": m.AuthorizationEndpoint,
@@ -460,6 +479,7 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	if err != nil {
 		return nil, err
 	}
+	id.Subject = qualify(p.tenantOf(claims), id.Subject)
 	sid, err := sessionID(claims)
 	if err != nil {
 		return nil, err
@@ -544,7 +564,7 @@ func (p *Provider) Refresh(ctx context.Context, refreshToken, subject string) (*
 		if err != nil {
 			return nil, &Error{Reason: ReasonRefreshFailed, Err: err}
 		}
-		if subtle.ConstantTimeCompare([]byte(claims.Subject), []byte(subject)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(qualify(p.tenantOf(claims), claims.Subject)), []byte(subject)) != 1 {
 			return nil, fail(ReasonRefreshRefused, "the refreshed ID token is for another subject")
 		}
 	}
@@ -589,12 +609,16 @@ func (p *Provider) verifyIDToken(ctx context.Context, raw, nonce string, checkNo
 	if err != nil {
 		return nil, fail(ReasonClaims, "%v", err)
 	}
-	err = claims.Validate(jose.Expect{Issuer: p.cfg.Issuer, Audience: p.cfg.ClientID, Now: p.cfg.Now(),
+	_, iss, err := p.tenantIssuer(claims, ReasonIDTokenPrefix)
+	if err != nil {
+		return nil, err
+	}
+	err = claims.Validate(jose.Expect{Issuer: iss, Audience: p.cfg.ClientID, Now: p.cfg.Now(),
 		Skew: p.cfg.Skew, MaxAge: idTokenMaxAge, TrustedAudiences: p.cfg.TrustedAudiences})
 	if err != nil {
 		var ce *jose.ClaimError
 		if errors.As(err, &ce) {
-			return nil, &Error{Reason: "id_token_" + ce.Reason, Err: err}
+			return nil, &Error{Reason: ReasonIDTokenPrefix + ce.Reason, Err: err}
 		}
 		return nil, fail(ReasonClaims, "%v", err)
 	}

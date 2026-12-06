@@ -56,6 +56,10 @@ type bearerApp struct {
 	// byIssuer are the app's OpenID Connect providers by issuer; when two
 	// share one, the first the app lists verifies.
 	byIssuer map[string]*provider
+	// templates are the app's multi-tenant providers, in the app's order.
+	// A token whose iss no provider lists goes to the first whose issuer
+	// template it fits, which refuses it as from a tenant not allowed.
+	templates []*provider
 	// introspect, when set, is asked about every token that is not an
 	// RFC 9068 JWT (bearer.introspect).
 	introspect *provider
@@ -190,6 +194,14 @@ func (s *Server) verifyToken(ctx context.Context, a *app, raw string, bad bool) 
 		return bearerResult{reason: oidc.ReasonAccessTokenPrefix + jose.ReasonMalformedToken, err: err}
 	}
 	p := a.bearer.byIssuer[iss.Iss]
+	for _, tp := range a.bearer.templates {
+		if p != nil {
+			break
+		}
+		if tp.oidc.TemplateIssuer(iss.Iss) {
+			p = tp
+		}
+	}
 	if p == nil {
 		return bearerResult{reason: ReasonBearerIssuer}
 	}

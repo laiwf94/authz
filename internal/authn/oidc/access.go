@@ -2,6 +2,7 @@ package oidc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -63,7 +64,7 @@ func (p *Provider) VerifyAccessToken(ctx context.Context, raw string, o AccessOp
 		keyErr = err
 		return k, err
 	}
-	a, err := jose.VerifyAccessToken(raw, keys, jose.AccessExpect{Issuer: p.cfg.Issuer, Audiences: o.Audiences,
+	a, err := jose.VerifyAccessToken(raw, keys, jose.AccessExpect{Issuer: p.accessIssuer(raw), Audiences: o.Audiences,
 		Algorithms: p.cfg.Algorithms, Now: p.cfg.Now(), Skew: p.cfg.Skew, MaxLifetime: life})
 	if err != nil {
 		var oe *Error
@@ -72,13 +73,19 @@ func (p *Provider) VerifyAccessToken(ctx context.Context, raw string, o AccessOp
 		}
 		return nil, &Error{Reason: ReasonAccessTokenPrefix + jose.AccessReason(err), Err: err}
 	}
-	return p.accessToken(a)
+	return p.accessToken(a, false)
 }
 
-// accessToken is the identity of a token whose claims were checked: sub
-// and client_id fit for one, the provider's claim mapping, and auth_time
-// and acr for step-up rules.
-func (p *Provider) accessToken(a *jose.AccessClaims) (*AccessToken, error) {
+// accessToken is the identity of a token whose claims were checked: its
+// tenant and issuer for a multi-tenant provider, sub and client_id fit for
+// one, the provider's claim mapping, and auth_time and acr for step-up
+// rules. An introspection answer may leave iss out (RFC 7662 section
+// 2.2); its tenant claim alone then names the tenant.
+func (p *Provider) accessToken(a *jose.AccessClaims, introspected bool) (*AccessToken, error) {
+	tenant, err := p.checkTenantIssuer(a.Claims, ReasonAccessTokenPrefix, introspected)
+	if err != nil {
+		return nil, err
+	}
 	if len(a.Subject) > maxSubjectLength || !isPrintableASCII(a.Subject) {
 		return nil, fail(ReasonAccessTokenPrefix+jose.ReasonMalformed, "sub must be 1-%d printable ASCII characters", maxSubjectLength)
 	}
@@ -89,6 +96,7 @@ func (p *Provider) accessToken(a *jose.AccessClaims) (*AccessToken, error) {
 	if err != nil {
 		return nil, &Error{Reason: ReasonAccessTokenPrefix + jose.ReasonMalformed, Err: err}
 	}
+	id.Subject = qualify(tenant, id.Subject)
 	at, acr, err := authContext(a.Claims)
 	if err != nil {
 		return nil, &Error{Reason: ReasonAccessTokenPrefix + jose.ReasonMalformed, Err: err}
@@ -103,5 +111,22 @@ func (p *Provider) accessToken(a *jose.AccessClaims) (*AccessToken, error) {
 }
 
 // Issuer is the provider's configured issuer identifier, which the iss of
-// every token it issues must equal.
+// every token it issues must equal unless it is multi-tenant (Issuers).
 func (p *Provider) Issuer() string { return p.cfg.Issuer }
+
+// accessIssuer is the issuer an access token is verified against: the
+// configured one, or for a multi-tenant provider the token's own when it
+// has the template's shape (expectIssuer); accessToken then holds the
+// token's tenant to it.
+func (p *Provider) accessIssuer(raw string) string {
+	if !p.MultiTenant() {
+		return p.cfg.Issuer
+	}
+	var c struct {
+		Iss string `json:"iss"`
+	}
+	if t, err := jose.Parse(raw); err == nil {
+		_ = json.Unmarshal(t.Payload, &c)
+	}
+	return p.expectIssuer(c.Iss)
+}

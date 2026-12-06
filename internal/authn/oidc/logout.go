@@ -85,8 +85,12 @@ func (p *Provider) VerifyLogoutToken(ctx context.Context, raw string) (*LogoutTo
 	if err != nil {
 		return nil, fail(ReasonLogoutClaims, "%v", err)
 	}
+	tenant, iss, err := p.tenantIssuer(claims, "logout_token_")
+	if err != nil {
+		return nil, err
+	}
 	now := p.cfg.Now()
-	err = claims.Validate(jose.Expect{Issuer: p.cfg.Issuer, Audience: p.cfg.ClientID, Now: now,
+	err = claims.Validate(jose.Expect{Issuer: iss, Audience: p.cfg.ClientID, Now: now,
 		Skew: p.cfg.Skew, MaxAge: logoutTokenMaxAge, TrustedAudiences: p.cfg.TrustedAudiences})
 	if err != nil {
 		var ce *jose.ClaimError
@@ -110,7 +114,7 @@ func (p *Provider) VerifyLogoutToken(ctx context.Context, raw string) (*LogoutTo
 		if claims.Subject == "" || len(claims.Subject) > maxSubjectLength || !isPrintableASCII(claims.Subject) {
 			return nil, fail(ReasonLogoutClaims, "sub must be 1-%d printable ASCII characters", maxSubjectLength)
 		}
-		out.Subject = claims.Subject
+		out.Subject = qualify(tenant, claims.Subject)
 	}
 	if out.SessionID, err = sessionID(claims); err != nil {
 		return nil, &Error{Reason: ReasonLogoutClaims, Err: err}

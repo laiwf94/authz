@@ -109,7 +109,7 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 				}
 			}
 			p.oidc, err = oidc.New(oidc.Config{
-				ID: pc.ID, Issuer: pc.Issuer, ClientID: pc.ClientID, ClientSecret: pc.ClientSecret,
+				ID: pc.ID, Issuer: pc.Issuer, IssuerTemplate: pc.IssuerTemplate, Tenants: pc.Tenants, TenantClaim: pc.TenantClaim, ClientID: pc.ClientID, ClientSecret: pc.ClientSecret,
 				ClientAuth: pc.ClientAuth, ClientKeys: ring, AssertionAudience: pc.ClientAssertionAudience,
 				PAR: pc.PAR, PARFallback: pc.PARFallback, RedirectURL: cfg.PublicURL + "/callback/" + pc.ID, Scopes: pc.Scopes,
 				Algorithms: pc.Algorithms, EmailClaim: pc.EmailClaim, NameClaim: pc.NameClaim,
@@ -139,8 +139,13 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 				mtls: newMTLSSettings(ac.Bearer.MTLS)}
 			for _, pid := range ac.Providers {
 				if p := rt.providers[pid]; p != nil && p.oidc != nil {
-					if _, dup := a.bearer.byIssuer[p.oidc.Issuer()]; !dup {
-						a.bearer.byIssuer[p.oidc.Issuer()] = p
+					for _, iss := range p.oidc.Issuers() {
+						if _, dup := a.bearer.byIssuer[iss]; !dup {
+							a.bearer.byIssuer[iss] = p
+						}
+					}
+					if p.oidc.MultiTenant() {
+						a.bearer.templates = append(a.bearer.templates, p)
 					}
 				}
 			}
