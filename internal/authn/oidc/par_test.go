@@ -282,10 +282,10 @@ func TestPARBadResponse(t *testing.T) {
 		`{"expires_in":60}`: "request_uri must be 1-1024 printable ASCII characters",
 		`{"request_uri":"` + strings.Repeat("u", MaxRequestURIBytes+1) + `","expires_in":60}`: "request_uri must be 1-1024",
 		`{"request_uri":"urn:x\u0001","expires_in":60}`:                                       "request_uri must be 1-1024",
-		`{"request_uri":"urn:x"}`:                   "expires_in must be a positive integer",
-		`{"request_uri":"urn:x","expires_in":0}`:    "expires_in must be a positive integer",
-		`{"request_uri":"urn:x","expires_in":"60"}`: "expires_in must be a positive integer",
-		`{"request_uri":"urn:x","expires_in":1.5}`:  "expires_in must be a positive integer",
+		`{"request_uri":"urn:x"}`:                                                             "expires_in must be a positive integer",
+		`{"request_uri":"urn:x","expires_in":0}`:                                              "expires_in must be a positive integer",
+		`{"request_uri":"urn:x","expires_in":"60"}`:                                           "expires_in must be a positive integer",
+		`{"request_uri":"urn:x","expires_in":1.5}`:                                            "expires_in must be a positive integer",
 		`<html>`: "status 201, undecodable body",
 	} {
 		pe.answer(http.StatusCreated, body)
