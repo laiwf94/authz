@@ -257,12 +257,12 @@ func (t *stdioTransport) start(ctx context.Context) (*stdioProc, error) {
 		errR.Close()
 		return nil, fmt.Errorf("mcp: starting %s: %w", t.cfg.Command, err)
 	}
-	p := &stdioProc{t: t, cmd: cmd, stdin: inW, stdout: outR, started: t.now(),
+	p := &stdioProc{t: t, cmd: cmd, stdin: inW, stdout: outR, stderr: errR, started: t.now(),
 		pending: map[string]chan *jsonrpc.Message{}, done: make(chan struct{}), exited: make(chan struct{}),
-		readDone: make(chan struct{}), log: t.log.With("pid", cmd.Process.Pid)}
+		readDone: make(chan struct{}), errDone: make(chan struct{}), log: t.log.With("pid", cmd.Process.Pid)}
 	go p.wait()
 	go p.readStdout()
-	go p.readStderr(errR)
+	go p.readStderr()
 
 	params := map[string]any{"protocolVersion": Version251125, "capabilities": map[string]any{}, "clientInfo": t.info}
 	raw, err := p.request(ctx, MethodInitialize, params)
@@ -320,6 +320,7 @@ type stdioProc struct {
 	cmd     *exec.Cmd
 	stdin   *os.File
 	stdout  *os.File
+	stderr  *os.File
 	started time.Time
 	version string
 	log     *slog.Logger
@@ -336,6 +337,7 @@ type stdioProc struct {
 	done     chan struct{} // closed when no more answers can come
 	exited   chan struct{} // closed when the process has been waited for
 	readDone chan struct{} // closed when standard output is drained
+	errDone  chan struct{} // closed when standard error is drained and its last line logged
 	once     sync.Once
 }
 
@@ -401,6 +403,7 @@ func (p *stdioProc) stop(timeout time.Duration) {
 	}
 	p.fail(ErrClientClosed)
 	<-p.readDone
+	<-p.errDone
 }
 
 // wait reaps the process. Once it has exited, the rest of its group is
@@ -415,6 +418,14 @@ func (p *stdioProc) wait() {
 	case <-p.t.afterFn(exitGrace):
 		p.stdout.Close()
 		<-p.readDone
+	}
+	// The same for standard error, so that everything the process wrote,
+	// and the count of lines dropped, is logged before Close returns.
+	select {
+	case <-p.errDone:
+	case <-p.t.afterFn(exitGrace):
+		p.stderr.Close()
+		<-p.errDone
 	}
 	reason := ErrUpstreamExited
 	if werr != nil {
@@ -534,9 +545,10 @@ func truncateLog(s string) string {
 
 // readStderr logs the process's standard error, line by line, within a
 // rate so that a flooding process cannot flood the gateway's log.
-func (p *stdioProc) readStderr(r *os.File) {
-	defer r.Close()
-	br := bufio.NewReaderSize(r, 4<<10)
+func (p *stdioProc) readStderr() {
+	defer close(p.errDone)
+	defer p.stderr.Close()
+	br := bufio.NewReaderSize(p.stderr, 4<<10)
 	var windowStart time.Time
 	logged, dropped := 0, 0
 	var line []byte
