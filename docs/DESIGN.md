@@ -47,6 +47,25 @@ Older versions are collected every 128 writes. Reading or watching from before
 the window returns `snapshot_expired` (HTTP 410), the same contract Zanzibar
 uses: clients retry with a fresh read.
 
+### One store interface for every track
+
+`internal/platform/storage` is the contract the disk store (week 6) is built
+to: an ordered byte-keyed `MVCC` store where every committed `Batch` gets the
+next revision, `Snapshot(rev)` reads exactly one revision, conditions
+(`MustExist`, `MustNotExist`, `ModRevisionIs`) make compare-and-swap commits,
+`Compact(rev)` drops history below the retention window and `Changes`
+replays committed batches for watch and replication. `Head` adapts it to a
+single-version `KV`. The tracks share one store through key spaces: the
+first byte of a key names its owner (relationships and schemas, sessions and
+the directory, approvals, pins and the audit index), and the rest is a tuple
+of strings encoded so byte order is tuple order, which turns "every
+relationship of `doc:plan`" into one range scan. `memstore` is the skip-list
+reference implementation, and `storetest` is the conformance suite that
+every implementation runs: ordering with zero and 0xff bytes, snapshot
+isolation, conditions, compaction under open readers, change history, a
+concurrent transfer test that checks every snapshot's total, a randomized
+comparison with a model of every revision and, for durable stores, reopening.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,
