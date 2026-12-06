@@ -85,6 +85,10 @@ func (w *StatusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer, so a
+// wrapped handler can flush an event stream and extend its deadlines.
+func (w *StatusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // Server names the component in metrics and logs.
 type Server struct {
 	Name    string // e.g. "gateway", "admin"

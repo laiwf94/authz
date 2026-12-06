@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -48,6 +49,23 @@ type ClientConfig struct {
 	// Stdio makes the upstream a local command instead of URL (stdio.go).
 	// MaxResponseBytes then bounds each message it writes.
 	Stdio *StdioConfig
+
+	// OnListChanged, when set, is called with the method of each list
+	// change notification (MethodToolsListChanged and the others) the
+	// upstream sends: on a stdio process's output, inside the event stream
+	// answering a request, and on the notification stream a legacy session
+	// keeps open with GET when the server's capabilities promise them
+	// (listchanged.go). It is also called for every list whenever changes
+	// may have been missed: a stdio process started after another, and a
+	// notification stream opened again after a drop. It must not block.
+	OnListChanged func(method string)
+	// The notification stream is opened again after a drop, the wait
+	// doubling from ListenMinBackoff to ListenMaxBackoff, and taken as
+	// dead after ListenIdle without a byte.
+	ListenMinBackoff time.Duration
+	ListenMaxBackoff time.Duration
+	ListenIdle       time.Duration
+	Log              *slog.Logger
 }
 
 type era int
@@ -74,6 +92,8 @@ type Client struct {
 	version string
 
 	stdio *stdioTransport // set for a stdio upstream
+
+	listenerState // the legacy notification stream (listchanged.go)
 }
 
 // NewClient returns a client. cfg.HTTP must not follow redirects; see
@@ -88,17 +108,31 @@ func NewClient(cfg ClientConfig) *Client {
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{CheckRedirect: NoRedirects}
 	}
+	if cfg.ListenMinBackoff <= 0 {
+		cfg.ListenMinBackoff = DefaultListenMinBackoff
+	}
+	if cfg.ListenMaxBackoff < cfg.ListenMinBackoff {
+		cfg.ListenMaxBackoff = max(DefaultListenMaxBackoff, cfg.ListenMinBackoff)
+	}
+	if cfg.ListenIdle <= 0 {
+		cfg.ListenIdle = DefaultListenIdle
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	c := &Client{cfg: cfg}
 	if cfg.Stdio != nil {
 		c.stdio = newStdioTransport(*cfg.Stdio, cfg.Info, cfg.MaxResponseBytes, &c.nextID)
+		c.stdio.onListChanged = c.listChanged
 	}
 	return c
 }
 
-// Close stops a stdio upstream's process (see StdioConfig.StopTimeout);
-// later calls fail with ErrClientClosed. It does nothing for an HTTP
-// upstream.
+// Close ends the legacy notification stream and stops a stdio upstream's
+// process (see StdioConfig.StopTimeout); later stdio calls fail with
+// ErrClientClosed.
 func (c *Client) Close() error {
+	c.stopListener()
 	if c.stdio != nil {
 		return c.stdio.close()
 	}
@@ -307,6 +341,7 @@ func (c *Client) startSession(ctx context.Context) (sess, version string, err er
 	if err := json.Unmarshal(res, &ir); err != nil || !IsLegacy(ir.ProtocolVersion) {
 		return "", "", fmt.Errorf("%w: initialize answered with unsupported version %q", ErrProtocol, ir.ProtocolVersion)
 	}
+	lists := advertisedLists(res)
 	sess = hdr.Get(HeaderSessionID)
 	for i := 0; i < len(sess); i++ {
 		if sess[i] < 0x21 || sess[i] > 0x7e {
@@ -322,6 +357,7 @@ func (c *Client) startSession(ctx context.Context) (sess, version string, err er
 		return "", "", fmt.Errorf("initialized: %w", err)
 	}
 	c.session, c.version, c.era = sess, ir.ProtocolVersion, eraLegacy
+	c.startListener(sess, ir.ProtocolVersion, lists)
 	return sess, ir.ProtocolVersion, nil
 }
 
@@ -349,20 +385,7 @@ func (c *Client) newRequest(ctx context.Context, body []byte, h http.Header) (*h
 
 func (c *Client) notify(ctx context.Context, method string, h http.Header) error {
 	body, _ := jsonrpc.Marshal(jsonrpc.Request{JSONRPC: jsonrpc.Version, Method: method})
-	req, err := c.newRequest(ctx, body, h)
-	if err != nil {
-		return err
-	}
-	resp, err := c.cfg.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("upstream answered HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return c.send(ctx, body, h)
 }
 
 // post sends a request and returns the result, the HTTP status and headers.
@@ -388,7 +411,7 @@ func (c *Client) post(ctx context.Context, method string, params map[string]any,
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return nil, resp.StatusCode, resp.Header, fmt.Errorf("%w: upstream redirected (HTTP %d); redirects are not followed", ErrProtocol, resp.StatusCode)
 	case ct == "text/event-stream" && resp.StatusCode == http.StatusOK:
-		msg, err = readSSE(limited, id, c.cfg.MaxResponseBytes)
+		msg, err = readSSE(limited, id, c.cfg.MaxResponseBytes, c.listChanged)
 	default:
 		data, rerr := io.ReadAll(limited)
 		if rerr != nil {
@@ -427,8 +450,8 @@ func (c *Client) post(ctx context.Context, method string, params map[string]any,
 }
 
 // readSSE reads an event stream until the response to id arrives.
-// Notifications and server requests on the stream are skipped.
-func readSSE(r io.Reader, id json.RawMessage, limit int64) (*jsonrpc.Message, error) {
+// Notifications go to onNote; server requests on the stream are skipped.
+func readSSE(r io.Reader, id json.RawMessage, limit int64, onNote func(method string)) (*jsonrpc.Message, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64<<10), int(limit)+1)
 	var data strings.Builder
@@ -439,6 +462,9 @@ func readSSE(r io.Reader, id json.RawMessage, limit int64) (*jsonrpc.Message, er
 			return nil, false
 		}
 		msg, _, err := jsonrpc.Decode([]byte(data.String()))
+		if err == nil && msg.Kind == jsonrpc.KindNotification {
+			onNote(msg.Method)
+		}
 		if err != nil || msg.Kind != jsonrpc.KindResponse || !bytes.Equal(msg.ID, id) {
 			return nil, false
 		}

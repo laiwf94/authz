@@ -11,6 +11,8 @@
 //	MCPFAKE_TOKEN        bearer token required on /mcp (default none)
 //	MCPFAKE_ADMIN_TOKEN  bearer token for POST /admin/rugpull and /admin/restore (default: routes off)
 //	MCPFAKE_OPS          "1" also offers the deploy and search tools (default off)
+//	MCPFAKE_LIST_CHANGED "1" offers legacy sessions a notification stream and announces tool changes on it (default off)
+//	MCPFAKE_LEGACY       "1" serves only the handshake-based protocol versions (default off)
 package mcpfake
 
 import (
@@ -44,12 +46,18 @@ an error):
   MCPFAKE_TOKEN        AUTHZ_MCPFAKE_TOKEN        bearer token required on /mcp (default none)
   MCPFAKE_ADMIN_TOKEN  AUTHZ_MCPFAKE_ADMIN_TOKEN  bearer token for POST /admin/rugpull and /admin/restore (default: routes off)
   MCPFAKE_OPS          AUTHZ_MCPFAKE_OPS          "1" also offers the deploy and search tools (default off)
+  MCPFAKE_LIST_CHANGED AUTHZ_MCPFAKE_LIST_CHANGED "1" lets legacy sessions open a notification
+                                                  stream (GET /mcp) and sends it
+                                                  notifications/tools/list_changed on each
+                                                  rugpull and restore (default off)
+  MCPFAKE_LEGACY       AUTHZ_MCPFAKE_LEGACY       "1" serves only the handshake-based protocol
+                                                  versions, as 2025 SDK servers do (default off)
 
 SIGINT or SIGTERM stops it. Exit codes: 0 after a clean stop, 1 when it
 cannot start or fails, 2 for a usage error.
 `
 
-var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN", "OPS"}
+var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN", "OPS", "LIST_CHANGED", "LEGACY"}
 
 // Run is the "authz mcpfake" subcommand.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -129,17 +137,21 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 			allow = append(allow, h)
 		}
 	}
-	var ops bool
-	switch v := getenv("MCPFAKE_OPS"); v {
-	case "", "0":
-	case "1":
-		ops = true
-	default:
-		return fmt.Errorf("MCPFAKE_OPS must be 0 or 1, not %q", v)
+	ops, err := flagEnv(getenv, "MCPFAKE_OPS")
+	if err != nil {
+		return err
+	}
+	listChanged, err := flagEnv(getenv, "MCPFAKE_LIST_CHANGED")
+	if err != nil {
+		return err
+	}
+	legacy, err := flagEnv(getenv, "MCPFAKE_LEGACY")
+	if err != nil {
+		return err
 	}
 	log := slog.New(slog.NewJSONHandler(logOut, nil))
 	srv, err := fakeserver.New(fakeserver.Config{Sandbox: sandbox, HTTPAllow: allow,
-		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Ops: ops, Log: log})
+		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Ops: ops, ListChanged: listChanged, LegacyOnly: legacy, Log: log})
 	if err != nil {
 		return err
 	}
@@ -150,6 +162,9 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 32 << 10}
+	// Shutdown waits for open requests, and a notification stream stays
+	// open until it is ended.
+	hs.RegisterOnShutdown(srv.CloseStreams)
 	log.Info("listening", "addr", ln.Addr().String(), "sandbox", sandbox)
 	if ready != nil {
 		ready(ln.Addr().String())
@@ -164,4 +179,16 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return hs.Shutdown(shutdownCtx)
+}
+
+// flagEnv reads a variable that is "1" for on and "0" or unset for off.
+func flagEnv(getenv func(string) string, name string) (bool, error) {
+	switch v := getenv(name); v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be 0 or 1, not %q", name, v)
+	}
 }

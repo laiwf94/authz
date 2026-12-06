@@ -45,9 +45,9 @@ type resourceCache struct {
 	mu        sync.Mutex // guards the fields below
 	list      []mcp.ResourceInfo
 	byURI     map[string]bool // nil until the first good list
-	fetched   time.Time
 	failedAt  time.Time
 	lastErr   error
+	stamp     listStamp
 }
 
 // resourcesOf returns an upstream's resources and the set of their URIs,
@@ -55,15 +55,20 @@ type resourceCache struct {
 // caller refreshes or shortly after a failure, and only a caller with no
 // list at all waits.
 func (g *Gateway) resourcesOf(ctx context.Context, u *upstream) ([]mcp.ResourceInfo, map[string]bool, error) {
+	return g.loadResources(ctx, u, false)
+}
+
+// loadResources is resourcesOf; wait is as for loadTools.
+func (g *Gateway) loadResources(ctx context.Context, u *upstream, wait bool) ([]mcp.ResourceInfo, map[string]bool, error) {
 	c := &u.res
 	ttl := time.Duration(u.cfg.ToolsTTLSeconds) * time.Second
 	c.mu.Lock()
-	list, set, fetched := c.list, c.byURI, c.fetched
+	list, set, fresh := c.list, c.byURI, c.stamp.fresh(g.now(), ttl)
 	c.mu.Unlock()
-	if set != nil && g.now().Sub(fetched) < ttl {
+	if set != nil && fresh {
 		return list, set, nil
 	}
-	if set != nil {
+	if set != nil && !wait {
 		if !c.refreshMu.TryLock() {
 			return list, set, nil
 		}
@@ -72,9 +77,10 @@ func (g *Gateway) resourcesOf(ctx context.Context, u *upstream) ([]mcp.ResourceI
 	}
 	defer c.refreshMu.Unlock()
 	c.mu.Lock()
-	list, set, fetched, failedAt, lastErr := c.list, c.byURI, c.fetched, c.failedAt, c.lastErr
+	list, set, fresh = c.list, c.byURI, c.stamp.fresh(g.now(), ttl)
+	failedAt, lastErr, gen := c.failedAt, c.lastErr, c.stamp.gen
 	c.mu.Unlock()
-	if set != nil && g.now().Sub(fetched) < ttl {
+	if set != nil && fresh {
 		return list, set, nil
 	}
 	if !failedAt.IsZero() && g.now().Sub(failedAt) < refreshBackoff {
@@ -99,7 +105,8 @@ func (g *Gateway) resourcesOf(ctx context.Context, u *upstream) ([]mcp.ResourceI
 	}
 	list, set = g.buildResources(u.cfg.Name, defs)
 	c.mu.Lock()
-	c.list, c.byURI, c.fetched, c.failedAt, c.lastErr = list, set, g.now(), time.Time{}, nil
+	c.list, c.byURI, c.failedAt, c.lastErr = list, set, time.Time{}, nil
+	c.stamp.fetchedAt(g.now(), gen)
 	c.mu.Unlock()
 	return list, set, nil
 }

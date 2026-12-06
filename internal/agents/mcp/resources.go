@@ -65,15 +65,17 @@ func (s *Server) resources() ResourceHandler {
 }
 
 // capabilities is what the server advertises; legacy sessions are told
-// that the lists never change, since the server sends no notifications.
+// that the lists never change unless the server sends notifications
+// (ServerConfig.ListChanged).
 func (s *Server) capabilities(legacy bool) map[string]any {
 	if legacy {
-		c := map[string]any{"tools": map[string]any{"listChanged": false}}
+		lc := s.cfg.ListChanged
+		c := map[string]any{"tools": map[string]any{"listChanged": lc}}
 		if s.resources() != nil {
-			c["resources"] = map[string]any{"subscribe": false, "listChanged": false}
+			c["resources"] = map[string]any{"subscribe": false, "listChanged": lc}
 		}
 		if s.prompts() != nil {
-			c["prompts"] = map[string]any{"listChanged": false}
+			c["prompts"] = map[string]any{"listChanged": lc}
 		}
 		return c
 	}

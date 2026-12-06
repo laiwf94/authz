@@ -601,7 +601,8 @@ definition, the quarantine lifts by itself.
 
 Tool lists are refreshed when older than the upstream's `tools_ttl_seconds`,
 before a list or a call is served, and every 30 seconds in the background, so
-a change is noticed within one TTL plus one refresh. While a refresh is
+a change is noticed within one TTL plus one refresh; an upstream that
+announces its changes is refreshed when it does ("List changes"). While a refresh is
 running, other callers use the last good list rather than queueing; a failed
 refresh is not retried for 5 seconds, so a blackholed upstream costs one
 timeout, not one per caller; upstreams are listed in parallel. Agents always receive the pinned
@@ -701,7 +702,8 @@ As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
 `initialize`, keeps the session, and re-initializes once when the server says
 the session is gone. Responses may be JSON or SSE; SSE streams are parsed up to
-the response with the request's id, skipping notifications. It declares no
+the response with the request's id; list change notifications on them are
+acted on ("List changes") and other notifications skipped. It declares no
 client capabilities, so a conforming upstream will not return
 `input_required`; if one does anyway, the call fails rather than relaying an
 interactive request the agent never agreed to.
@@ -722,7 +724,8 @@ speak fails the start. One process serves every agent, with requests in
 flight at once matched to answers by id. The server's own requests are
 answered: `ping` with an empty result, anything else (sampling, elicitation,
 roots) with "method not found", since the gateway offers none of them.
-Notifications are read and dropped.
+List change notifications trigger a refresh ("List changes"); other
+notifications are read and dropped.
 
 Configuration is checked at start:
 
@@ -754,6 +757,54 @@ shell or a package runner is stopped with everything it started. A start
 uses pipes created by the gateway, not the `os/exec` copy goroutines, so the
 output of a process that exits right after answering is still read.
 
+## List changes
+
+An upstream announces that its tools, prompts or resources changed with
+`notifications/tools/list_changed`, `notifications/prompts/list_changed` or
+`notifications/resources/list_changed` (`internal/agents/mcp/listchanged.go`,
+`internal/agents/gateway/listchanged.go`). The gateway hears them on three
+paths:
+
+- a stdio server's output;
+- an event stream that answers one of the gateway's requests, in either era;
+- the notification stream of a handshake-era session. When `initialize`
+  promises `listChanged` for any list, the gateway opens a `GET` on the
+  endpoint with the session id and keeps it open: after a drop it opens it
+  again, waiting 1 s, doubling to 30 s while attempts fail, with the last
+  event id as `Last-Event-ID`; a stream silent for 5 minutes (not even a
+  comment) is taken as dead. A `ping` on the stream is answered, and any
+  other server request refused, by POST in the session. 405, or 404 at
+  once, means the server keeps no stream: lists then follow their TTL
+  alone. 404 after a stream was open means the session expired: it is
+  forgotten, and the next request starts a new one with its own stream.
+
+Announcements may be lost while no stream is open, so a stream opened
+again after a drop, a session found gone, and a stdio process started after
+another all count as changes to every list.
+
+Each announcement marks the cached list stale at once: the next caller
+fetches it, whatever its age. Staleness is a generation count, so a fetch
+that began before the announcement does not make the list current. A list
+that was cached is also fetched again in the background, so a changed tool
+or prompt is pinned and quarantined when it changes rather than when an
+agent next asks; a list nobody fetched yet is left for its first caller.
+Background refreshes are coalesced per upstream: the first announcement
+waits 100 ms for others to join it, refreshes start at least 1 s apart, and
+each obeys the 5 s failure backoff, so an upstream that floods
+announcements gets at most one fetch of each list per second, and a failing
+one no more than before. `toolgate_list_changes_total{upstream,list}` counts
+announcements and `toolgate_list_refreshes_total{upstream,list}` the
+background fetches. Close ends the streams and the refreshes.
+
+The gateway's own endpoint still promises agents no list changes (GET is
+405). The MCP server package can serve the notification stream
+(`ServerConfig.ListChanged`): one stream per session, refused with 409 for a
+second, 404 for another agent's or an expired session; pending
+announcements are kept as a set, so a burst is sent once per list and a
+slow reader costs no buffer; a comment every 15 s keeps proxies and the
+client's idle timeout satisfied and ends the stream once its session is
+gone. `authz mcpfake` uses it with `MCPFAKE_LIST_CHANGED=1`.
+
 ## Failures and what toolgate does
 
 | Failure | Behavior |
@@ -773,6 +824,8 @@ output of a process that exits right after answering is still read.
 | Upstream slow | Call cancelled at `timeout_ms`, 504 `-31008` |
 | Stdio upstream exits, hangs or breaks the protocol | Its waiting calls fail with 502 `-31007` (504 `-31008` for the call that found it hung); it is restarted with backoff on the next request. "Stdio upstreams" has each case |
 | Upstream floods | Response capped at `max_response_bytes`, 502 |
+| Upstream floods list change notifications | Coalesced: at most one background fetch of each list per upstream per second, within the failure backoff |
+| Upstream notification stream drops or goes silent | Opened again with backoff (1 s to 30 s); every list is fetched again, since announcements in between were lost |
 | Upstream redirects | Not followed (the credential would go along), 502 |
 | Upstream at concurrency limit | Waits up to 1 s, then 429 `-31009` with `Retry-After` |
 | Gateway restart | Pins, approvals and audit chain persist; rate buckets, quotas and sessions reset |
@@ -794,6 +847,8 @@ output of a process that exits right after answering is still read.
 | Upstream timeout | 100 ms to 120 s (default 10 s) | Configurable per upstream |
 | Stdio upstream message | `max_response_bytes` per line, read through a 64 KiB buffer | A server cannot make the gateway buffer an unbounded line |
 | Stdio upstream command | 64 arguments of 4 KiB, 64 allowed variables | Bounds what configuration hands to `exec` |
+| Notification stream event | `max_response_bytes`, read through a 4 KiB buffer; an event id of 256 bytes | A larger event drops the stream |
+| List refreshes after announcements | One per list per upstream per second, after a 100 ms coalescing wait | An upstream cannot make the gateway hammer it |
 | Signed token size / lifetime | 4 KiB / 1 h default, 24 h max | Short-lived credentials |
 | Open approvals | 16 per agent, 1024 total | Memory and admin attention |
 | Legacy sessions | 32 per agent (LRU), 10,000 total, 30 min idle | Memory; an agent re-initializing in a loop evicts its own |

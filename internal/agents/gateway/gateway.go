@@ -118,6 +118,16 @@ type Gateway struct {
 	// drain, and calls that arrive after it do not wait.
 	waits    context.Context
 	endWaits context.CancelFunc
+
+	// Background refreshes after list changes (listchanged.go), ended by
+	// Close.
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bg        sync.WaitGroup
+	bgMu      sync.Mutex
+	bgClosed  bool
+	listDelay time.Duration
+	listGap   time.Duration
 }
 
 type upstream struct {
@@ -128,12 +138,13 @@ type upstream struct {
 	refreshMu sync.Mutex // one refresh at a time
 	mu        sync.Mutex // guards the fields below
 	tools     map[string]*upTool
-	fetched   time.Time
 	failedAt  time.Time // last failed refresh
 	lastErr   error
+	stamp     listStamp // list changes seen and fetched (listchanged.go)
 
 	res     resourceCache // its resources/list (resources.go)
 	prompts promptCache   // its prompts/list (prompts.go)
+	watch   listWatch     // refreshes after list changes (listchanged.go)
 }
 
 type upTool struct {
@@ -195,6 +206,8 @@ func New(opt Options) (*Gateway, error) {
 		ups:       map[string]*upstream{},
 	}
 	g.waits, g.endWaits = context.WithCancel(context.Background())
+	g.bgCtx, g.bgCancel = context.WithCancel(context.Background())
+	g.listDelay, g.listGap = listChangeDelay, listChangeGap
 	res, err := c.NewResource()
 	if err != nil {
 		return nil, err
@@ -209,9 +222,12 @@ func New(opt Options) (*Gateway, error) {
 		default:
 			h.Set("Authorization", "Bearer "+uc.credential)
 		}
+		u := &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency)}
 		cc := mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
-			Info: mcp.Implementation{Name: "toolgate", Version: Version},
-			HTTP: &http.Client{Transport: opt.Transport, CheckRedirect: mcp.NoRedirects}}
+			Info:          mcp.Implementation{Name: "toolgate", Version: Version},
+			HTTP:          &http.Client{Transport: opt.Transport, CheckRedirect: mcp.NoRedirects},
+			Log:           opt.Log.With("upstream", uc.Name),
+			OnListChanged: func(method string) { g.listChanged(u, method) }}
 		if uc.Command != "" {
 			name := uc.Name
 			cc.Stdio = &mcp.StdioConfig{Command: uc.Command, Args: uc.Args, Env: uc.env,
@@ -220,7 +236,8 @@ func New(opt Options) (*Gateway, error) {
 					g.count("toolgate_stdio_exits_total", metrics.Labels("upstream", name), "Stdio upstream processes that ended other than at shutdown.")
 				}}
 		}
-		g.ups[uc.Name] = &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency), client: mcp.NewClient(cc)}
+		u.client = mcp.NewClient(cc)
+		g.ups[uc.Name] = u
 		g.upNames = append(g.upNames, uc.Name)
 	}
 	sort.Strings(g.upNames)
@@ -260,17 +277,16 @@ func New(opt Options) (*Gateway, error) {
 func (g *Gateway) EndWaits() { g.endWaits() }
 
 // Close delivers the approval events still queued, for up to five
-// seconds, stops the stdio upstreams' processes and closes the approval
-// log. The gateway must not serve calls after it.
+// seconds, ends the background list refreshes and the upstreams'
+// notification streams, stops the stdio upstreams' processes and closes
+// the approval log. The gateway must not serve calls after it.
 func (g *Gateway) Close() error {
 	g.endWaits()
 	errs := []error{g.stopWebhooks()}
+	g.stopRefreshes()
 	var wg sync.WaitGroup
 	for _, u := range g.ups {
-		if u.client.Stdio() {
-			wg.Add(1)
-			go func() { defer wg.Done(); _ = u.client.Close() }()
-		}
+		wg.Go(func() { _ = u.client.Close() })
 	}
 	wg.Wait()
 	return errors.Join(append(errs, g.approvals.Close())...)
@@ -403,18 +419,26 @@ func subjectOf(id *identity.Identity) policy.Subject {
 const refreshBackoff = 5 * time.Second
 
 // toolsOf returns an upstream's tools, refreshing them when older than the
-// upstream's TTL. While a refresh is running, or shortly after one failed,
-// callers get the last good list instead of waiting; only a caller with no
-// list at all waits for the refresh.
+// upstream's TTL or announced changed. While a refresh is running, or
+// shortly after one failed, callers get the last good list instead of
+// waiting; only a caller with no list at all waits for the refresh.
 func (g *Gateway) toolsOf(ctx context.Context, u *upstream) (map[string]*upTool, error) {
+	return g.loadTools(ctx, u, false)
+}
+
+// loadTools is toolsOf; with wait, a caller that has a list waits for a
+// running refresh too and then refreshes unless the list is current, so
+// a refresh started before a change was announced is not taken for one
+// after it.
+func (g *Gateway) loadTools(ctx context.Context, u *upstream, wait bool) (map[string]*upTool, error) {
 	ttl := time.Duration(u.cfg.ToolsTTLSeconds) * time.Second
 	u.mu.Lock()
-	tools, fetched := u.tools, u.fetched
+	tools, fresh := u.tools, u.stamp.fresh(g.now(), ttl)
 	u.mu.Unlock()
-	if tools != nil && g.now().Sub(fetched) < ttl {
+	if tools != nil && fresh {
 		return tools, nil
 	}
-	if tools != nil {
+	if tools != nil && !wait {
 		if !u.refreshMu.TryLock() {
 			return tools, nil // another caller is refreshing
 		}
@@ -423,9 +447,10 @@ func (g *Gateway) toolsOf(ctx context.Context, u *upstream) (map[string]*upTool,
 	}
 	defer u.refreshMu.Unlock()
 	u.mu.Lock()
-	tools, fetched, failedAt, lastErr := u.tools, u.fetched, u.failedAt, u.lastErr
+	tools, fresh = u.tools, u.stamp.fresh(g.now(), ttl)
+	failedAt, lastErr, gen := u.failedAt, u.lastErr, u.stamp.gen
 	u.mu.Unlock()
-	if tools != nil && g.now().Sub(fetched) < ttl {
+	if tools != nil && fresh {
 		return tools, nil // refreshed by another caller while we waited
 	}
 	if !failedAt.IsZero() && g.now().Sub(failedAt) < refreshBackoff {
@@ -448,11 +473,12 @@ func (g *Gateway) toolsOf(ctx context.Context, u *upstream) (map[string]*upTool,
 		}
 		return nil, err
 	}
-	fresh := g.buildTools(ctx, u.cfg.Name, defs)
+	list := g.buildTools(ctx, u.cfg.Name, defs)
 	u.mu.Lock()
-	u.tools, u.fetched, u.failedAt, u.lastErr = fresh, g.now(), time.Time{}, nil
+	u.tools, u.failedAt, u.lastErr = list, time.Time{}, nil
+	u.stamp.fetchedAt(g.now(), gen)
 	u.mu.Unlock()
-	return fresh, nil
+	return list, nil
 }
 
 // buildTools validates upstream definitions and records each one with the

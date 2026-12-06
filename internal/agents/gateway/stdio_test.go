@@ -21,8 +21,10 @@ func TestMain(m *testing.M) {
 }
 
 // serveStdioFake offers echo, pid, env (its environment, one variable per
-// line) and exit (exits without answering).
+// line), exit (exits without answering) and announce (adds a tool named
+// added and sends notifications/tools/list_changed before answering).
 func serveStdioFake() int {
+	added := false
 	in := bufio.NewReader(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
 	text := func(s string) map[string]any {
@@ -48,7 +50,11 @@ func serveStdioFake() int {
 				"serverInfo": map[string]any{"name": "local", "version": "1"}}
 		case "tools/list":
 			var tools []any
-			for _, n := range []string{"echo", "pid", "env", "exit"} {
+			names := []string{"echo", "pid", "env", "exit", "announce"}
+			if added {
+				names = append(names, "added")
+			}
+			for _, n := range names {
 				tools = append(tools, map[string]any{"name": n, "inputSchema": map[string]any{"type": "object"}})
 			}
 			res = map[string]any{"tools": tools}
@@ -64,6 +70,10 @@ func serveStdioFake() int {
 				res = text(strings.Join(os.Environ(), "\n"))
 			case "exit":
 				return 7
+			case "announce", "added":
+				added = true
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+				res = text("announced")
 			}
 		default:
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32601, "message": "no"}})

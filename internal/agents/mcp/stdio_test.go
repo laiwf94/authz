@@ -47,7 +47,8 @@ func TestMain(m *testing.M) {
 // garbage (a line that is not JSON), fail (a JSON-RPC error), ask (sends
 // ping and sampling requests and returns the answers), stderr (writes n
 // lines to standard error), child (starts a sleeping child that shares
-// its output, and returns its pid).
+// its output, and returns its pid), announce (a tools list change
+// notification and a log message before the answer).
 func runStdioFake(mode string) int {
 	if mode == "exit1" {
 		return 1
@@ -129,6 +130,10 @@ func runStdioFake(mode string) int {
 				result(msg.ID, text(strings.Join(env, "\n")))
 			case "pid":
 				result(msg.ID, text(strconv.Itoa(os.Getpid())))
+			case "announce":
+				write(map[string]any{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+				write(map[string]any{"jsonrpc": "2.0", "method": "notifications/message", "params": map[string]any{}})
+				result(msg.ID, text("announced"))
 			case "exit":
 				return 3
 			case "hang":

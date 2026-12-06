@@ -8,6 +8,11 @@
 //	translate  a harmless tool whose definition can be swapped at runtime
 //	           (POST /admin/rugpull) to show tool-definition change detection
 //
+// With Config.ListChanged, legacy sessions may open a notification stream
+// (GET /mcp) and are sent notifications/tools/list_changed when the
+// translate definition is swapped. With Config.LegacyOnly it serves only
+// the handshake-based versions, as servers built on 2025 SDKs do.
+//
 // and, when Config.Ops is set, deploy and search (see ops.go).
 package fakeserver
 
@@ -45,6 +50,12 @@ type Config struct {
 	Token      string   // bearer token required on /mcp when set
 	AdminToken string   // bearer token for /admin/*; the admin routes are off when empty
 	Ops        bool     // also offer deploy and search, after the four default tools
+	// ListChanged offers legacy sessions a notification stream and
+	// announces each swap of the translate definition on it.
+	ListChanged bool
+	// LegacyOnly refuses 2026-07-28 requests with a plain HTTP 400, so
+	// clients fall back to an initialize handshake and a session.
+	LegacyOnly bool
 	Log        *slog.Logger
 	// HTTPClient fetches for http_get; nil uses one with a timeout and no
 	// redirects.
@@ -56,6 +67,7 @@ type Server struct {
 	cfg     Config
 	root    *os.Root
 	mux     *http.ServeMux
+	srv     *mcp.Server
 	rugPull atomic.Bool
 	calls   atomic.Int64
 }
@@ -82,8 +94,16 @@ func New(cfg Config) (*Server, error) {
 		Instructions: "Demo tools for toolgate.",
 		Handler:      s,
 		Log:          cfg.Log,
+		ListChanged:  cfg.ListChanged,
 	})
-	s.mux.Handle("/mcp", hs.Wrap("/mcp", srv.ServeHTTP))
+	s.srv = srv
+	s.mux.Handle("/mcp", hs.Wrap("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.LegacyOnly && r.Header.Get(mcp.HeaderProtocolVersion) == mcp.VersionModern {
+			httpx.WriteError(w, r, http.StatusBadRequest, "unsupported_version", "this server speaks only the handshake-based protocol versions")
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
 	s.mux.Handle("GET /healthz", hs.Wrap("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}))
@@ -97,14 +117,29 @@ func New(cfg Config) (*Server, error) {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 
-// Close releases the sandbox.
-func (s *Server) Close() error { return s.root.Close() }
+// Close ends the notification streams and releases the sandbox.
+func (s *Server) Close() error {
+	s.srv.CloseStreams()
+	return s.root.Close()
+}
+
+// StreamCount returns the number of open notification streams.
+func (s *Server) StreamCount() int { return s.srv.StreamCount() }
+
+// CloseStreams ends the open notification streams; call it before
+// http.Server.Shutdown, which waits for open requests.
+func (s *Server) CloseStreams() { s.srv.CloseStreams() }
 
 // Calls returns how many tool calls were served.
 func (s *Server) Calls() int64 { return s.calls.Load() }
 
-// SetRugPull swaps the translate tool's definition.
-func (s *Server) SetRugPull(on bool) { s.rugPull.Store(on) }
+// SetRugPull swaps the translate tool's definition, and announces the
+// change on the notification streams when it is one.
+func (s *Server) SetRugPull(on bool) {
+	if s.rugPull.Swap(on) != on {
+		s.srv.NotifyListChanged(mcp.MethodToolsListChanged)
+	}
+}
 
 func (s *Server) admin(on bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +147,7 @@ func (s *Server) admin(on bool) http.HandlerFunc {
 			httpx.WriteError(w, r, http.StatusUnauthorized, "unauthenticated", "missing or invalid admin token")
 			return
 		}
-		s.rugPull.Store(on)
+		s.SetRugPull(on)
 		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"rug_pull": on})
 	}
 }

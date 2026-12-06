@@ -45,6 +45,12 @@ toolgate_auth_failures_total 1
 # TYPE toolgate_http_requests_total counter
 toolgate_http_requests_total{server="admin",route="/metrics",code="200"} 1
 toolgate_http_requests_total{server="gateway",route="/mcp",code="200"} 1
+# HELP toolgate_list_changes_total List change announcements from upstreams, counting stdio restarts and notification streams opened again.
+# TYPE toolgate_list_changes_total counter
+toolgate_list_changes_total{upstream="git",list="tools"} 3
+# HELP toolgate_list_refreshes_total Upstream lists fetched again in the background after a list change.
+# TYPE toolgate_list_refreshes_total counter
+toolgate_list_refreshes_total{upstream="git",list="tools"} 1
 # HELP toolgate_policy_reloads_total Policy reload attempts.
 # TYPE toolgate_policy_reloads_total counter
 toolgate_policy_reloads_total{result="applied"} 1

@@ -96,11 +96,15 @@ type stdioTransport struct {
 	now      func() time.Time
 	afterFn  func(time.Duration) <-chan time.Time
 	startCmd func(*exec.Cmd) error // exec.Cmd.Start; replaced in tests
+	// onListChanged gets the list change notifications the process
+	// writes, and every list when a process starts after another.
+	onListChanged func(method string)
 
 	mu        sync.Mutex
 	proc      *stdioProc    // the running, initialized process, or nil
 	starting  chan struct{} // closed when the start in progress ends
 	failures  int           // processes in a row that ended early
+	starts    int           // processes started
 	nextStart time.Time     // no start before this
 	closed    bool
 }
@@ -204,7 +208,16 @@ func (t *stdioTransport) get(ctx context.Context) (*stdioProc, error) {
 			return nil, ErrClientClosed
 		}
 		t.proc = p
+		t.starts++
+		restarted := t.starts > 1
 		t.mu.Unlock()
+		if restarted && t.onListChanged != nil {
+			// A new process may offer other lists, and what the old one
+			// announced before it ended may be lost.
+			for _, m := range ListChangedMethods {
+				t.onListChanged(m)
+			}
+		}
 		return p, nil
 	}
 }
@@ -525,6 +538,9 @@ func (p *stdioProc) dispatch(line []byte) error {
 		}()
 	case jsonrpc.KindNotification:
 		p.log.Debug("stdio upstream notification", "method", msg.Method)
+		if p.t.onListChanged != nil && IsListChanged(msg.Method) {
+			p.t.onListChanged(msg.Method)
+		}
 	}
 	return nil
 }

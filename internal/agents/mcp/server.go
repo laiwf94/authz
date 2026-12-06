@@ -58,6 +58,13 @@ type ServerConfig struct {
 	Now               func() time.Time
 	// Realm is the realm of Bearer challenges; empty is "toolgate".
 	Realm string
+	// ListChanged offers legacy sessions a notification stream (GET with
+	// the session id) and promises list change notifications in their
+	// capabilities; NotifyListChanged sends them (streams.go).
+	ListChanged bool
+	// StreamKeepAlive is how often an idle notification stream gets a
+	// comment; DefaultStreamKeepAlive when zero.
+	StreamKeepAlive time.Duration
 	// Resource makes the server a protected resource: 401 and 403
 	// challenges carry resource_metadata and its scopes, and
 	// MetadataHandler serves its document. SetResource replaces it.
@@ -70,6 +77,7 @@ type Server struct {
 	origins  map[string]bool
 	sessions *sessionStore
 	resource atomic.Pointer[Resource]
+	hub      streamHub // notification streams (streams.go)
 }
 
 // NewServer applies defaults and returns a server.
@@ -97,6 +105,9 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	if cfg.Realm == "" {
 		cfg.Realm = "toolgate"
+	}
+	if cfg.StreamKeepAlive <= 0 {
+		cfg.StreamKeepAlive = DefaultStreamKeepAlive
 	}
 	s := &Server{cfg: cfg, origins: map[string]bool{},
 		sessions: newSessionStore(cfg.SessionIdle, cfg.MaxSessions, cfg.MaxSessionsPerKey, cfg.Now)}
@@ -180,12 +191,18 @@ func (s *Server) originAllowed(r *http.Request) bool {
 // acceptsJSON reports whether the Accept header allows application/json.
 // A missing header accepts anything.
 func acceptsJSON(values []string) bool {
+	return accepts(values, "application/json", "application/*")
+}
+
+// accepts reports whether the Accept header allows the media type mt (or
+// its wildcard wild). A missing header accepts anything.
+func accepts(values []string, mt, wild string) bool {
 	if len(values) == 0 {
 		return true
 	}
 	for _, v := range values {
 		for _, part := range strings.Split(v, ",") {
-			mt, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+			t, params, err := mime.ParseMediaType(strings.TrimSpace(part))
 			if err != nil {
 				continue
 			}
@@ -194,7 +211,7 @@ func acceptsJSON(values []string) bool {
 					continue
 				}
 			}
-			if mt == "application/json" || mt == "application/*" || mt == "*/*" {
+			if t == mt || t == wild || t == "*/*" {
 				return true
 			}
 		}
@@ -208,7 +225,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, nil, jsonrpc.NewError(jsonrpc.CodeInvalidRequest, "origin not allowed"))
 		return
 	}
-	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete && (r.Method != http.MethodGet || !s.cfg.ListChanged) {
 		w.Header().Set("Allow", "POST, DELETE")
 		s.writeError(w, http.StatusMethodNotAllowed, nil, jsonrpc.NewError(jsonrpc.CodeInvalidRequest,
 			"use POST; this server does not offer a standalone SSE stream"))
@@ -220,6 +237,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &Caller{Principal: principal, PrincipalKey: key, Header: r.Header}
+	if r.Method == http.MethodGet {
+		s.openStream(w, r, c)
+		return
+	}
 	if r.Method == http.MethodDelete {
 		s.deleteSession(w, r, c)
 		return

@@ -52,24 +52,29 @@ type promptCache struct {
 	refreshMu sync.Mutex // one refresh at a time
 	mu        sync.Mutex // guards the fields below
 	prompts   map[string]*upPrompt
-	fetched   time.Time
 	failedAt  time.Time
 	lastErr   error
+	stamp     listStamp
 }
 
 // promptsOf returns an upstream's prompts by name, with the refresh rules
 // of toolsOf: the last good list while another caller refreshes or shortly
 // after a failure, and only a caller with no list at all waits.
 func (g *Gateway) promptsOf(ctx context.Context, u *upstream) (map[string]*upPrompt, error) {
+	return g.loadPrompts(ctx, u, false)
+}
+
+// loadPrompts is promptsOf; wait is as for loadTools.
+func (g *Gateway) loadPrompts(ctx context.Context, u *upstream, wait bool) (map[string]*upPrompt, error) {
 	c := &u.prompts
 	ttl := time.Duration(u.cfg.ToolsTTLSeconds) * time.Second
 	c.mu.Lock()
-	list, fetched := c.prompts, c.fetched
+	list, fresh := c.prompts, c.stamp.fresh(g.now(), ttl)
 	c.mu.Unlock()
-	if list != nil && g.now().Sub(fetched) < ttl {
+	if list != nil && fresh {
 		return list, nil
 	}
-	if list != nil {
+	if list != nil && !wait {
 		if !c.refreshMu.TryLock() {
 			return list, nil
 		}
@@ -78,9 +83,10 @@ func (g *Gateway) promptsOf(ctx context.Context, u *upstream) (map[string]*upPro
 	}
 	defer c.refreshMu.Unlock()
 	c.mu.Lock()
-	list, fetched, failedAt, lastErr := c.prompts, c.fetched, c.failedAt, c.lastErr
+	list, fresh = c.prompts, c.stamp.fresh(g.now(), ttl)
+	failedAt, lastErr, gen := c.failedAt, c.lastErr, c.stamp.gen
 	c.mu.Unlock()
-	if list != nil && g.now().Sub(fetched) < ttl {
+	if list != nil && fresh {
 		return list, nil
 	}
 	if !failedAt.IsZero() && g.now().Sub(failedAt) < refreshBackoff {
@@ -103,11 +109,12 @@ func (g *Gateway) promptsOf(ctx context.Context, u *upstream) (map[string]*upPro
 		}
 		return nil, err
 	}
-	fresh := g.buildPrompts(ctx, u.cfg.Name, defs)
+	built := g.buildPrompts(ctx, u.cfg.Name, defs)
 	c.mu.Lock()
-	c.prompts, c.fetched, c.failedAt, c.lastErr = fresh, g.now(), time.Time{}, nil
+	c.prompts, c.failedAt, c.lastErr = built, time.Time{}, nil
+	c.stamp.fetchedAt(g.now(), gen)
 	c.mu.Unlock()
-	return fresh, nil
+	return built, nil
 }
 
 // buildPrompts validates upstream prompt definitions and records each with

@@ -118,6 +118,10 @@ func registerTracks(r *Registry) {
 	r.Counter("toolgate_prompts_quarantined_total", "", "Prompt definitions quarantined after a change.").Inc()
 	r.Gauge("toolgate_prompts_quarantined", "Prompts whose definition changed and awaits review.", func() float64 { return 1 })
 	r.Counter("toolgate_stdio_exits_total", fmt.Sprintf(`upstream=%q`, "git"), "Stdio upstream processes that ended other than at shutdown.").Add(2)
+	r.Counter("toolgate_list_changes_total", fmt.Sprintf(`upstream=%q,list=%q`, "git", "tools"),
+		"List change announcements from upstreams, counting stdio restarts and notification streams opened again.").Add(3)
+	r.Counter("toolgate_list_refreshes_total", fmt.Sprintf(`upstream=%q,list=%q`, "git", "tools"),
+		"Upstream lists fetched again in the background after a list change.").Inc()
 	r.Counter("toolgate_policy_reloads_total", `result="rejected"`, "Policy reload attempts.")
 	r.Counter("toolgate_policy_reloads_total", `result="applied"`, "Policy reload attempts.").Inc()
 }

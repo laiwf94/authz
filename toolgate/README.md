@@ -404,6 +404,19 @@ waiting is killed with its process group. Policy, pins, limits and the
 audit log apply to it as to any upstream. `docs/DESIGN.md`, "Stdio
 upstreams", has the details.
 
+When an upstream says its tools, prompts or resources changed
+(`notifications/tools/list_changed` and the others, on a stdio server's
+output, in an event stream answering a request, or on the `GET` stream a
+handshake-era session keeps open when the server promises them), the
+gateway fetches that list again at once instead of at the end of
+`tools_ttl_seconds`, so a changed definition is quarantined before an agent
+next asks. Announcements are coalesced: at most one refresh of each list
+per upstream per second, however many arrive. A restarted stdio server or a
+reopened stream counts as a change to every list. `docs/DESIGN.md`, "List
+changes", has the details; `authz mcpfake` sends the announcement on each
+rugpull and restore with `MCPFAKE_LIST_CHANGED=1` (and `MCPFAKE_LEGACY=1`
+makes it a handshake-era server, so the gateway keeps a stream open to it).
+
 The audit log is append-only JSONL. Each record carries the SHA-256 of the
 previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or
