@@ -386,6 +386,24 @@ Arguments must be ones the pinned definition declares, with every required
 one present, and every get is audited as `prompt_get` with the arguments
 only as an HMAC. `docs/DESIGN.md`, "Prompts", has the details.
 
+An upstream can also be a local command that speaks MCP over its standard
+input and output, as most published servers do, instead of a URL:
+
+```json
+{"name": "git", "command": "/usr/local/bin/mcp-server-git", "args": ["--repository", "/srv/repo"],
+ "env_allow": ["HOME", "GIT_TOKEN"], "timeout_ms": 10000}
+```
+
+The command must be an absolute path. It is started on first use, with an
+environment of only the variables `env_allow` names (the gateway's own
+`TOOLGATE_` and `AUTHZ_` variables are refused), and supervised: when it
+exits, its unanswered calls fail with 502 `-31007` and the next call starts
+it again, after a backoff that doubles from 250 ms to 30 s while it keeps
+failing. A server that writes nothing for a whole `timeout_ms` with a call
+waiting is killed with its process group. Policy, pins, limits and the
+audit log apply to it as to any upstream. `docs/DESIGN.md`, "Stdio
+upstreams", has the details.
+
 The audit log is append-only JSONL. Each record carries the SHA-256 of the
 previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or

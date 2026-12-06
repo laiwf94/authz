@@ -73,6 +73,9 @@ toolgate_resource_reads_total{upstream="docs",outcome="ok"} 3
 # HELP toolgate_rule_limit_refusals_total Calls refused by a tool rule's own rate limit or daily quota, by rule.
 # TYPE toolgate_rule_limit_refusals_total counter
 toolgate_rule_limit_refusals_total{rule_id="search-cap",limit="rate"} 1
+# HELP toolgate_stdio_exits_total Stdio upstream processes that ended other than at shutdown.
+# TYPE toolgate_stdio_exits_total counter
+toolgate_stdio_exits_total{upstream="git"} 2
 # HELP toolgate_tool_calls_total Tool calls by outcome.
 # TYPE toolgate_tool_calls_total counter
 toolgate_tool_calls_total{upstream="",tool="",outcome="unknown_tool"} 1

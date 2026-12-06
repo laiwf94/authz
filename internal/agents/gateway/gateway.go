@@ -209,10 +209,18 @@ func New(opt Options) (*Gateway, error) {
 		default:
 			h.Set("Authorization", "Bearer "+uc.credential)
 		}
-		g.ups[uc.Name] = &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency),
-			client: mcp.NewClient(mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
-				Info: mcp.Implementation{Name: "toolgate", Version: Version},
-				HTTP: &http.Client{Transport: opt.Transport, CheckRedirect: mcp.NoRedirects}})}
+		cc := mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
+			Info: mcp.Implementation{Name: "toolgate", Version: Version},
+			HTTP: &http.Client{Transport: opt.Transport, CheckRedirect: mcp.NoRedirects}}
+		if uc.Command != "" {
+			name := uc.Name
+			cc.Stdio = &mcp.StdioConfig{Command: uc.Command, Args: uc.Args, Env: uc.env,
+				Log: opt.Log.With("upstream", name),
+				OnExit: func(error) {
+					g.count("toolgate_stdio_exits_total", metrics.Labels("upstream", name), "Stdio upstream processes that ended other than at shutdown.")
+				}}
+		}
+		g.ups[uc.Name] = &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency), client: mcp.NewClient(cc)}
 		g.upNames = append(g.upNames, uc.Name)
 	}
 	sort.Strings(g.upNames)
@@ -252,11 +260,20 @@ func New(opt Options) (*Gateway, error) {
 func (g *Gateway) EndWaits() { g.endWaits() }
 
 // Close delivers the approval events still queued, for up to five
-// seconds, and closes the approval log. The gateway must not serve calls
-// after it.
+// seconds, stops the stdio upstreams' processes and closes the approval
+// log. The gateway must not serve calls after it.
 func (g *Gateway) Close() error {
 	g.endWaits()
-	return errors.Join(g.stopWebhooks(), g.approvals.Close())
+	errs := []error{g.stopWebhooks()}
+	var wg sync.WaitGroup
+	for _, u := range g.ups {
+		if u.client.Stdio() {
+			wg.Add(1)
+			go func() { defer wg.Done(); _ = u.client.Close() }()
+		}
+	}
+	wg.Wait()
+	return errors.Join(append(errs, g.approvals.Close())...)
 }
 
 // Handler returns the agent-facing HTTP handler (/mcp and /healthz).

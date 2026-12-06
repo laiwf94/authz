@@ -79,6 +79,7 @@ const (
 	MethodInitialize  = "initialize"
 	MethodInitialized = "notifications/initialized"
 	MethodPing        = "ping"
+	MethodCancelled   = "notifications/cancelled"
 	MethodDiscover    = "server/discover"
 	MethodToolsList   = "tools/list"
 	MethodToolsCall   = "tools/call"

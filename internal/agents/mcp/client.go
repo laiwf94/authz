@@ -45,6 +45,9 @@ type ClientConfig struct {
 	MaxResponseBytes int64
 	MaxPages         int // tools/list pages followed
 	Info             Implementation
+	// Stdio makes the upstream a local command instead of URL (stdio.go).
+	// MaxResponseBytes then bounds each message it writes.
+	Stdio *StdioConfig
 }
 
 type era int
@@ -69,6 +72,8 @@ type Client struct {
 	era     era
 	session string
 	version string
+
+	stdio *stdioTransport // set for a stdio upstream
 }
 
 // NewClient returns a client. cfg.HTTP must not follow redirects; see
@@ -83,8 +88,25 @@ func NewClient(cfg ClientConfig) *Client {
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{CheckRedirect: NoRedirects}
 	}
-	return &Client{cfg: cfg}
+	c := &Client{cfg: cfg}
+	if cfg.Stdio != nil {
+		c.stdio = newStdioTransport(*cfg.Stdio, cfg.Info, cfg.MaxResponseBytes, &c.nextID)
+	}
+	return c
 }
+
+// Close stops a stdio upstream's process (see StdioConfig.StopTimeout);
+// later calls fail with ErrClientClosed. It does nothing for an HTTP
+// upstream.
+func (c *Client) Close() error {
+	if c.stdio != nil {
+		return c.stdio.close()
+	}
+	return nil
+}
+
+// Stdio reports whether the upstream is a local command.
+func (c *Client) Stdio() bool { return c.stdio != nil }
 
 // NoRedirects is a CheckRedirect function that refuses every redirect. A
 // gateway attaches upstream credentials to its requests; following a redirect
@@ -149,6 +171,11 @@ func (c *Client) state() (era, string, string) {
 // so one ambiguous error (a proxy's HTML 404) cannot pin a modern server to
 // the wrong era; a failed handshake later makes the next call probe again.
 func (c *Client) call(ctx context.Context, method string, params map[string]any, name string, extra http.Header) (json.RawMessage, error) {
+	if c.stdio != nil {
+		// A stdio session is always initialized: the handshake fixes
+		// its version, and there are no headers to carry.
+		return c.stdio.call(ctx, method, params)
+	}
 	e, _, _ := c.state()
 	var modernErr error
 	if e != eraLegacy {

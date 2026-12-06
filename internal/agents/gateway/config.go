@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
@@ -55,10 +58,18 @@ type AgentConfig struct {
 	Limits      *Limits  `json:"limits"`       // overrides the defaults when set
 }
 
-// UpstreamConfig is one upstream MCP server.
+// UpstreamConfig is one upstream MCP server: a URL, or a local command
+// speaking MCP over its standard input and output.
 type UpstreamConfig struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
+	// Command is the absolute path of a stdio server, started on first use
+	// and restarted with backoff when it exits (mcp.StdioConfig). It gets
+	// Args, and an environment of only the variables EnvAllow names, with
+	// the gateway's values; unset ones are left out.
+	Command  string   `json:"command"`
+	Args     []string `json:"args"`
+	EnvAllow []string `json:"env_allow"`
 	// CredentialEnv names the environment variable holding the upstream's
 	// secret. It is sent as "Authorization: Bearer <secret>", or as the raw
 	// value of CredentialHeader when that is set. Agents never see it.
@@ -70,7 +81,17 @@ type UpstreamConfig struct {
 	ToolsTTLSeconds  int    `json:"tools_ttl_seconds"`
 
 	credential string
+	env        []string // NAME=value for each EnvAllow variable that is set
 }
+
+// Limits of stdio upstreams.
+const (
+	MaxStdioArgs     = 64
+	MaxStdioArgBytes = 4096
+	MaxEnvAllow      = 64
+)
+
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 // Timeout returns the call timeout.
 func (u UpstreamConfig) Timeout() time.Duration { return time.Duration(u.TimeoutMS) * time.Millisecond }
@@ -255,9 +276,21 @@ func (u *UpstreamConfig) validate(getenv func(string) string) error {
 	if !policy.ValidUpstream(u.Name) {
 		return errors.New("name must be 1 to 32 lower-case letters, digits, '_' or '-', starting with a letter")
 	}
-	p, err := url.Parse(u.URL)
-	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" || p.User != nil || p.Fragment != "" {
-		return errors.New("url must be an absolute http(s) URL without credentials or fragment")
+	switch {
+	case u.Command != "" && u.URL != "":
+		return errors.New("url and command are exclusive: an upstream is reached one way")
+	case u.Command != "":
+		if err := u.validateStdio(getenv); err != nil {
+			return err
+		}
+	default:
+		if len(u.Args) > 0 || len(u.EnvAllow) > 0 {
+			return errors.New("args and env_allow need command")
+		}
+		p, err := url.Parse(u.URL)
+		if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" || p.User != nil || p.Fragment != "" {
+			return errors.New("url must be an absolute http(s) URL without credentials or fragment")
+		}
 	}
 	if u.TimeoutMS == 0 {
 		u.TimeoutMS = 10_000
@@ -300,6 +333,57 @@ func (u *UpstreamConfig) validate(getenv func(string) string) error {
 		}
 		if strings.ContainsAny(u.credential, "\r\n") {
 			return fmt.Errorf("environment variable %s contains a line break", u.CredentialEnv)
+		}
+	}
+	return nil
+}
+
+// validateStdio checks a stdio upstream and resolves its environment.
+// The command must be an absolute, clean path, so that it does not depend
+// on the gateway's PATH or working directory. The gateway's own variables
+// (TOOLGATE_*, AUTHZ_*) hold its keys and cannot be passed on; nor can a
+// credential, which stdio has no header for: list its variable in
+// env_allow instead.
+func (u *UpstreamConfig) validateStdio(getenv func(string) string) error {
+	if !filepath.IsAbs(u.Command) || filepath.Clean(u.Command) != u.Command || strings.ContainsRune(u.Command, 0) {
+		return errors.New("command must be an absolute, clean path")
+	}
+	if u.CredentialEnv != "" || u.CredentialHeader != "" {
+		return errors.New("credential_env and credential_header are for url upstreams; pass a stdio server its credential with env_allow")
+	}
+	if len(u.Args) > MaxStdioArgs {
+		return fmt.Errorf("args: at most %d", MaxStdioArgs)
+	}
+	for i, a := range u.Args {
+		if len(a) > MaxStdioArgBytes || strings.ContainsRune(a, 0) || !utf8.ValidString(a) {
+			return fmt.Errorf("args[%d]: at most %d bytes of UTF-8 without NUL", i, MaxStdioArgBytes)
+		}
+	}
+	if len(u.EnvAllow) > MaxEnvAllow {
+		return fmt.Errorf("env_allow: at most %d names", MaxEnvAllow)
+	}
+	seen := map[string]bool{}
+	u.env = nil
+	for _, name := range u.EnvAllow {
+		upper := strings.ToUpper(name)
+		switch {
+		case !envNameRe.MatchString(name):
+			return fmt.Errorf("env_allow: %q is not a variable name", name)
+		case strings.HasPrefix(upper, "TOOLGATE_"), strings.HasPrefix(upper, "AUTHZ_"):
+			return fmt.Errorf("env_allow: %s is one of the gateway's own variables", name)
+		case seen[name]:
+			return fmt.Errorf("env_allow: %s is listed twice", name)
+		}
+		seen[name] = true
+		if getenv == nil {
+			continue
+		}
+		v := getenv(name)
+		if strings.ContainsRune(v, 0) {
+			return fmt.Errorf("environment variable %s contains NUL", name)
+		}
+		if v != "" {
+			u.env = append(u.env, name+"="+v)
 		}
 	}
 	return nil
