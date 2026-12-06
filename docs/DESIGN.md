@@ -66,6 +66,29 @@ isolation, conditions, compaction under open readers, change history, a
 concurrent transfer test that checks every snapshot's total, a randomized
 comparison with a model of every revision and, for durable stores, reopening.
 
+### Segments
+
+`internal/platform/segment` is the file format the disk store flushes and
+compacts into: an immutable run of versioned entries `(key, revision,
+value or deletion)` sorted by key and, for one key, newest revision first,
+so the first entry at or after `(key, rev)` is what a reader at `rev`
+sees. Entries sit in 4 KiB data blocks with prefix-compressed keys and a
+restart point every 16 entries, so a lookup binary-searches the restarts
+and decodes at most 16 entries. A block index (each block's last key) and
+a bloom filter over the distinct keys (10 bits per key, about 0.8% false
+positives) are read once when a segment opens; a lookup for a key a
+segment does not hold usually ends at the filter without reading a block.
+Every block, the filter, the index and the 72-byte footer carry a CRC-32C,
+and the reader also checks the order of entries, that the blocks tile the
+file and that each block ends with the key the index names, so a damaged
+or truncated segment fails with `ErrCorrupt` instead of answering wrongly;
+the tests flip every byte and cut the file at every length. On a 4-vCPU
+container, 100,000 relationship keys (53 bytes of key and value each)
+take 26 bytes per entry on disk and 139 ns per entry to write; a lookup
+reads one block from the file in 2.3 µs, a lookup the filter rejects
+costs 95 ns with no allocation, and a full scan 53 ns per entry. The
+reader caches nothing; a block cache belongs to the disk store.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,
