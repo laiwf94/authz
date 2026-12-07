@@ -89,6 +89,56 @@ reads one block from the file in 2.3 µs, a lookup the filter rejects
 costs 95 ns with no allocation, and a full scan 53 ns per entry. The
 reader caches nothing; a block cache belongs to the disk store.
 
+### Disk store
+
+`internal/platform/diskstore` is the `storage.MVCC` on disk: a memtable in
+front of segments, with a write-ahead log for what the memtable holds. A
+commit appends its batch to the active log file (`<seq>.log`, through
+`internal/platform/storage/wal`, fsynced before the commit returns unless
+the store is opened with another sync policy), inserts its versions into
+the active memtable and only then publishes its revision. The memtable is
+a skip list in internal-key order whose nodes never change once linked,
+so readers walk it without a lock while the one writer inserts. At 64 MiB
+(`MemtableSize`) the memtable is frozen behind a new log file and memtable,
+and a background flusher writes it to `<seq>.seg`: a temporary file,
+fsynced, renamed into place, the directory fsynced, and only then are the
+log files it came from removed. Commits wait while four frozen memtables
+(`MaxImmutable`) wait for the flusher, and fail with its error when
+flushing keeps failing; the flusher retries with a backoff from 50 ms to
+5 s.
+
+A read at revision `r` asks the memtables, newest first, then the
+segments, newest first, for the newest version of the key at or before
+`r`; the first answer wins and a deletion marker hides the key. A scan
+merges every memtable and segment in internal-key order and keeps the
+first version at or before `r` of each key. Reads hold a reference to the
+set of memtables and segments they started with, so a flush that runs
+under them changes nothing they see, and a segment file is closed only
+when the last read that uses it ends. Every deletion is kept as a marker,
+even of a key that was not there, so the memtables and segments together
+hold every committed batch: `Changes` reads the memtables' commit logs for
+recent revisions and rebuilds older batches from the segments whose
+revision range covers them.
+
+Open needs no manifest yet, because segments are only ever added: it
+removes `*.tmp` files, opens the segments in sequence order and checks
+that each one's revisions start right after the previous one's, then
+replays the log files, skipping batches a segment already holds and
+refusing a gap. A crash before the rename leaves only the log files; a
+crash after it leaves both, and the replay skips what the segment has; so
+nothing acknowledged is lost at any step of a flush. Each log file starts
+with the store's minimum revision and `Compact` appends the new one, so it
+survives restarts. `Compact` is logical for now: revisions below the
+minimum stop being readable, and the leveled compaction with a manifest
+rewrites segments and drops what only they needed. A `LOCK` file under
+flock keeps a second store out of the directory.
+
+On a 4-vCPU container with 100,000 relationship keys loaded in batches of
+100: a lookup in the memtable takes 0.73 µs with no allocation and one
+across the five segments a 4 MiB memtable flushes them to 1.5 µs; a scan
+costs 37 ns per item from the memtable and 123 ns from segments; and a
+one-relationship commit without fsync takes 2.0 µs.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,
