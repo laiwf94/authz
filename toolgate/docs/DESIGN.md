@@ -805,6 +805,43 @@ slow reader costs no buffer; a comment every 15 s keeps proxies and the
 client's idle timeout satisfied and ends the stream once its session is
 gone. `authz mcpfake` uses it with `MCPFAKE_LIST_CHANGED=1`.
 
+## The fake upstream
+
+`authz mcpfake` (`internal/agents/fakeserver`) is the upstream the tests,
+demos and benchmarks put behind the gateway. It is a real MCP server built
+on the same `internal/agents/mcp` package as the gateway, so its answers
+pass the same checks a gateway applies to any server.
+
+- **Resources** (`MCPFAKE_RESOURCES=1`): every regular file in the sandbox,
+  dot files included so that a rule has a `file:///secrets/.env` to refuse,
+  as `file:///<path>` URIs in lexical order (at most 1,000). A read goes
+  through the `os.Root`, accepts only the exact URI the list gives (no `..`,
+  `%2e`, host, query or fragment), and answers `text` for UTF-8 files and a
+  base64 `blob` otherwise.
+- **Prompts** (`MCPFAKE_PROMPTS=1`): `review_code` and `summarize`. The admin
+  rug pull changes `summarize` as it changes `translate`, and announces
+  `notifications/prompts/list_changed`, so a gateway that pins prompts has a
+  changed one to quarantine. Without these options the server advertises
+  neither capability and answers their methods with -32601, as a tools-only
+  server does.
+- **stdio** (`MCPFAKE_STDIO=1`): one client on standard input and output,
+  logs on standard error. `mcp.Server.ServeStdio` puts each line through the
+  same dispatch as `ServeHTTP`, so a stdio client gets the same handshake,
+  checks and errors: the first `initialize` opens a session that later lines
+  belong to (kept alive while the process runs), at most 16 requests run at
+  once, `notifications/cancelled` ends the request it names as soon as it is
+  read, a line over the body limit is answered with -32700 and skipped,
+  notifications and stray answers get no reply, and list change
+  announcements are written as notifications. The end of input stops it.
+- **Misbehaviour** (`MCPFAKE_MISBEHAVE`, after `MCPFAKE_MISBEHAVE_AFTER`
+  operations counted per process): every later `tools/call`,
+  `resources/read` and `prompts/get` breaks, while listing keeps working.
+  `crash` exits with status 3 without answering, `hang` never answers,
+  `flood` writes 5,000 lines to standard error and answers 16 MiB. They are
+  the servers the gateway's supervision is tested against: a crash is
+  restarted with backoff, a hang is killed at the call's deadline, and a
+  flood is cut at `max_response_bytes` with its standard error rate limited.
+
 ## Failures and what toolgate does
 
 | Failure | Behavior |

@@ -8,12 +8,16 @@
 //	translate  a harmless tool whose definition can be swapped at runtime
 //	           (POST /admin/rugpull) to show tool-definition change detection
 //
-// With Config.ListChanged, legacy sessions may open a notification stream
-// (GET /mcp) and are sent notifications/tools/list_changed when the
-// translate definition is swapped. With Config.LegacyOnly it serves only
-// the handshake-based versions, as servers built on 2025 SDKs do.
-//
 // and, when Config.Ops is set, deploy and search (see ops.go).
+//
+// With Config.Resources it also serves the sandbox's files as resources,
+// and with Config.Prompts two prompts (content.go). With Config.ListChanged,
+// legacy sessions may open a notification stream (GET /mcp) and are sent
+// notifications/tools/list_changed (and prompts/list_changed, with
+// prompts) when the rug pull swaps definitions. With Config.LegacyOnly it
+// serves only the handshake-based versions, as servers built on 2025 SDKs
+// do. ServeStdio serves the same over the stdio transport, and
+// Config.Misbehave makes it crash, hang or flood (misbehave.go).
 package fakeserver
 
 import (
@@ -56,7 +60,16 @@ type Config struct {
 	// LegacyOnly refuses 2026-07-28 requests with a plain HTTP 400, so
 	// clients fall back to an initialize handshake and a session.
 	LegacyOnly bool
-	Log        *slog.Logger
+	Resources  bool // serve the sandbox's files as resources
+	Prompts    bool // serve the review_code and summarize prompts
+	// Misbehave, when set, breaks every operation after the first
+	// MisbehaveAfter. Crash is called for Crash; Noise gets a flood's
+	// lines.
+	Misbehave      Misbehaviour
+	MisbehaveAfter int
+	Crash          func()
+	Noise          io.Writer
+	Log            *slog.Logger
 	// HTTPClient fetches for http_get; nil uses one with a timeout and no
 	// redirects.
 	HTTPClient *http.Client
@@ -70,6 +83,7 @@ type Server struct {
 	srv     *mcp.Server
 	rugPull atomic.Bool
 	calls   atomic.Int64
+	ops     atomic.Int64 // operations, for Misbehave
 }
 
 // New opens the sandbox and builds the routes.
@@ -92,7 +106,7 @@ func New(cfg Config) (*Server, error) {
 	srv := mcp.NewServer(mcp.ServerConfig{
 		Info:         mcp.Implementation{Name: "mcpfake", Version: "1.0.0"},
 		Instructions: "Demo tools for toolgate.",
-		Handler:      s,
+		Handler:      s.handler(),
 		Log:          cfg.Log,
 		ListChanged:  cfg.ListChanged,
 	})
@@ -123,6 +137,13 @@ func (s *Server) Close() error {
 	return s.root.Close()
 }
 
+// ServeStdio serves one client over the stdio transport until in ends
+// (see mcp.Server.ServeStdio). The bearer tokens do not apply: whoever
+// starts the process is its client.
+func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	return s.srv.ServeStdio(ctx, in, out)
+}
+
 // StreamCount returns the number of open notification streams.
 func (s *Server) StreamCount() int { return s.srv.StreamCount() }
 
@@ -138,6 +159,9 @@ func (s *Server) Calls() int64 { return s.calls.Load() }
 func (s *Server) SetRugPull(on bool) {
 	if s.rugPull.Swap(on) != on {
 		s.srv.NotifyListChanged(mcp.MethodToolsListChanged)
+		if s.cfg.Prompts {
+			s.srv.NotifyListChanged(mcp.MethodPromptsListChanged)
+		}
 	}
 }
 
@@ -154,7 +178,7 @@ func (s *Server) admin(on bool) http.HandlerFunc {
 
 // Authenticate implements mcp.Handler.
 func (s *Server) Authenticate(r *http.Request) (any, string, error) {
-	if s.cfg.Token != "" && !httpx.TokenMatches(httpx.Bearer(r), s.cfg.Token) {
+	if s.cfg.Token != "" && !mcp.FromStdio(r) && !httpx.TokenMatches(httpx.Bearer(r), s.cfg.Token) {
 		return nil, "", mcp.NewError(http.StatusUnauthorized, mcp.CodeUnauthenticated, "missing or invalid bearer token")
 	}
 	return nil, "client", nil
@@ -212,6 +236,11 @@ func toolError(format string, args ...any) map[string]any {
 // CallTool implements mcp.Handler.
 func (s *Server) CallTool(ctx context.Context, _ *mcp.Caller, name string, args map[string]any) (map[string]any, error) {
 	s.calls.Add(1)
+	if err := s.misbehave(ctx); err == (floodError{}) {
+		return text(floodText()), nil
+	} else if err != nil {
+		return nil, err
+	}
 	str := func(k string) (string, bool) { v, ok := args[k].(string); return v, ok }
 	switch name {
 	case "echo":

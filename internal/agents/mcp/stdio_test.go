@@ -39,6 +39,7 @@ func TestMain(m *testing.M) {
 //	deaf       answers initialize, then never reads again
 //	closeout   answers initialize, then closes its output and keeps running
 //	stubborn   ignores the end of its input and SIGTERM
+//	server     Server.ServeStdio with stdioTestHandler (stdioserver_test.go)
 //
 // Tools of the ok server: echo, env, pid, exit (exits without answering),
 // hang (stops answering anything), slow (a notification, then the answer
@@ -50,6 +51,9 @@ func TestMain(m *testing.M) {
 // its output, and returns its pid), announce (a tools list change
 // notification and a log message before the answer).
 func runStdioFake(mode string) int {
+	if mode == "server" { // this package's own Server, over stdio
+		return serveStdioServer()
+	}
 	if mode == "exit1" {
 		return 1
 	}

@@ -417,6 +417,14 @@ changes", has the details; `authz mcpfake` sends the announcement on each
 rugpull and restore with `MCPFAKE_LIST_CHANGED=1` (and `MCPFAKE_LEGACY=1`
 makes it a handshake-era server, so the gateway keeps a stream open to it).
 
+`authz mcpfake` can play every kind of upstream the gateway handles:
+`MCPFAKE_RESOURCES=1` serves the sandbox's files as `file:///` resources,
+`MCPFAKE_PROMPTS=1` serves two prompts (the rugpull changes one of them),
+and `MCPFAKE_STDIO=1` serves over standard input and output, so it can be a
+`command` upstream. `MCPFAKE_MISBEHAVE=crash`, `hang` or `flood` breaks every
+call after the first `MCPFAKE_MISBEHAVE_AFTER`, to see what the gateway does
+with a server that exits, stops answering or floods its output.
+
 The audit log is append-only JSONL. Each record carries the SHA-256 of the
 previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or

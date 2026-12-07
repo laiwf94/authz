@@ -28,6 +28,7 @@ type streamHub struct {
 // so a burst of changes to a list is sent once and a slow reader never
 // makes the server buffer more than one notification per list.
 type stream struct {
+	key     string // its key in streamHub.streams, for stdio streams
 	mu      sync.Mutex
 	pending [3]bool // by index in ListChangedMethods
 	wake    chan struct{}

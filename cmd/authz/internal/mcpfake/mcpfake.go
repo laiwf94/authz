@@ -13,6 +13,11 @@
 //	MCPFAKE_OPS          "1" also offers the deploy and search tools (default off)
 //	MCPFAKE_LIST_CHANGED "1" offers legacy sessions a notification stream and announces tool changes on it (default off)
 //	MCPFAKE_LEGACY       "1" serves only the handshake-based protocol versions (default off)
+//	MCPFAKE_RESOURCES    "1" serves the sandbox's files as resources (default off)
+//	MCPFAKE_PROMPTS      "1" serves the review_code and summarize prompts (default off)
+//	MCPFAKE_STDIO        "1" serves one client on standard input and output instead of HTTP (default off)
+//	MCPFAKE_MISBEHAVE    crash, hang or flood: how every operation after the first MCPFAKE_MISBEHAVE_AFTER breaks (default none)
+//	MCPFAKE_MISBEHAVE_AFTER operations served normally first (default 0)
 package mcpfake
 
 import (
@@ -24,6 +29,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,16 +59,45 @@ an error):
                                                   rugpull and restore (default off)
   MCPFAKE_LEGACY       AUTHZ_MCPFAKE_LEGACY       "1" serves only the handshake-based protocol
                                                   versions, as 2025 SDK servers do (default off)
+  MCPFAKE_RESOURCES    AUTHZ_MCPFAKE_RESOURCES    "1" serves every file in the sandbox as a
+                                                  file:///<path> resource (default off)
+  MCPFAKE_PROMPTS      AUTHZ_MCPFAKE_PROMPTS      "1" serves the review_code and summarize prompts;
+                                                  the rug pull also changes summarize (default off)
+  MCPFAKE_STDIO        AUTHZ_MCPFAKE_STDIO        "1" serves one client over standard input and
+                                                  output (newline-delimited JSON-RPC) instead of
+                                                  HTTP, and logs to standard error; the address
+                                                  and tokens are then refused (default off)
+  MCPFAKE_MISBEHAVE    AUTHZ_MCPFAKE_MISBEHAVE    breaks every tools/call, resources/read and
+                                                  prompts/get after the first
+                                                  MCPFAKE_MISBEHAVE_AFTER: "crash" exits with
+                                                  status 3 without answering, "hang" never
+                                                  answers, "flood" writes 5,000 lines to
+                                                  standard error and answers 16 MiB (default none)
+  MCPFAKE_MISBEHAVE_AFTER AUTHZ_MCPFAKE_MISBEHAVE_AFTER
+                                                  operations served normally before misbehaving,
+                                                  counted per process (default 0)
 
-SIGINT or SIGTERM stops it. Exit codes: 0 after a clean stop, 1 when it
-cannot start or fails, 2 for a usage error.
+SIGINT or SIGTERM stops it, and so does the end of standard input with
+MCPFAKE_STDIO. Exit codes: 0 after a clean stop, 1 when it cannot start or
+fails, 2 for a usage error, 3 for a crash.
 `
 
-var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN", "OPS", "LIST_CHANGED", "LEGACY"}
+var envSuffixes = []string{"ADDR", "SANDBOX", "HTTP_ALLOW", "TOKEN", "ADMIN_TOKEN", "OPS", "LIST_CHANGED", "LEGACY",
+	"RESOURCES", "PROMPTS", "STDIO", "MISBEHAVE", "MISBEHAVE_AFTER"}
+
+// CrashCode is the exit status of a crash (MCPFAKE_MISBEHAVE=crash).
+const CrashCode = 3
+
+// procIO is the process the server runs in.
+type procIO struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	exit           func(code int)
+}
 
 // Run is the "authz mcpfake" subcommand.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return runAs(ctx, "authz mcpfake", args, getenv, stdout, stderr)
+	return runAs(ctx, "authz mcpfake", args, getenv, procIO{stdin, stdout, stderr, os.Exit})
 }
 
 // LegacyName is the name of the old mcpfake binary. A binary invoked under
@@ -71,10 +107,11 @@ const LegacyName = "mcpfake"
 // Mcpfake is the fake server under its old name, with "mcpfake" in usage and
 // error messages as the mcpfake binary printed them.
 func Mcpfake(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return runAs(ctx, LegacyName, args, getenv, stdout, stderr)
+	return runAs(ctx, LegacyName, args, getenv, procIO{stdin, stdout, stderr, os.Exit})
 }
 
-func runAs(ctx context.Context, prog string, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+func runAs(ctx context.Context, prog string, args []string, getenv func(string) string, p procIO) int {
+	stderr := p.stderr
 	fs := flag.NewFlagSet(prog, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), strings.Replace(usage, "usage: authz mcpfake", "usage: "+prog, 1)) }
@@ -93,7 +130,7 @@ func runAs(ctx context.Context, prog string, args []string, getenv func(string) 
 		fmt.Fprintln(stderr, prog+":", err)
 		return 2
 	}
-	if err := run(ctx, env, stdout, nil); err != nil {
+	if err := serve(ctx, env, p, nil); err != nil {
 		fmt.Fprintln(stderr, prog+":", err)
 		return 1
 	}
@@ -122,7 +159,12 @@ func compatEnv(getenv func(string) string) (func(string) string, error) {
 	}, nil
 }
 
+// run serves over HTTP, logging to logOut.
 func run(ctx context.Context, getenv func(string) string, logOut io.Writer, ready func(addr string)) error {
+	return serve(ctx, getenv, procIO{stdout: logOut, stderr: logOut, exit: os.Exit}, ready)
+}
+
+func serve(ctx context.Context, getenv func(string) string, p procIO, ready func(addr string)) error {
 	addr := getenv("MCPFAKE_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:9000"
@@ -149,13 +191,59 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	if err != nil {
 		return err
 	}
+	resources, err := flagEnv(getenv, "MCPFAKE_RESOURCES")
+	if err != nil {
+		return err
+	}
+	prompts, err := flagEnv(getenv, "MCPFAKE_PROMPTS")
+	if err != nil {
+		return err
+	}
+	stdio, err := flagEnv(getenv, "MCPFAKE_STDIO")
+	if err != nil {
+		return err
+	}
+	mis, err := fakeserver.ParseMisbehaviour(getenv("MCPFAKE_MISBEHAVE"))
+	if err != nil {
+		return fmt.Errorf("MCPFAKE_MISBEHAVE: %w", err)
+	}
+	after := 0
+	if v := getenv("MCPFAKE_MISBEHAVE_AFTER"); v != "" {
+		if after, err = strconv.Atoi(v); err != nil || after < 0 || after > 1_000_000 {
+			return fmt.Errorf("MCPFAKE_MISBEHAVE_AFTER must be a number from 0 to 1000000, not %q", v)
+		}
+		if mis == "" {
+			return errors.New("MCPFAKE_MISBEHAVE_AFTER needs MCPFAKE_MISBEHAVE")
+		}
+	}
+	logOut := p.stdout
+	if stdio {
+		for _, k := range []string{"MCPFAKE_ADDR", "MCPFAKE_TOKEN", "MCPFAKE_ADMIN_TOKEN", "MCPFAKE_LEGACY"} {
+			if getenv(k) != "" {
+				return fmt.Errorf("%s does not apply with MCPFAKE_STDIO=1", k)
+			}
+		}
+		logOut = p.stderr // standard output carries the protocol
+	}
 	log := slog.New(slog.NewJSONHandler(logOut, nil))
 	srv, err := fakeserver.New(fakeserver.Config{Sandbox: sandbox, HTTPAllow: allow,
-		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Ops: ops, ListChanged: listChanged, LegacyOnly: legacy, Log: log})
+		Token: getenv("MCPFAKE_TOKEN"), AdminToken: getenv("MCPFAKE_ADMIN_TOKEN"), Ops: ops, ListChanged: listChanged, LegacyOnly: legacy,
+		Resources: resources, Prompts: prompts, Misbehave: mis, MisbehaveAfter: after,
+		Crash: func() { p.exit(CrashCode) }, Noise: p.stderr, Log: log})
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
+	if stdio {
+		if p.stdin == nil {
+			return errors.New("MCPFAKE_STDIO=1 needs standard input")
+		}
+		log.Info("serving on standard input and output", "sandbox", sandbox)
+		if err := srv.ServeStdio(ctx, p.stdin, p.stdout); err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+		return nil
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
