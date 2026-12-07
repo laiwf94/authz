@@ -17,6 +17,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("GATEWAY_STDIO_FAKE") != "" {
 		os.Exit(serveStdioFake())
 	}
+	if os.Getenv("GATEWAY_STDIO_MCPFAKE") != "" {
+		os.Exit(serveStdioMcpfake())
+	}
 	os.Exit(m.Run())
 }
 
