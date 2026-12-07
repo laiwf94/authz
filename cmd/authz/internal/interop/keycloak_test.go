@@ -57,6 +57,10 @@ type world struct {
 	dir      string
 	logs     *syncBuf
 	opts     options
+	spCert   *x509.Certificate // the gateway's SAML certificate
+	// saml lists the gateway's SAML providers, whose sign-ins end at
+	// /saml/<id>/acs instead of /callback/<id>.
+	saml map[string]bool
 }
 
 // options adds to the realm and to the gateway's OpenID Connect provider
@@ -64,6 +68,12 @@ type world struct {
 type options struct {
 	realm map[string]any // more realm representation fields
 	corp  map[string]any // more fields of the "corp" provider
+	// clients are more Keycloak clients and providers more gateway
+	// providers, made once the gateway's address is known; env adds to
+	// the gateway's variables.
+	clients   func(w *world) []any
+	providers func(w *world) []any
+	env       func(w *world) map[string]string
 }
 
 type syncBuf struct {
@@ -89,7 +99,27 @@ func newWorld(t *testing.T, realm string) *world { return newWorldWith(t, realm,
 
 func newWorldWith(t *testing.T, realm string, opts options) *world {
 	t.Helper()
-	w := &world{t: t, kc: strings.TrimSuffix(mustEnv(t, "KEYCLOAK_URL"), "/"), realm: realm, dir: t.TempDir(), logs: &syncBuf{}, opts: opts}
+	w := newGatewayWorld(t)
+	w.kc, w.realm, w.opts = strings.TrimSuffix(mustEnv(t, "KEYCLOAK_URL"), "/"), realm, opts
+	w.saml["partner"] = true
+	w.spCert = w.spKeys()
+	w.createRealm()
+	t.Cleanup(func() { w.admin(http.MethodDelete, "", nil) })
+
+	code, descriptor := w.get(w.kc + "/realms/" + realm + "/protocol/saml/descriptor")
+	if code != http.StatusOK {
+		t.Fatalf("SAML descriptor: %d %s", code, descriptor)
+	}
+	w.write("idp.xml", []byte(descriptor))
+	w.startGateway()
+	return w
+}
+
+// newGatewayWorld picks the gateway's two loopback ports and makes the
+// transport that trusts the interop CA, before any provider exists.
+func newGatewayWorld(t *testing.T) *world {
+	t.Helper()
+	w := &world{t: t, dir: t.TempDir(), logs: &syncBuf{}, saml: map[string]bool{}}
 	caFile := mustEnv(t, "INTEROP_CA")
 	pemCA, err := os.ReadFile(caFile)
 	if err != nil {
@@ -114,17 +144,6 @@ func newWorldWith(t *testing.T, realm string, opts options) *world {
 	}
 	w.adminURL = "https://" + l.Addr().String()
 	l.Close()
-
-	spCert := w.spKeys()
-	w.createRealm(spCert)
-	t.Cleanup(func() { w.admin(http.MethodDelete, "", nil) })
-
-	code, descriptor := w.get(w.kc + "/realms/" + realm + "/protocol/saml/descriptor")
-	if code != http.StatusOK {
-		t.Fatalf("SAML descriptor: %d %s", code, descriptor)
-	}
-	w.write("idp.xml", []byte(descriptor))
-	w.startGateway(caFile)
 	return w
 }
 
@@ -137,7 +156,7 @@ func (w *world) spKeys() *x509.Certificate {
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "authz interop SP"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature}
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		w.t.Fatal(err)
@@ -168,7 +187,7 @@ func user(name, first, pass string) map[string]any {
 // that is told about logouts on the back channel, and a SAML client that
 // verifies the gateway's signatures and sends it LogoutRequests on the
 // back channel (POST binding).
-func (w *world) createRealm(spCert *x509.Certificate) {
+func (w *world) createRealm() {
 	w.t.Helper()
 	if code, body := w.admin(http.MethodDelete, "", nil); code != http.StatusNoContent && code != http.StatusNotFound {
 		w.t.Fatalf("deleting realm %s: %d %s", w.realm, code, body)
@@ -195,7 +214,7 @@ func (w *world) createRealm(spCert *x509.Certificate) {
 			"saml.server.signature":                   "true",
 			"saml.assertion.signature":                "true",
 			"saml.client.signature":                   "true",
-			"saml.signing.certificate":                base64.StdEncoding.EncodeToString(spCert.Raw),
+			"saml.signing.certificate":                base64.StdEncoding.EncodeToString(w.spCert.Raw),
 			"saml.signature.algorithm":                "RSA_SHA256",
 			"saml_signature_canonicalization_method":  "http://www.w3.org/2001/10/xml-exc-c14n#",
 			"saml.authnstatement":                     "true",
@@ -209,6 +228,9 @@ func (w *world) createRealm(spCert *x509.Certificate) {
 	rep := map[string]any{"realm": w.realm, "enabled": true, "sslRequired": "external",
 		"users":   []any{user("alice", "Alice", alicePass), user("bob", "Bob", bobPass)},
 		"clients": []any{oidcClient, samlClient}}
+	if w.opts.clients != nil {
+		rep["clients"] = append(rep["clients"].([]any), w.opts.clients(w)...)
+	}
 	for k, v := range w.opts.realm {
 		rep[k] = v
 	}
@@ -217,40 +239,63 @@ func (w *world) createRealm(spCert *x509.Certificate) {
 	}
 }
 
-// startGateway runs "authz gateway" in this process, as the binary does,
-// until the test ends.
-func (w *world) startGateway(caFile string) {
+// startGateway runs "authz gateway" in this process against the realm.
+func (w *world) startGateway() {
 	w.t.Helper()
 	corp := map[string]any{"id": "corp", "type": "oidc", "display_name": "Keycloak (OpenID Connect)",
 		"issuer": w.kc + "/realms/" + w.realm, "client_id": clientID, "client_secret_env": "INTEROP_CLIENT_SECRET",
-		"ca_file": caFile, "post_logout_redirect_url": w.public + "/logged-out"}
+		"ca_file": mustEnv(w.t, "INTEROP_CA"), "post_logout_redirect_url": w.public + "/logged-out"}
 	for k, v := range w.opts.corp {
 		corp[k] = v
 	}
+	providers := []any{
+		corp,
+		map[string]any{"id": "partner", "type": "saml", "display_name": "Keycloak (SAML)",
+			"idp_metadata_file": filepath.Join(w.dir, "idp.xml"), "sp_key_file": filepath.Join(w.dir, "sp-key.pem"),
+			"sp_cert_file": filepath.Join(w.dir, "sp.pem"), "sign_requests": true, "email_attribute": "email"},
+	}
+	if w.opts.providers != nil {
+		providers = append(providers, w.opts.providers(w)...)
+	}
+	env := map[string]string{"INTEROP_CLIENT_SECRET": clientSecret}
+	if w.opts.env != nil {
+		for k, v := range w.opts.env(w) {
+			env[k] = v
+		}
+	}
+	w.runGateway(providers, env)
+}
+
+// runGateway runs "authz gateway" in this process, as the binary does,
+// until the test ends, with these providers on one app that lets any
+// signed-in user in, and more variables in env.
+func (w *world) runGateway(providers []any, more map[string]string) {
+	w.t.Helper()
+	var ids []string
+	for _, p := range providers {
+		ids = append(ids, p.(map[string]any)["id"].(string))
+	}
 	cfg := map[string]any{
 		"public_url": w.public,
-		"providers": []any{
-			corp,
-			map[string]any{"id": "partner", "type": "saml", "display_name": "Keycloak (SAML)",
-				"idp_metadata_file": filepath.Join(w.dir, "idp.xml"), "sp_key_file": filepath.Join(w.dir, "sp-key.pem"),
-				"sp_cert_file": filepath.Join(w.dir, "sp.pem"), "sign_requests": true, "email_attribute": "email"},
-		},
-		"apps": []any{map[string]any{"id": "whoami", "hosts": []string{w.host}, "providers": []string{"corp", "partner"},
+		"providers":  providers,
+		"apps": []any{map[string]any{"id": "whoami", "hosts": []string{w.host}, "providers": ids,
 			"allow": map[string]any{"any_user": true}}},
 	}
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	key := make([]byte, 32)
 	rand.Read(key)
 	env := map[string]string{
-		"WICKET_CONFIG":         w.write("gateway.json", b),
-		"WICKET_COOKIE_KEYS":    hex.EncodeToString(key),
-		"WICKET_ADDR":           w.host,
-		"WICKET_ADMIN_ADDR":     strings.TrimPrefix(w.adminURL, "https://"),
-		"WICKET_TLS_CERT":       mustEnv(w.t, "INTEROP_TLS_CERT"),
-		"WICKET_TLS_KEY":        mustEnv(w.t, "INTEROP_TLS_KEY"),
-		"WICKET_LOGIN_RATE":     "1000",
-		"WICKET_LOG_LEVEL":      "debug",
-		"INTEROP_CLIENT_SECRET": clientSecret,
+		"WICKET_CONFIG":      w.write("gateway.json", b),
+		"WICKET_COOKIE_KEYS": hex.EncodeToString(key),
+		"WICKET_ADDR":        w.host,
+		"WICKET_ADMIN_ADDR":  strings.TrimPrefix(w.adminURL, "https://"),
+		"WICKET_TLS_CERT":    mustEnv(w.t, "INTEROP_TLS_CERT"),
+		"WICKET_TLS_KEY":     mustEnv(w.t, "INTEROP_TLS_KEY"),
+		"WICKET_LOGIN_RATE":  "1000",
+		"WICKET_LOG_LEVEL":   "debug",
+	}
+	for k, v := range more {
+		env[k] = v
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
@@ -422,6 +467,11 @@ type browser struct {
 	name string
 	c    *http.Client
 	jar  *cookiejar.Jar
+	// authorize is where the last signIn's login sent the browser at the
+	// provider.
+	authorize *url.URL
+	// samlResponse is the last SAMLResponse it posted, base64 as sent.
+	samlResponse string
 }
 
 func (w *world) browser(name string) *browser {
@@ -539,6 +589,9 @@ func (b *browser) next(resp *http.Response, page, user, pass string) (*http.Resp
 		}
 		for _, n := range []string{"SAMLResponse", "SAMLRequest", "session_code"} {
 			if f, ok := findForm(page, n); ok {
+				if n == "SAMLResponse" {
+					b.samlResponse = f.fields.Get(n)
+				}
 				return b.submit(resp, f)
 			}
 		}
@@ -556,8 +609,15 @@ func (b *browser) onGateway(resp *http.Response, path string) bool {
 // and stops once the gateway has answered its callback.
 func (b *browser) signIn(provider, user, pass string) {
 	b.w.t.Helper()
-	cb := map[string]string{"corp": "/callback/corp", "partner": "/saml/partner/acs"}[provider]
+	cb := "/callback/" + provider
+	if b.w.saml[provider] {
+		cb = "/saml/" + provider + "/acs"
+	}
 	resp, page := b.do(http.MethodGet, b.w.public+"/login?app=whoami&provider="+provider, nil)
+	b.authorize = nil
+	if loc, err := resp.Location(); err == nil && loc.Host != b.w.host {
+		b.authorize = loc
+	}
 	for range 12 {
 		if b.onGateway(resp, cb) {
 			if resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {

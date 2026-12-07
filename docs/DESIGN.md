@@ -629,6 +629,41 @@ end at their next revalidation, within one interval and one 10 s scheduler
 tick, as `refresh_refused`
 ([wicket/docs/DESIGN.md](../wicket/docs/DESIGN.md#logout-interop-with-keycloak)).
 
+**Interop matrix** (#88). `.github/workflows/interop.yml` runs the
+gateway against Keycloak (`TestKeycloakMatrix`) and SimpleSAMLphp
+(`TestSimpleSAMLphp`, the community test IdP image pinned by digest, behind
+Apache's TLS with its metadata directory mounted so the test can rewrite
+it), one subtest per row:
+
+| Row | Keycloak | SimpleSAMLphp |
+| --- | --- | --- |
+| Code flow, S256 PKCE required by the client | yes | - |
+| `private_key_jwt`, keys fetched from `/jwks/client` | yes | - |
+| Pushed authorization request required by the client (`par` `always`) | yes | - |
+| SAML response and assertion both signed | yes | yes |
+| SAML assertion encrypted to the SP certificate | AES-256-GCM, RSA-OAEP | AES-128-CBC, RSA-OAEP-MGF1P |
+| Signed metadata over https, refreshed on its schedule | - | yes |
+| Key rotation mid-run | realm key and client key | IdP signing key |
+
+The tests read what reached the browser, not only the outcome: the
+authorization URL carries an S256 challenge, or only `client_id` and a
+`request_uri` when pushed; the posted SAMLResponse has a signature on the
+response and one on the assertion, or no assertion in the clear.
+
+Keycloak's rotation adds an RS256 realm key at a higher priority and
+disables the old one, so every later token has a kid the gateway has not
+seen; after its one-minute refetch bound it signs in through every OpenID
+row again. In the same minute the gateway's client ring (20 s rotation)
+moves past the keys Keycloak cached at the first `private_key_jwt`
+sign-in, so Keycloak must fetch `/jwks/client` again. SimpleSAMLphp's
+rotation is the operator's: the IdP announces its next certificate
+(`new_certificate`) in metadata signed by a separate metadata key, the
+gateway takes the update on its one-minute refresh, the IdP switches to
+the new key, and both SAML providers sign in again with responses that
+name only the new certificate. Switching before the refresh fails as
+`signature_invalid`. Keycloak's SAML descriptor is unsigned, so signed
+metadata refresh is a SimpleSAMLphp row.
+
 **Back-channel logout** (#79). `POST /backchannel-logout/{provider}`
 accepts OpenID Connect Back-Channel Logout 1.0 logout tokens. The session
 store indexes sessions by subject and by the provider's `sid` from the ID

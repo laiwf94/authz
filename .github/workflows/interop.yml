@@ -13,6 +13,24 @@
 #     signed out of the gateway at the next revalidation (30 s interval,
 #     within 45 s), refused even under on_failure "grace", while another
 #     user is confirmed on rotated single-use refresh tokens.
+# And the interop matrix (#88), each row a subtest:
+#
+#   row                                 Keycloak  SimpleSAMLphp
+#   code flow with S256 PKCE            yes       -
+#   private_key_jwt (/jwks/client)      yes       -
+#   pushed authorization request        yes       -
+#   SAML signed response and assertion  yes       yes
+#   SAML encrypted assertion            yes       yes
+#   signed metadata refresh             -         yes
+#   key rotation mid-run                yes       yes
+#
+# Keycloak's rotation is a new realm signing key with the old one disabled
+# while the gateway's client key ring rotates past the keys Keycloak
+# cached; SimpleSAMLphp's is its signing key announced in signed metadata,
+# taken by the gateway on its refresh schedule, then switched to. Keycloak
+# publishes no signed SAML metadata, so the refresh rows run against
+# SimpleSAMLphp (scripts/interop-simplesamlphp.sh, the image pinned by
+# digest).
 # The tests are in cmd/authz/internal/interop, built with -tags interop.
 name: interop
 
@@ -36,5 +54,16 @@ jobs:
           go-version-file: go.mod
       - name: Vet (interop)
         run: go vet -tags interop ./cmd/authz/internal/interop
-      - name: Keycloak back-channel logout, SAML single logout and revalidation
+      - name: Keycloak back-channel logout, SAML single logout, revalidation and the matrix
         run: ./scripts/interop-keycloak.sh -race
+
+  simplesamlphp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: SimpleSAMLphp signed and encrypted assertions, signed metadata refresh and key rotation
+        run: ./scripts/interop-simplesamlphp.sh -race

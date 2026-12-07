@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Interop with Keycloak (#79): OpenID Connect back-channel logout, SAML
 # single logout and revalidation of a disabled user between
-# `authz gateway` and a real Keycloak. It makes a
+# `authz gateway` and a real Keycloak, and Keycloak's rows of the interop
+# matrix (#88): code flow with PKCE, private_key_jwt, PAR, signed and
+# encrypted SAML assertions and key rotation mid-run. It makes a
 # throwaway CA and one TLS certificate for localhost and 127.0.0.1 (Keycloak
 # serves on https://localhost:8443 and trusts the CA, so it can post logouts
 # to the gateway on 127.0.0.1), starts Keycloak with a random admin password,
@@ -73,7 +75,7 @@ done
 export KEYCLOAK_URL="$KC_URL" INTEROP_CA="$WORK/certs/ca.pem"
 export INTEROP_TLS_CERT="$WORK/certs/tls.pem" INTEROP_TLS_KEY="$WORK/certs/tls-key.pem"
 cd "$ROOT"
-if ! go test -tags interop -count=1 -v "$@" ./cmd/authz/internal/interop; then
+if ! go test -tags interop -count=1 -v -run '^TestKeycloak' "$@" ./cmd/authz/internal/interop; then
   echo "--- Keycloak log"
   kc_logs
   exit 1

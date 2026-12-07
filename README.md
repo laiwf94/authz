@@ -413,6 +413,17 @@ user's refresh with `invalid_grant`, which ends the session at once
 (`authn.session_ended`, reason `refresh_refused`); the grace only covers a
 provider that can't be asked.
 
+The same workflow runs an interop matrix against Keycloak and SimpleSAMLphp
+(#88): the code flow with S256 PKCE, `private_key_jwt` with Keycloak
+fetching the gateway's `/jwks/client`, a pushed authorization request that
+Keycloak requires, signed and encrypted SAML assertions from both, signed
+SimpleSAMLphp metadata refreshed on its schedule, and a key rotation in the
+middle of each run that needs no restart: a new Keycloak realm key with the
+old one disabled while the gateway's client key ring rotates, and a
+SimpleSAMLphp signing key announced in signed metadata before it is used
+(`./scripts/interop-keycloak.sh -run TestKeycloakMatrix`,
+`./scripts/interop-simplesamlphp.sh`).
+
 The end-to-end responses are pinned byte for byte in golden transcripts
 recorded from wicket before the move, and CI replays them through
 `authz gateway` started from a wicket config file. Proxy snippets and the
