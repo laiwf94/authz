@@ -120,24 +120,78 @@ hold every committed batch: `Changes` reads the memtables' commit logs for
 recent revisions and rebuilds older batches from the segments whose
 revision range covers them.
 
-Open needs no manifest yet, because segments are only ever added: it
-removes `*.tmp` files, opens the segments in sequence order and checks
-that each one's revisions start right after the previous one's, then
-replays the log files, skipping batches a segment already holds and
-refusing a gap. A crash before the rename leaves only the log files; a
-crash after it leaves both, and the replay skips what the segment has; so
-nothing acknowledged is lost at any step of a flush. Each log file starts
-with the store's minimum revision and `Compact` appends the new one, so it
-survives restarts. `Compact` is logical for now: revisions below the
-minimum stop being readable, and the leveled compaction with a manifest
-rewrites segments and drops what only they needed. A `LOCK` file under
-flock keeps a second store out of the directory.
+Segments are kept in levels. A flush adds a segment to level 0, where
+each segment holds a run of revisions and keys may overlap. Below it, each
+level is one sorted run cut into segments of about 32 MiB
+(`TargetFileSize`) whose key ranges do not overlap; level 1 may hold
+256 MiB (`BaseLevelSize`) and each level below ten times
+(`LevelMultiplier`) the one above, down to level 6 (`MaxLevels`), which
+has no limit. For any key, every version in a level is newer than every
+version in the levels below, so a read asks the level-0 segments newest
+first and then at most one segment per level, found by binary search on
+key ranges, and stops at the first version at or before its revision.
+Scans merge the memtables, each level-0 segment and one iterator per
+lower level that walks its segments in order.
+
+A background compactor picks the level with the highest score: level 0's
+segment count over four (`L0Trigger`), or a lower level's bytes over its
+target. Level 0 is merged whole with the level-1 segments its key range
+overlaps; a lower level gives its next segment after the last one it
+compacted (round-robin by key) and merges it with the segments it
+overlaps one level down. A lone segment that overlaps nothing below and
+holds no version at or below the minimum revision is moved down by the
+manifest alone, unrewritten. Outputs are cut at key boundaries, never
+inside one key's versions, so a level's segments stay disjoint. Commits
+wait while level 0 has twelve segments (`L0Stop`), and fail with the
+compaction's error while it keeps failing, which bounds what a read
+looks at. `CompactAll` merges every segment into the lowest level that
+holds one.
+
+Compactions are the garbage collector. Of a key's versions at or below
+the minimum revision only the newest is written out, because a snapshot
+at the minimum revision needs it and nothing needs the older ones; and
+that one is dropped too when it is a deletion and no level below the
+output may hold the key, since there is then nothing for it to hide.
+Every version after the minimum revision stays, so `Changes` from the
+minimum revision on still rebuilds every batch. `Compact` itself stays
+logical: it moves the minimum revision and wakes the compactor, and the
+space comes back as compactions pass over the segments that hold it.
+
+`MANIFEST` names the live segments and their levels, the newest revision
+the segments hold and the minimum revision compactions have used. It is
+rewritten whole for every flush and compaction: written to
+`MANIFEST.tmp`, fsynced, renamed over `MANIFEST` and the directory
+fsynced, with a CRC-32C over its contents. A flush writes its segment,
+then the manifest naming it, then removes its log files; a compaction
+writes and fsyncs its outputs, then the manifest that names them in
+place of its inputs, and the inputs are removed when the last read using
+them ends. Open removes `*.tmp`, opens exactly the segments the manifest
+names (a missing one is damage), removes every other segment (what an
+unfinished flush or compaction left), checks that the level-0 segments'
+revisions follow on without a gap up to the manifest's newest revision,
+that each lower level is sorted and disjoint and older than level 0, and
+then replays the log files past the manifest's revision. A crash before
+the manifest's rename leaves the old manifest and the inputs or log
+files it needs; a crash after it leaves the new one, and the replaced
+files are removed; so nothing acknowledged is lost at any step of a flush
+or a compaction. When the directory sync after a rename fails, the new
+files are kept until the next manifest is written, since either manifest
+may be the one a crash leaves. The minimum revision is the larger of the
+manifest's and the one the log files carry, so a collection survives a
+restart even when the log record of the minimum revision did not reach
+the disk. A directory written before manifests opens with its segments
+in level 0. A `LOCK` file under flock keeps a second store out of the
+directory.
 
 On a 4-vCPU container with 100,000 relationship keys loaded in batches of
 100: a lookup in the memtable takes 0.73 µs with no allocation and one
 across the five segments a 4 MiB memtable flushes them to 1.5 µs; a scan
 costs 37 ns per item from the memtable and 123 ns from segments; and a
-one-relationship commit without fsync takes 2.0 µs.
+one-relationship commit without fsync takes 2.0 µs. With those 100,000
+relationships written three times over (the last time a deletion for one
+in ten) and the minimum revision at the head, `CompactAll` merges the 13
+level-0 segments, 7.4 MB, at 88 MB/s into one level-1 segment 31% of
+their size, and a lookup goes from 2.5 µs to 2.4 µs.
 
 ### Commit times and expiring relationships
 

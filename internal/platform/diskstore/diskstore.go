@@ -26,31 +26,52 @@
 // The directory holds:
 //
 //	LOCK                     held while a store has the directory open
+//	MANIFEST                 the segments in use and their levels
 //	<20-digit seq>.log       a write-ahead log file
 //	<20-digit seq>.seg       a segment
-//	*.tmp                    a segment being written; removed by Open
+//	*.tmp                    a segment or manifest being written; removed by Open
 //
-// Open loads the segments in sequence order, checks that their revisions
-// follow one another without a gap, and replays the log files, skipping
-// batches a segment already holds, so a crash at any point of a flush
-// loses nothing that was acknowledged. Each log file begins with the
-// store's minimum revision and Compact appends the new one, so the
+// Segments are kept in levels. A flush adds a segment to level 0, whose
+// segments each hold a run of revisions and may overlap in keys. Below
+// it, each level is one sorted run split into segments of about
+// Options.TargetFileSize whose key ranges do not overlap, and holds ten
+// times (Options.LevelMultiplier) the bytes of the level above it. For
+// any one key, every version in a level is newer than every version in
+// the levels below, so a read stops at the first version at or before its
+// revision. A background compactor merges level 0 into level 1 when it
+// has Options.L0Trigger segments, and a segment of a level that is over
+// its size into the segments it overlaps one level down, so a read looks
+// in at most L0Stop level-0 segments and one segment per level (commits
+// wait while level 0 has Options.L0Stop segments). A compaction writes
+// its output segments, then a new manifest naming them in place of its
+// inputs; the inputs are removed once no read uses them. Compactions drop
+// what no readable revision needs: of the versions of a key at or below
+// the minimum revision only the newest is kept, and not even that one
+// when it is a deletion and no lower level holds the key. Changes after
+// the minimum revision need every version after it, which stay.
+//
+// Open reads the manifest, removes the segments it does not name (left
+// by a flush or compaction that did not finish), checks that the level-0
+// segments' revisions follow one another without a gap up to the
+// manifest's newest revision, and replays the log files, skipping batches
+// a segment already holds, so a crash at any point of a flush or a
+// compaction loses nothing that was acknowledged. Each log file begins
+// with the store's minimum revision and Compact appends the new one, and
+// the manifest records the minimum revision compactions have used, so the
 // minimum revision survives a restart.
-//
-// Compact here is logical: revisions below the minimum stop being
-// readable, and the versions they alone need stay on disk until the
-// segment compaction in a later change rewrites them.
 package diskstore
 
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,8 +93,14 @@ var (
 
 // Defaults for Options.
 const (
-	DefaultMemtableSize = 64 << 20
-	DefaultMaxImmutable = 4
+	DefaultMemtableSize    = 64 << 20
+	DefaultMaxImmutable    = 4
+	DefaultL0Trigger       = 4
+	DefaultL0Stop          = 12
+	DefaultTargetFileSize  = 32 << 20
+	DefaultBaseLevelSize   = 256 << 20
+	DefaultLevelMultiplier = 10
+	DefaultMaxLevels       = 6
 )
 
 // maxRecord bounds one framed log line: a batch of up to 768 MiB encoded.
@@ -93,8 +120,29 @@ type Options struct {
 	Sync wal.SyncPolicy
 	// SyncInterval is the period for wal.SyncInterval.
 	SyncInterval time.Duration
-	// Segment configures the segments flushes write.
+	// Segment configures the segments flushes and compactions write.
 	Segment segment.Options
+
+	// L0Trigger is how many level-0 segments start a compaction into
+	// level 1. Default 4.
+	L0Trigger int
+	// L0Stop is how many level-0 segments make commits wait for a
+	// compaction. Default 12; at least L0Trigger.
+	L0Stop int
+	// TargetFileSize is the size at which a compaction starts a new
+	// output segment. Default 32 MiB.
+	TargetFileSize int64
+	// BaseLevelSize is level 1's size; each level below holds
+	// LevelMultiplier times the one above. Default 256 MiB.
+	BaseLevelSize int64
+	// LevelMultiplier is the size ratio of adjacent levels. Default 10.
+	LevelMultiplier int
+	// MaxLevels is how many levels there are below level 0; the last
+	// has no size limit. Default 6.
+	MaxLevels int
+	// DisableAutoCompaction stops background compactions, and commits no
+	// longer wait on level 0; CompactAll still compacts.
+	DisableAutoCompaction bool
 }
 
 func (o Options) withDefaults() Options {
@@ -104,6 +152,26 @@ func (o Options) withDefaults() Options {
 	if o.MaxImmutable <= 0 {
 		o.MaxImmutable = DefaultMaxImmutable
 	}
+	if o.L0Trigger <= 0 {
+		o.L0Trigger = DefaultL0Trigger
+	}
+	if o.L0Stop <= 0 {
+		o.L0Stop = DefaultL0Stop
+	}
+	o.L0Stop = max(o.L0Stop, o.L0Trigger)
+	if o.TargetFileSize <= 0 {
+		o.TargetFileSize = DefaultTargetFileSize
+	}
+	if o.BaseLevelSize <= 0 {
+		o.BaseLevelSize = DefaultBaseLevelSize
+	}
+	if o.LevelMultiplier <= 1 {
+		o.LevelMultiplier = DefaultLevelMultiplier
+	}
+	if o.MaxLevels <= 0 {
+		o.MaxLevels = DefaultMaxLevels
+	}
+	o.MaxLevels = min(o.MaxLevels, maxLevels-1)
 	return o
 }
 
@@ -127,45 +195,79 @@ var (
 const maxFlushRetry = 5 * time.Second
 
 // table is an open segment file. It is closed when the last version that
-// lists it lets go.
+// lists it lets go, and removed then if a compaction has replaced it.
 type table struct {
-	seq  uint64
-	f    *os.File
-	r    *segment.Reader
-	info segment.Info
-	refs atomic.Int32
+	seq      uint64
+	path     string
+	f        *os.File
+	r        *segment.Reader
+	info     segment.Info
+	refs     atomic.Int32
+	obsolete atomic.Bool
 }
 
 func (t *table) unref() {
 	if t.refs.Add(-1) == 0 {
 		t.f.Close()
+		if t.obsolete.Load() {
+			os.Remove(t.path)
+		}
 	}
 }
 
-// version is what a read sees: the memtables, the active one first, and
-// the segments, newest first. The store holds a reference to its current
-// version and every read holds one while it runs.
+// version is what a read sees: the memtables, the active one first, the
+// level-0 segments, newest first, and the segments of each lower level
+// (levels[0] is level 1) in key order. The store holds a reference to its
+// current version and every read holds one while it runs.
 type version struct {
-	mems []*memtable
-	segs []*table
-	refs atomic.Int32
+	mems   []*memtable
+	l0     []*table
+	levels [][]*table
+	refs   atomic.Int32
 }
 
-func newVersion(mems []*memtable, segs []*table) *version {
-	v := &version{mems: mems, segs: segs}
+func newVersion(mems []*memtable, l0 []*table, levels [][]*table) *version {
+	v := &version{mems: mems, l0: l0, levels: levels}
 	v.refs.Store(1)
-	for _, t := range segs {
+	for t := range v.tables() {
 		t.refs.Add(1)
 	}
 	return v
 }
 
+// tables yields every segment of the version.
+func (v *version) tables() func(func(*table) bool) {
+	return func(yield func(*table) bool) {
+		for _, t := range v.l0 {
+			if !yield(t) {
+				return
+			}
+		}
+		for _, lv := range v.levels {
+			for _, t := range lv {
+				if !yield(t) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func (v *version) unref() {
 	if v.refs.Add(-1) == 0 {
-		for _, t := range v.segs {
+		for t := range v.tables() {
 			t.unref()
 		}
 	}
+}
+
+// find returns the segment of a sorted level whose key range holds key.
+func find(level []*table, key []byte) *table {
+	i := sort.Search(len(level), func(i int) bool { return bytes.Compare(level[i].info.Largest, key) >= 0 })
+	if i < len(level) && bytes.Compare(level[i].info.Smallest, key) <= 0 {
+		return level[i]
+	}
+	return nil
 }
 
 // get returns key's newest version at or before rev; found is false when
@@ -179,16 +281,24 @@ func (v *version) get(key []byte, rev storage.Revision) (segment.Entry, bool, er
 			return e, true, nil
 		}
 	}
-	for _, t := range v.segs {
-		if t.info.MinRev > uint64(rev) {
-			continue
+	look := func(t *table) (segment.Entry, bool, error) {
+		if t == nil || t.info.MinRev > uint64(rev) {
+			return segment.Entry{}, false, nil
 		}
 		e, ok, err := t.r.Get(key, uint64(rev))
 		if err != nil {
 			return segment.Entry{}, false, fmt.Errorf("diskstore: segment %d: %w", t.seq, err)
 		}
-		if ok {
-			return e, true, nil
+		return e, ok, nil
+	}
+	for _, t := range v.l0 {
+		if e, ok, err := look(t); ok || err != nil {
+			return e, ok, err
+		}
+	}
+	for _, lv := range v.levels {
+		if e, ok, err := look(find(lv, key)); ok || err != nil {
+			return e, ok, err
 		}
 	}
 	return segment.Entry{}, false, nil
@@ -207,19 +317,35 @@ type Store struct {
 	log     *wal.Stream[record]
 	nextSeq atomic.Uint64
 
-	mu       sync.RWMutex
-	cur      *version
-	head     storage.Revision
-	minRev   storage.Revision
-	closed   bool
-	changed  chan struct{} // closed and replaced on every commit
-	flushed  chan struct{} // closed and replaced when a flush ends
-	flushErr error         // the last flush's error, until one succeeds
-	logSeqs  []uint64      // the log files on disk, oldest first
+	mu         sync.RWMutex
+	cur        *version
+	head       storage.Revision
+	minRev     storage.Revision
+	closed     bool
+	changed    chan struct{} // closed and replaced on every commit
+	flushed    chan struct{} // closed and replaced when a flush or compaction ends
+	flushErr   error         // the last flush's error, until one succeeds
+	compactErr error         // the last compaction's error, until one succeeds
+	logSeqs    []uint64      // the log files on disk, oldest first
+	cstats     compactionStats
 
-	work chan struct{} // wakes the flusher
-	quit chan struct{}
-	done chan struct{}
+	// manMu orders manifest writes and the changes to the version's
+	// segments that go with them; it guards man and strays.
+	manMu sync.Mutex
+	man   manifest
+	// strays are files a failed manifest write may have named: they are
+	// removed after the next manifest write that succeeds.
+	strays []string
+	// compactMu is held while a compaction runs.
+	compactMu sync.Mutex
+	// pointers are where each level's next compaction starts, by key.
+	pointers [maxLevels][]byte
+
+	work  chan struct{} // wakes the flusher
+	cwork chan struct{} // wakes the compactor
+	quit  chan struct{}
+	done  chan struct{}
+	cdone chan struct{}
 }
 
 var _ storage.MVCC = (*Store)(nil)
@@ -257,14 +383,18 @@ func Open(dir string, opts Options) (*Store, error) {
 		changed: make(chan struct{}),
 		flushed: make(chan struct{}),
 		work:    make(chan struct{}, 1),
+		cwork:   make(chan struct{}, 1),
 		quit:    make(chan struct{}),
 		done:    make(chan struct{}),
+		cdone:   make(chan struct{}),
 	}
 	if err := s.load(); err != nil {
 		lock.Close()
 		return nil, err
 	}
 	go s.flushLoop()
+	go s.compactLoop()
+	s.kickCompactor()
 	if s.active.size.Load() >= s.opts.MemtableSize {
 		s.writeMu.Lock()
 		s.rotate()
@@ -273,7 +403,8 @@ func Open(dir string, opts Options) (*Store, error) {
 	return s, nil
 }
 
-// load reads the directory: segments, then the log files.
+// load reads the directory: the manifest and its segments, then the log
+// files.
 func (s *Store) load() (err error) {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -311,28 +442,92 @@ func (s *Store) load() (err error) {
 	slices.Sort(logSeqs)
 	s.nextSeq.Store(maxSeq + 1)
 
-	var segs []*table // oldest first while loading
+	man, haveMan, err := readManifest(s.dir)
+	if err != nil {
+		return err
+	}
+	if !haveMan {
+		// A directory from before manifests: its segments are level 0.
+		for _, seq := range segSeqs {
+			man.files = append(man.files, manifestFile{level: 0, seq: seq})
+		}
+	}
+
+	var opened []*table
 	defer func() {
 		if err != nil {
-			for _, t := range segs {
+			for _, t := range opened {
 				t.f.Close()
 			}
 		}
 	}()
-	var segRev storage.Revision
-	for _, seq := range segSeqs {
-		t, err := openTable(s.dir, seq)
+	l0 := []*table{} // oldest first while loading
+	levels := make([][]*table, s.opts.MaxLevels)
+	named := make(map[uint64]bool, len(man.files))
+	for _, mf := range man.files {
+		t, err := openTable(s.dir, mf.seq)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: segment %d named by the manifest is missing", ErrCorrupt, mf.seq)
+		}
 		if err != nil {
 			return err
 		}
-		segs = append(segs, t)
-		if t.info.Entries == 0 || t.info.MinRev != uint64(segRev)+1 {
-			return fmt.Errorf("%w: segment %d holds revisions %d to %d, after revision %d", ErrCorrupt, seq, t.info.MinRev, t.info.MaxRev, segRev)
+		opened = append(opened, t)
+		named[mf.seq] = true
+		if t.info.Entries == 0 {
+			return fmt.Errorf("%w: segment %d is empty", ErrCorrupt, mf.seq)
+		}
+		if mf.level == 0 {
+			l0 = append(l0, t)
+			continue
+		}
+		for len(levels) < mf.level {
+			levels = append(levels, nil)
+		}
+		levels[mf.level-1] = append(levels[mf.level-1], t)
+	}
+	slices.SortFunc(l0, func(a, b *table) int { return cmp.Compare(a.seq, b.seq) })
+	// Level 0 is a run of revisions without a gap: from revision 1 in a
+	// directory from before manifests, and up to the manifest's newest
+	// revision in one with a manifest. Compactions may have dropped the
+	// oldest versions of the lower levels, so where level 0 starts is not
+	// known from them, only that it is after all of them.
+	var segRev storage.Revision
+	for i, t := range l0 {
+		if (i > 0 || !haveMan) && t.info.MinRev != uint64(segRev)+1 {
+			return fmt.Errorf("%w: segment %d holds revisions %d to %d, after revision %d", ErrCorrupt, t.seq, t.info.MinRev, t.info.MaxRev, segRev)
 		}
 		segRev = storage.Revision(t.info.MaxRev)
 	}
+	if haveMan {
+		if len(l0) > 0 && segRev != man.segRev {
+			return fmt.Errorf("%w: level 0 ends at revision %d, the manifest at %d", ErrCorrupt, segRev, man.segRev)
+		}
+		segRev = man.segRev
+	}
+	for i, lv := range levels {
+		slices.SortFunc(lv, func(a, b *table) int { return bytes.Compare(a.info.Smallest, b.info.Smallest) })
+		for j, t := range lv {
+			if j > 0 && bytes.Compare(lv[j-1].info.Largest, t.info.Smallest) >= 0 {
+				return fmt.Errorf("%w: segments %d and %d of level %d overlap", ErrCorrupt, lv[j-1].seq, t.seq, i+1)
+			}
+			if t.info.MaxRev > uint64(segRev) || (len(l0) > 0 && t.info.MaxRev >= l0[0].info.MinRev) {
+				return fmt.Errorf("%w: segment %d of level %d holds revision %d, newer than level 0", ErrCorrupt, t.seq, i+1, t.info.MaxRev)
+			}
+		}
+	}
+	// Segments the manifest does not name are what an unfinished flush or
+	// compaction left.
+	for _, seq := range segSeqs {
+		if !named[seq] {
+			if err := os.Remove(filepath.Join(s.dir, segName(seq))); err != nil {
+				return err
+			}
+		}
+	}
 
 	s.head = segRev
+	s.minRev = man.gcRev
 	mem := newMemtable(segRev+1, 0)
 	apply := func(r record) error {
 		if r.Rev == 0 {
@@ -371,6 +566,12 @@ func (s *Store) load() (err error) {
 		}
 		mem.walSeq = seq
 	}
+	if s.minRev > s.head {
+		if s.log != nil {
+			s.log.Close()
+		}
+		return fmt.Errorf("%w: minimum revision %d is past the head %d", ErrCorrupt, s.minRev, s.head)
+	}
 	if s.log == nil {
 		seq := s.nextSeq.Add(1) - 1
 		if s.log, err = s.newLog(seq); err != nil {
@@ -379,15 +580,19 @@ func (s *Store) load() (err error) {
 		logSeqs = append(logSeqs, seq)
 		mem.walSeq = seq
 	}
-	if s.minRev > s.head {
-		s.log.Close()
-		return fmt.Errorf("%w: minimum revision %d is past the head %d", ErrCorrupt, s.minRev, s.head)
+	man.segRev = segRev
+	if !haveMan {
+		if _, err := writeManifest(s.dir, man); err != nil {
+			s.log.Close()
+			return err
+		}
 	}
+	s.man = man
 	s.logSeqs = logSeqs
 	s.active = mem
-	slices.Reverse(segs)
-	s.cur = newVersion([]*memtable{mem}, segs)
-	for _, t := range segs {
+	slices.Reverse(l0)
+	s.cur = newVersion([]*memtable{mem}, l0, levels)
+	for _, t := range opened {
 		t.refs.Add(-1) // the version holds the only reference
 	}
 	return nil
@@ -431,7 +636,7 @@ func openTable(dir string, seq uint64) (*table, error) {
 	if err == nil {
 		var r *segment.Reader
 		if r, err = segment.Open(f, st.Size()); err == nil {
-			t := &table{seq: seq, f: f, r: r, info: r.Info()}
+			t := &table{seq: seq, path: path, f: f, r: r, info: r.Info()}
 			t.refs.Store(1)
 			return t, nil
 		}
@@ -562,21 +767,27 @@ func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Re
 	return rev, nil
 }
 
-// admit waits while too many frozen memtables wait for the flusher, and
-// returns the head. The caller holds writeMu.
+// admit waits while too many frozen memtables wait for the flusher or
+// too many level-0 segments wait for the compactor, and returns the head.
+// The caller holds writeMu.
 func (s *Store) admit() (storage.Revision, error) {
 	for {
 		s.mu.RLock()
 		closed, waiting, ferr, ch, head := s.closed, len(s.cur.mems)-1, s.flushErr, s.flushed, s.head
+		l0, cerr := len(s.cur.l0), s.compactErr
 		s.mu.RUnlock()
 		if closed {
 			return 0, storage.ErrClosed
 		}
-		if waiting < s.opts.MaxImmutable {
+		stalled := !s.opts.DisableAutoCompaction && l0 >= s.opts.L0Stop
+		if waiting < s.opts.MaxImmutable && !stalled {
 			return head, nil
 		}
-		if ferr != nil {
+		if waiting >= s.opts.MaxImmutable && ferr != nil {
 			return 0, fmt.Errorf("diskstore: %d memtables wait for a flush that fails: %w", waiting, ferr)
+		}
+		if stalled && cerr != nil {
+			return 0, fmt.Errorf("diskstore: %d level-0 segments wait for a compaction that fails: %w", l0, cerr)
 		}
 		<-ch
 	}
@@ -601,7 +812,7 @@ func (s *Store) rotate() (bool, error) {
 	s.log, s.active = l, m
 	s.logSeqs = append(s.logSeqs, seq)
 	ov := s.cur
-	s.cur = newVersion(append([]*memtable{m}, ov.mems...), ov.segs)
+	s.cur = newVersion(append([]*memtable{m}, ov.mems...), ov.l0, ov.levels)
 	s.mu.Unlock()
 	ov.unref()
 	prev.Close()
@@ -695,17 +906,27 @@ func (s *Store) flushLoop() {
 	}
 }
 
-// flushOne writes m, the oldest frozen memtable, to a segment, puts the
-// segment in its place and removes the log files it came from.
+// flushOne writes m, the oldest frozen memtable, to a level-0 segment,
+// names it in the manifest, puts it in the memtable's place and removes
+// the log files it came from.
 func (s *Store) flushOne(m *memtable) error {
 	t, err := s.writeTable(m)
 	if err != nil {
 		return err
 	}
-	// The segment is durable: the log files it came from can go before
-	// anyone is told it is flushed. A log file that stays behind is
-	// replayed and skipped at the next Open, and removed after the next
-	// flush there.
+	s.manMu.Lock()
+	defer s.manMu.Unlock()
+	man := s.man
+	man.segRev = m.last
+	man.files = append(slices.Clone(man.files), manifestFile{level: 0, seq: t.seq})
+	if err := s.saveManifest(man, t.path); err != nil {
+		t.f.Close()
+		return fmt.Errorf("diskstore: flushing revisions %d to %d: %w", m.first, m.last, err)
+	}
+	// The segment is named in a durable manifest: the log files it came
+	// from can go before anyone is told it is flushed. A log file that
+	// stays behind is replayed and skipped at the next Open, and removed
+	// after the next flush there.
 	s.mu.RLock()
 	logs := slices.Clone(s.logSeqs)
 	s.mu.RUnlock()
@@ -722,71 +943,147 @@ func (s *Store) flushOne(m *memtable) error {
 	}
 	ov := s.cur
 	mems := ov.mems[: len(ov.mems)-1 : len(ov.mems)-1]
-	s.cur = newVersion(mems, append([]*table{t}, ov.segs...))
+	s.cur = newVersion(mems, append([]*table{t}, ov.l0...), ov.levels)
 	t.unref() // the version holds it now
 	s.flushErr = nil
-	close(s.flushed)
-	s.flushed = make(chan struct{})
+	s.signalLocked()
 	s.logSeqs = slices.DeleteFunc(slices.Clone(s.logSeqs), func(seq uint64) bool { return seq <= m.walSeq })
 	s.mu.Unlock()
 	ov.unref()
+	s.kickCompactor()
+	return nil
+}
+
+// signalLocked wakes everyone waiting for a flush or compaction to end.
+// The caller holds mu for writing.
+func (s *Store) signalLocked() {
+	if !s.closed {
+		close(s.flushed)
+		s.flushed = make(chan struct{})
+	}
+}
+
+// saveManifest writes man and makes it the store's manifest. adding are
+// the new files it names: when the write fails they are removed, or kept
+// as strays until a later manifest is written if the failed one may
+// survive a crash. The caller holds manMu.
+func (s *Store) saveManifest(man manifest, adding ...string) error {
+	renamed, err := writeManifest(s.dir, man)
+	if err != nil {
+		if renamed {
+			s.strays = append(s.strays, adding...)
+		} else {
+			for _, p := range adding {
+				os.Remove(p)
+			}
+		}
+		return err
+	}
+	s.man = man
+	for _, p := range s.strays {
+		os.Remove(p)
+	}
+	s.strays = nil
 	return nil
 }
 
 // writeTable writes m to a new segment file and opens it.
 func (s *Store) writeTable(m *memtable) (*table, error) {
-	seq := s.nextSeq.Add(1) - 1
-	final := filepath.Join(s.dir, segName(seq))
-	tmp := final + ".tmp"
-	f, err := createFile(tmp)
+	out, err := s.newOutput()
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error) (*table, error) {
-		f.Close()
-		os.Remove(tmp)
-		return nil, fmt.Errorf("diskstore: flushing revisions %d to %d: %w", m.first, m.last, err)
-	}
-	bw := bufio.NewWriterSize(f, 256<<10)
-	w := segment.NewWriter(bw, s.opts.Segment)
 	it := memIter{m: m}
 	for ok := it.first(); ok; ok = it.next() {
-		if err := w.Add(it.entry()); err != nil {
-			return fail(err)
+		if err := out.w.Add(it.entry()); err != nil {
+			out.abort()
+			return nil, fmt.Errorf("diskstore: flushing revisions %d to %d: %w", m.first, m.last, err)
 		}
 	}
-	info, err := w.Finish()
-	if err == nil {
-		err = bw.Flush()
-	}
-	if err == nil {
-		err = f.Sync()
-	}
+	t, err := out.finish(func(info segment.Info) error {
+		if info.MinRev != uint64(m.first) || info.MaxRev != uint64(m.last) {
+			return fmt.Errorf("segment holds revisions %d to %d", info.MinRev, info.MaxRev)
+		}
+		return nil
+	})
 	if err != nil {
-		return fail(err)
-	}
-	if info.MinRev != uint64(m.first) || info.MaxRev != uint64(m.last) {
-		return fail(fmt.Errorf("segment holds revisions %d to %d", info.MinRev, info.MaxRev))
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return nil, err
-	}
-	if err := renameFile(tmp, final); err != nil {
-		os.Remove(tmp)
-		return nil, err
+		return nil, fmt.Errorf("diskstore: flushing revisions %d to %d: %w", m.first, m.last, err)
 	}
 	if err := syncDir(s.dir); err != nil {
 		// The segment may not survive a crash, but its log files do:
 		// they are removed only after a flush that synced.
-		os.Remove(final)
+		t.f.Close()
+		os.Remove(t.path)
 		return nil, err
 	}
-	return openTable(s.dir, seq)
+	return t, nil
+}
+
+// output is a segment being written: a temporary file renamed into place
+// when it is finished.
+type output struct {
+	seq        uint64
+	final, tmp string
+	f          *os.File
+	bw         *bufio.Writer
+	w          *segment.Writer
+}
+
+func (s *Store) newOutput() (*output, error) {
+	seq := s.nextSeq.Add(1) - 1
+	final := filepath.Join(s.dir, segName(seq))
+	o := &output{seq: seq, final: final, tmp: final + ".tmp"}
+	f, err := createFile(o.tmp)
+	if err != nil {
+		return nil, err
+	}
+	o.f = f
+	o.bw = bufio.NewWriterSize(f, 256<<10)
+	o.w = segment.NewWriter(o.bw, s.opts.Segment)
+	return o, nil
+}
+
+func (o *output) abort() {
+	o.f.Close()
+	os.Remove(o.tmp)
+}
+
+// finish completes the segment, checks its Info with check, fsyncs it,
+// renames it into place and opens it. The caller syncs the directory.
+func (o *output) finish(check func(segment.Info) error) (*table, error) {
+	info, err := o.w.Finish()
+	if err == nil {
+		err = o.bw.Flush()
+	}
+	if err == nil {
+		err = o.f.Sync()
+	}
+	if err == nil && check != nil {
+		err = check(info)
+	}
+	if err != nil {
+		o.abort()
+		return nil, err
+	}
+	if err := o.f.Close(); err != nil {
+		os.Remove(o.tmp)
+		return nil, err
+	}
+	if err := renameFile(o.tmp, o.final); err != nil {
+		os.Remove(o.tmp)
+		return nil, err
+	}
+	t, err := openTable(filepath.Dir(o.final), o.seq)
+	if err != nil {
+		os.Remove(o.final)
+		return nil, err
+	}
+	return t, nil
 }
 
 // Compact makes rev the minimum revision. Versions only older revisions
-// need stay on disk until segment compaction rewrites them.
+// need stay on disk until a segment compaction rewrites the segments
+// holding them (CompactAll rewrites them all).
 func (s *Store) Compact(rev storage.Revision) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -808,6 +1105,7 @@ func (s *Store) Compact(rev storage.Revision) error {
 	s.mu.Lock()
 	s.minRev = rev
 	s.mu.Unlock()
+	s.kickCompactor()
 	return nil
 }
 
@@ -856,7 +1154,7 @@ func (s *Store) Changes(after storage.Revision, limit int) ([]storage.Change, er
 // segments' versions.
 func (v *version) segmentChanges(after, to storage.Revision) ([]storage.Change, error) {
 	out := make([]storage.Change, to-after)
-	for _, t := range v.segs {
+	for t := range v.tables() {
 		if t.info.MaxRev <= uint64(after) || t.info.MinRev > uint64(to) {
 			continue
 		}
@@ -914,19 +1212,49 @@ type Stats struct {
 	Segments      int
 	SegmentBytes  int64
 	LogFiles      int
+	// Levels has the segments and bytes of each level, level 0 first,
+	// down to the lowest level that holds a segment.
+	Levels []LevelStats
+	// Compactions counts the compactions this store has finished,
+	// moves of a segment to the next level included, and the bytes
+	// they read and wrote.
+	Compactions                       uint64
+	CompactionRead, CompactionWritten int64
+}
+
+// LevelStats describes one level.
+type LevelStats struct {
+	Segments int
+	Bytes    int64
 }
 
 // Stats returns the store's current shape.
 func (s *Store) Stats() Stats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := Stats{Memtables: len(s.cur.mems), Segments: len(s.cur.segs), LogFiles: len(s.logSeqs)}
+	st := Stats{Memtables: len(s.cur.mems), LogFiles: len(s.logSeqs)}
 	for _, m := range s.cur.mems {
 		st.MemtableBytes += m.size.Load()
 	}
-	for _, t := range s.cur.segs {
-		st.SegmentBytes += t.info.Size
+	add := func(level []*table) {
+		var ls LevelStats
+		for _, t := range level {
+			ls.Segments++
+			ls.Bytes += t.info.Size
+		}
+		st.Segments += ls.Segments
+		st.SegmentBytes += ls.Bytes
+		st.Levels = append(st.Levels, ls)
 	}
+	add(s.cur.l0)
+	for _, lv := range s.cur.levels {
+		add(lv)
+	}
+	for len(st.Levels) > 1 && st.Levels[len(st.Levels)-1].Segments == 0 {
+		st.Levels = st.Levels[:len(st.Levels)-1]
+	}
+	st.Compactions = s.cstats.count
+	st.CompactionRead, st.CompactionWritten = s.cstats.read, s.cstats.written
 	return st
 }
 
@@ -946,6 +1274,11 @@ func (s *Store) Close() error {
 
 	close(s.quit)
 	<-s.done
+	<-s.cdone
+	// A CompactAll that is running sees quit and stops; the version is
+	// released after it.
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
 	s.writeMu.Lock()
 	err := s.log.Close()
 	s.writeMu.Unlock()
@@ -1063,9 +1396,14 @@ func newMerger(v *version, rev storage.Revision, rg storage.Range) *merger {
 			add(&memIter{m: mt}, true)
 		}
 	}
-	for _, t := range v.segs {
+	for _, t := range v.l0 {
 		if t.info.MinRev <= uint64(rev) {
 			add(segIter{t.r.NewIter()}, false)
+		}
+	}
+	for _, lv := range v.levels {
+		if len(lv) > 0 {
+			add(&levelIter{level: lv}, false)
 		}
 	}
 	for i := len(m.h)/2 - 1; i >= 0; i-- {
