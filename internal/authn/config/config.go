@@ -21,6 +21,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authn/redirect"
+	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/platform/jose"
 )
 
@@ -157,6 +158,14 @@ type Provider struct {
 	EmailAttribute  string `json:"email_attribute"`
 	NameAttribute   string `json:"name_attribute"`
 	GroupsAttribute string `json:"groups_attribute"`
+
+	// IdPMetadataSigningCertFile is a PEM file of the certificates the
+	// metadata must be signed by; when set, unsigned metadata is refused.
+	IdPMetadataSigningCertFile string `json:"idp_metadata_signing_cert_file"`
+	// IdPMetadataRefresh is how often metadata from idp_metadata_url is
+	// fetched again; zero fetches it only at load. It needs
+	// idp_metadata_signing_cert_file.
+	IdPMetadataRefresh Duration `json:"idp_metadata_refresh"`
 
 	// Filled in by Load.
 	ClientSecret string `json:"-"`
@@ -885,6 +894,7 @@ func requireHTTPS(pc *Result, path, u string) bool {
 
 func (p *Provider) validateOIDC(path string, getenv func(string) string, pc *Result) {
 	for name, set := range map[string]bool{"idp_metadata_file": p.IdPMetadataFile != "", "idp_metadata_url": p.IdPMetadataURL != "",
+		"idp_metadata_signing_cert_file": p.IdPMetadataSigningCertFile != "", "idp_metadata_refresh": p.IdPMetadataRefresh != 0,
 		"sp_key_file": p.SPKeyFile != "", "sp_cert_file": p.SPCertFile != "", "entity_id": p.EntityID != "",
 		"sign_requests": p.SignRequests, "name_id_format": p.NameIDFormat != "", "email_attribute": p.EmailAttribute != "",
 		"name_attribute": p.NameAttribute != "", "groups_attribute": p.GroupsAttribute != ""} {
@@ -1019,6 +1029,18 @@ func (p *Provider) validateSAML(path string, pc *Result) {
 	case p.IdPMetadataURL != "":
 		if u, err := url.Parse(p.IdPMetadataURL); err != nil || u.Scheme != "https" || u.Host == "" {
 			pc.Errorf(path+".idp_metadata_url", "must be an absolute https URL")
+		}
+	}
+	if r := time.Duration(p.IdPMetadataRefresh); r != 0 {
+		switch {
+		case p.IdPMetadataURL == "":
+			pc.Errorf(path+".idp_metadata_refresh", "refreshing needs idp_metadata_url")
+		case p.IdPMetadataSigningCertFile == "":
+			// Whoever answers the URL could otherwise replace the keys
+			// every login is checked against.
+			pc.Errorf(path+".idp_metadata_refresh", "refreshing needs idp_metadata_signing_cert_file: only signed metadata is taken on a schedule")
+		case r < saml.MinMetadataRefresh || r > saml.MaxMetadataRefresh:
+			pc.Errorf(path+".idp_metadata_refresh", "must be between %s and %s", saml.MinMetadataRefresh, saml.MaxMetadataRefresh)
 		}
 	}
 	switch {

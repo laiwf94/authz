@@ -304,7 +304,8 @@ func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, rt *runtime
 	}
 	status := http.StatusBadRequest
 	switch reason {
-	case oidc.ReasonDiscovery, oidc.ReasonJWKS, oidc.ReasonTokenExchange, oidc.ReasonUserinfo, oidc.ReasonPAR:
+	case oidc.ReasonDiscovery, oidc.ReasonJWKS, oidc.ReasonTokenExchange, oidc.ReasonUserinfo, oidc.ReasonPAR,
+		saml.ReasonMetadataExpired:
 		status = http.StatusBadGateway
 	case "session_store_full", "session_store_unavailable":
 		status = http.StatusServiceUnavailable

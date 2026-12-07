@@ -132,17 +132,17 @@ func ValidSessionIndex(v string) bool {
 // SingleLogoutService URL and a signing key, and the identity provider
 // lists a SingleLogoutService.
 func (sp *SP) LogoutEnabled() bool {
-	return sp.cfg.SLOURL != "" && sp.cfg.Key != nil && len(sp.cfg.IdP.SingleLogout) > 0
+	return sp.cfg.SLOURL != "" && sp.cfg.Key != nil && len(sp.idp().SingleLogout) > 0
 }
 
 // logoutEndpoint picks the identity provider's endpoint for binding, or
 // for the other binding if it lists only that one.
 func (sp *SP) logoutEndpoint(binding string) (string, Endpoint) {
-	if ep, ok := sp.cfg.IdP.SingleLogout[binding]; ok {
+	if ep, ok := sp.idp().SingleLogout[binding]; ok {
 		return binding, ep
 	}
 	for _, b := range []string{BindingRedirect, BindingPOST} {
-		if ep, ok := sp.cfg.IdP.SingleLogout[b]; ok {
+		if ep, ok := sp.idp().SingleLogout[b]; ok {
 			return b, ep
 		}
 	}
@@ -303,6 +303,9 @@ func (sp *SP) ReadLogout(method, rawQuery string, form url.Values) (*Inbound, er
 		return nil, fail(ReasonLogoutDisabled, "single logout is not configured")
 	}
 	now := sp.cfg.Now()
+	if _, err := sp.idpAt(now); err != nil {
+		return nil, err
+	}
 	in := &Inbound{}
 	var root *etree.Element
 	var param string
@@ -387,7 +390,7 @@ func (sp *SP) readRedirect(rawQuery string, now time.Time) (*etree.Element, stri
 	if err := errors.Join(err1, err2, err3, err4); err != nil {
 		return nil, "", "", fail(ReasonMalformed, "query parameters are not URL-encoded base64")
 	}
-	if err := verifyQuerySignature([]byte(signed), alg, sig, sp.cfg.IdP.Certs, now); err != nil {
+	if err := verifyQuerySignature([]byte(signed), alg, sig, sp.idp().Certs, now); err != nil {
 		return nil, "", "", &Error{Reason: ReasonSignature, Err: err}
 	}
 	if len(msg) > MaxXMLBytes {
@@ -445,7 +448,7 @@ func (sp *SP) readPOST(form url.Values, now time.Time) (*etree.Element, string, 
 		return nil, "", "", fail(ReasonMalformed, "%v", err)
 	}
 	root := doc.Root()
-	verified, err := verifySigned(root, root, sp.cfg.IdP.Certs, now)
+	verified, err := verifySigned(root, root, sp.idp().Certs, now)
 	if errors.Is(err, errNoSignature) {
 		return nil, "", "", fail(ReasonUnsigned, "logout messages must be signed")
 	}
@@ -488,7 +491,7 @@ func (sp *SP) checkLogoutCommon(el *etree.Element, now time.Time) (string, time.
 	if f := attr(iss, "Format"); f != "" && f != nameIDEntity {
 		return "", time.Time{}, fail(ReasonIssuer, "Issuer Format is not an entity")
 	}
-	if t, err := text(iss); err != nil || t != sp.cfg.IdP.EntityID {
+	if t, err := text(iss); err != nil || t != sp.idp().EntityID {
 		return "", time.Time{}, fail(ReasonIssuer, "logout message Issuer is not the configured IdP")
 	}
 	return id, issued.Add(maxLogoutAge + skew), nil

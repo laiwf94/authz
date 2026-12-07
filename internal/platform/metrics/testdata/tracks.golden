@@ -139,6 +139,10 @@ wicket_revalidations_total{provider="corp",result="refused"} 1
 # HELP wicket_saml_logouts_total SAML single logout messages by provider, initiator (idp or sp) and result.
 # TYPE wicket_saml_logouts_total counter
 wicket_saml_logouts_total{provider="partner",initiator="idp",result="accepted"} 1
+# HELP wicket_saml_metadata_refreshes_total SAML metadata refreshes by provider and result: updated, unchanged, or the reason the copy was refused.
+# TYPE wicket_saml_metadata_refreshes_total counter
+wicket_saml_metadata_refreshes_total{provider="partner",result="metadata_unsigned"} 1
+wicket_saml_metadata_refreshes_total{provider="partner",result="unchanged"} 1
 # HELP wicket_sessions_ended_total Sessions ended because the identity provider no longer vouched for them.
 # TYPE wicket_sessions_ended_total counter
 wicket_sessions_ended_total{reason="refresh_refused"} 1

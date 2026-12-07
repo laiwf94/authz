@@ -94,6 +94,10 @@ func (sp *SP) ParseResponse(encoded, requestID string) (*Result, error) {
 		return nil, fail(ReasonMalformed, "root is not a SAML 2.0 samlp:Response")
 	}
 	now := sp.cfg.Now()
+	md, err := sp.idpAt(now)
+	if err != nil {
+		return nil, err
+	}
 
 	// One assertion per response, counted anywhere in the document, so an
 	// extra assertion hidden in Extensions, ds:Object or Advice can't be
@@ -103,7 +107,7 @@ func (sp *SP) ParseResponse(encoded, requestID string) (*Result, error) {
 	}
 
 	responseSigned := false
-	if verified, err := verifySigned(resp, resp, sp.cfg.IdP.Certs, now); err == nil {
+	if verified, err := verifySigned(resp, resp, md.Certs, now); err == nil {
 		resp, responseSigned = verified, true
 	} else if !errors.Is(err, errNoSignature) {
 		return nil, signatureFailure(err)
@@ -118,7 +122,7 @@ func (sp *SP) ParseResponse(encoded, requestID string) (*Result, error) {
 		return nil, err
 	}
 	assertionSigned := false
-	if verified, err := verifySigned(scope, assertion, sp.cfg.IdP.Certs, now); err == nil {
+	if verified, err := verifySigned(scope, assertion, md.Certs, now); err == nil {
 		assertion, assertionSigned = verified, true
 	} else if !errors.Is(err, errNoSignature) {
 		return nil, signatureFailure(err)
@@ -164,7 +168,7 @@ func (sp *SP) checkResponse(resp *etree.Element, requestID string, signed bool) 
 		return fail(ReasonInResponseTo, "response InResponseTo does not match the request")
 	}
 	if iss, _ := child(resp, NSAssertion, "Issuer"); iss != nil {
-		if t, err := text(iss); err != nil || t != sp.cfg.IdP.EntityID {
+		if t, err := text(iss); err != nil || t != sp.idp().EntityID {
 			return fail(ReasonIssuer, "response Issuer is not the configured IdP")
 		}
 	}
@@ -207,7 +211,7 @@ func (sp *SP) checkAssertion(a *etree.Element, requestID string, now time.Time) 
 	if err != nil || iss == nil {
 		return nil, fail(ReasonIssuer, "assertion needs exactly one Issuer")
 	}
-	if t, err := text(iss); err != nil || t != sp.cfg.IdP.EntityID {
+	if t, err := text(iss); err != nil || t != sp.idp().EntityID {
 		return nil, fail(ReasonIssuer, "assertion Issuer is not the configured IdP")
 	}
 

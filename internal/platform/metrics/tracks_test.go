@@ -66,6 +66,10 @@ func registerTracks(r *Registry) {
 		"Back-channel logout requests by provider and result: accepted or rejected.").Inc()
 	r.Counter("wicket_saml_logouts_total", `provider="partner",initiator="idp",result="accepted"`,
 		"SAML single logout messages by provider, initiator (idp or sp) and result.").Inc()
+	for _, res := range []string{"unchanged", "metadata_unsigned"} {
+		r.Counter("wicket_saml_metadata_refreshes_total", `provider="partner",result="`+res+`"`,
+			"SAML metadata refreshes by provider and result: updated, unchanged, or the reason the copy was refused.").Inc()
+	}
 
 	// toolgate: internal/agents/gateway and internal/agents/httpx, whose
 	// prefix is "toolgate" for the gateway and "mcpfake" for the fake server.

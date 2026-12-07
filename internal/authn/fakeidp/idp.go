@@ -192,6 +192,10 @@ type IdP struct {
 	requirePAR bool
 	parDown    bool
 
+	// Signed metadata (saml.go).
+	mdSigning *MetadataSigning
+	mdFetches int
+
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
 	ignoreACR    bool

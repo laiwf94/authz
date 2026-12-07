@@ -606,6 +606,12 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	revalDone := make(chan struct{})
 	go func() { srv.RunRevalidation(rctx, server.RevalidateEvery); close(revalDone) }()
 	defer func() { stopReval(); <-revalDone }()
+	// SAML providers with idp_metadata_refresh fetch their signed
+	// metadata again on their own schedules.
+	mctx, stopMeta := context.WithCancel(ctx)
+	metaDone := make(chan struct{})
+	go func() { srv.RunMetadataRefresh(mctx, server.MetadataRefreshTick); close(metaDone) }()
+	defer func() { stopMeta(); <-metaDone }()
 	g, err := h.Binder()(st.http,
 		httpserver.Spec{Name: "public", Addr: st.addr, Handler: srv.Handler(),
 			Limits: httpserver.Limits{WriteTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}},

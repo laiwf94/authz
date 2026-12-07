@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/beevik/etree"
@@ -47,11 +48,19 @@ type Config struct {
 	Skew   time.Duration
 	Now    func() time.Time
 	Replay *ReplayCache
+	// Refresh, when set, fetches IdP again from a URL on a schedule,
+	// accepting only copies signed by one of its certificates
+	// (RefreshMetadata).
+	Refresh *RefreshConfig
 }
 
 // SP is a configured service provider. It is safe for concurrent use.
 type SP struct {
 	cfg Config
+	// md is the identity provider's metadata in use: cfg.IdP at first,
+	// then each copy a refresh accepts (metadata.go).
+	md      atomic.Pointer[IdPMetadata]
+	refresh *refresher // nil: the metadata is never refreshed
 }
 
 // New validates the configuration.
@@ -86,7 +95,35 @@ func New(cfg Config) (*SP, error) {
 	if cfg.Replay == nil {
 		cfg.Replay = NewReplayCache(0, cfg.Now)
 	}
-	return &SP{cfg: cfg}, nil
+	sp := &SP{cfg: cfg}
+	if cfg.Refresh != nil {
+		r, err := newRefresher(*cfg.Refresh, cfg.IdP, cfg.Now())
+		if err != nil {
+			return nil, err
+		}
+		sp.refresh = r
+	}
+	sp.md.Store(cfg.IdP)
+	return sp, nil
+}
+
+// idp returns the identity provider's metadata in use.
+func (sp *SP) idp() *IdPMetadata { return sp.md.Load() }
+
+// IdP returns the identity provider's metadata in use: the configured
+// copy, or the last one a refresh accepted.
+func (sp *SP) IdP() *IdPMetadata { return sp.idp() }
+
+// idpAt returns the metadata in use, refusing it once its validUntil has
+// passed: SAML Metadata section 2.2.1 forbids relying on expired metadata,
+// so logins stop until a refresh brings a current copy.
+func (sp *SP) idpAt(now time.Time) (*IdPMetadata, error) {
+	md := sp.idp()
+	if !md.ValidUntil.IsZero() && !now.Before(md.ValidUntil) {
+		return nil, fail(ReasonMetadataExpired, "the identity provider's metadata expired at %s",
+			md.ValidUntil.UTC().Format(time.RFC3339))
+	}
+	return md, nil
 }
 
 // ID returns the provider id from the configuration.
@@ -122,14 +159,19 @@ func (sp *SP) AuthnRequestURLWith(requestID, relayState string, o AuthnOptions) 
 	if len(relayState) > 80 {
 		return "", errors.New("saml: RelayState longer than 80 bytes")
 	}
+	now := sp.cfg.Now()
+	md, err := sp.idpAt(now)
+	if err != nil {
+		return "", err
+	}
 	doc := etree.NewDocument()
 	req := doc.CreateElement("samlp:AuthnRequest")
 	req.CreateAttr("xmlns:samlp", NSProtocol)
 	req.CreateAttr("xmlns:saml", NSAssertion)
 	req.CreateAttr("ID", requestID)
 	req.CreateAttr("Version", "2.0")
-	req.CreateAttr("IssueInstant", sp.cfg.Now().UTC().Format(timeFormat))
-	req.CreateAttr("Destination", sp.cfg.IdP.SSOURL)
+	req.CreateAttr("IssueInstant", now.UTC().Format(timeFormat))
+	req.CreateAttr("Destination", md.SSOURL)
 	req.CreateAttr("AssertionConsumerServiceURL", sp.cfg.ACSURL)
 	req.CreateAttr("ProtocolBinding", BindingPOST)
 	if o.ForceAuthn {
@@ -168,10 +210,10 @@ func (sp *SP) AuthnRequestURLWith(requestID, relayState string, o AuthnOptions) 
 		}
 	}
 	sep := "?"
-	if strings.Contains(sp.cfg.IdP.SSOURL, "?") {
+	if strings.Contains(md.SSOURL, "?") {
 		sep = "&"
 	}
-	return sp.cfg.IdP.SSOURL + sep + q, nil
+	return md.SSOURL + sep + q, nil
 }
 
 // timeFormat is xs:dateTime in UTC as SAML uses it.

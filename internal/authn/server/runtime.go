@@ -207,19 +207,42 @@ func providerClient(pc *config.Provider, o buildOptions) (*http.Client, error) {
 }
 
 func buildSAML(ctx context.Context, cfg *config.Config, pc *config.Provider, client *http.Client, skew time.Duration, claims []string, o buildOptions) (*saml.SP, error) {
+	var signers []*x509.Certificate
+	if pc.IdPMetadataSigningCertFile != "" {
+		var err error
+		if _, signers, err = keyfile.CAPool(pc.IdPMetadataSigningCertFile); err != nil {
+			return nil, fmt.Errorf("idp_metadata_signing_cert_file: %w", err)
+		}
+	}
+	now := time.Now
+	if o.now != nil {
+		now = o.now
+	}
 	var md *saml.IdPMetadata
 	var err error
-	if pc.IdPMetadataFile != "" {
+	switch {
+	case pc.IdPMetadataFile != "":
 		b, rerr := os.ReadFile(pc.IdPMetadataFile)
 		if rerr != nil {
 			return nil, fmt.Errorf("idp_metadata_file: %w", rerr)
 		}
-		md, err = saml.ParseIdPMetadata(b)
-	} else {
+		if signers != nil {
+			md, err = saml.VerifyIdPMetadata(b, signers, now())
+		} else {
+			md, err = saml.ParseIdPMetadata(b)
+		}
+	case signers != nil:
+		md, err = saml.FetchVerifiedIdPMetadata(ctx, client, pc.IdPMetadataURL, signers, now())
+	default:
 		md, err = saml.FetchIdPMetadata(ctx, client, pc.IdPMetadataURL)
 	}
 	if err != nil {
 		return nil, err
+	}
+	var refresh *saml.RefreshConfig
+	if pc.IdPMetadataRefresh > 0 {
+		refresh = &saml.RefreshConfig{URL: pc.IdPMetadataURL, Client: client, Signers: signers,
+			Every: time.Duration(pc.IdPMetadataRefresh)}
 	}
 	var key *rsa.PrivateKey
 	var cert *x509.Certificate
@@ -244,7 +267,7 @@ func buildSAML(ctx context.Context, cfg *config.Config, pc *config.Provider, cli
 		SLOURL: cfg.PublicURL + "/saml/" + pc.ID + "/slo", Key: key, Cert: cert,
 		SignRequests: pc.SignRequests, NameIDFormat: pc.NameIDFormat,
 		EmailAttr: emailAttr, NameAttr: pc.NameAttribute, GroupsAttr: groupsAttr, Claims: claims, Skew: skew, Now: o.now,
-		Replay: o.replay,
+		Replay: o.replay, Refresh: refresh,
 	})
 }
 

@@ -1125,6 +1125,38 @@ file, the same `keys.File` `authz serve` keeps its consistency ring in:
   and a token whose issuer fits the template for an unlisted tenant goes
   to that provider so it is refused as `access_token_tenant_not_allowed`
   rather than as an unknown issuer.
+- Signed SAML metadata and its refresh (week 6, #88): a saml provider with
+  `idp_metadata_signing_cert_file` (a PEM file of the certificates the
+  operator trusts to sign the IdP's metadata, such as a federation's
+  signing certificate) takes only metadata whose `md:EntityDescriptor`
+  carries an enveloped signature by one of them, held to the same strict
+  shape as a response's (one Reference to the root's own unique ID,
+  exclusive canonicalization, SHA-2, a certificate valid now) and read only
+  from the signed bytes, at load and reload, from a file or a URL. With
+  `idp_metadata_refresh` (1m to 168h; it needs `idp_metadata_url` and the
+  signing certificate, since unsigned metadata on a schedule would let
+  whoever answers the URL replace the keys logins are checked against) the
+  gateway fetches the metadata again on that period, sooner when the
+  document's `cacheDuration` is shorter or when half of what remains
+  before its `validUntil` is (never more often than once a minute); the
+  earliest `validUntil` and shortest `cacheDuration` of the
+  EntityDescriptor and its IDPSSODescriptor apply. A copy is refused, with
+  its reason, when it can't be fetched (`metadata_fetch_failed`), can't be
+  read (`metadata_malformed`), is unsigned (`metadata_unsigned`) or badly
+  signed (`metadata_signature_invalid`), has expired (`metadata_expired`),
+  has a `validUntil` earlier than the copy in use or none after one that
+  had it (`metadata_stale`, an older document replayed), names another
+  entityID (`metadata_entity_changed`), or asks for signed requests from a
+  provider without `sign_requests` (`metadata_incompatible`). A refused
+  copy leaves the last good one in use and is retried after a minute,
+  doubling up to the period but always within half of the remaining
+  validity. Metadata whose `validUntil` has passed is never used: sign-ins,
+  responses and logout messages through it fail with `metadata_expired`
+  (502) until a refresh brings a current copy. Every refresh is logged and
+  counted in `wicket_saml_metadata_refreshes_total{provider,result}`
+  (`updated`, `unchanged` or the reason). `authz gateway check` verifies
+  the signature, reports expired metadata and warns about metadata that
+  expires within a week and is not refreshed.
 - A ring the file lacks is created from `cookie_keys` or `signing_keys`
   when they are set (`keys.Spec.Seed`): the first key stays current and the
   others are retired for the overlap, so the first start with a keys file

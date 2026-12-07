@@ -170,6 +170,16 @@ func (c *checker) oidc(ctx context.Context, client *http.Client) {
 
 func (c *checker) saml(ctx context.Context, client *http.Client) {
 	key, cert := c.spKeyPair()
+	var signers []*x509.Certificate
+	if f := c.p.IdPMetadataSigningCertFile; f != "" {
+		_, certs, err := keyfile.CAPool(f)
+		if err != nil {
+			c.r.Errorf(c.path+".idp_metadata_signing_cert_file", "%v", err)
+			return
+		}
+		c.validity(c.path+".idp_metadata_signing_cert_file", "metadata signing certificate", certs, true)
+		signers = certs
+	}
 	var md *saml.IdPMetadata
 	switch {
 	case c.p.IdPMetadataFile != "":
@@ -179,7 +189,12 @@ func (c *checker) saml(ctx context.Context, client *http.Client) {
 			c.r.Errorf(at, "%v", err)
 			return
 		}
-		if md, err = saml.ParseIdPMetadata(b); err != nil {
+		if signers != nil {
+			md, err = saml.VerifyIdPMetadata(b, signers, c.o.Now())
+		} else {
+			md, err = saml.ParseIdPMetadata(b)
+		}
+		if err != nil {
 			c.r.Errorf(at, "%s: %v", c.p.IdPMetadataFile, err)
 			return
 		}
@@ -189,13 +204,32 @@ func (c *checker) saml(ctx context.Context, client *http.Client) {
 		ctx, cancel := context.WithTimeout(ctx, c.o.Timeout)
 		defer cancel()
 		var err error
-		if md, err = saml.FetchIdPMetadata(ctx, client, c.p.IdPMetadataURL); err != nil {
+		if signers != nil {
+			md, err = saml.FetchVerifiedIdPMetadata(ctx, client, c.p.IdPMetadataURL, signers, c.o.Now())
+		} else {
+			md, err = saml.FetchIdPMetadata(ctx, client, c.p.IdPMetadataURL)
+		}
+		if err != nil {
 			c.r.Errorf(at, "%v", err)
 			return
 		}
 		c.idpCerts(at, md)
 	default:
 		return // a metadata URL, checked only online
+	}
+	if !md.ValidUntil.IsZero() {
+		at := c.path + ".idp_metadata_file"
+		if c.p.IdPMetadataFile == "" {
+			at = c.path + ".idp_metadata_url"
+		}
+		switch left := md.ValidUntil.Sub(c.o.Now()); {
+		case left <= 0:
+			c.r.Errorf(at, "the metadata expired at %s (validUntil); sign-ins through it are refused", md.ValidUntil.UTC().Format(time.RFC3339))
+			return
+		case left < metadataExpiryWarning && c.p.IdPMetadataRefresh == 0:
+			c.r.Warnf(at, "the metadata expires at %s (validUntil) and is not refreshed; set idp_metadata_refresh or replace it before then",
+				md.ValidUntil.UTC().Format(time.RFC3339))
+		}
 	}
 	if md.WantRequestsSigned && !c.p.SignRequests {
 		c.r.Errorf(c.path+".sign_requests", "the identity provider wants signed requests (WantAuthnRequestsSigned); set sign_requests with sp_key_file and sp_cert_file")
@@ -238,6 +272,10 @@ func (c *checker) spKeyPair() (key *rsa.PrivateKey, cert *x509.Certificate) {
 	c.validity(c.path+".sp_cert_file", "SP certificate", []*x509.Certificate{crt}, false)
 	return k, crt
 }
+
+// metadataExpiryWarning is how close a validUntil is warned about when
+// nothing refreshes the metadata.
+const metadataExpiryWarning = 7 * 24 * time.Hour
 
 // idpCerts reports expired IdP signing certificates: an error when none
 // is valid, since every response would then be rejected.

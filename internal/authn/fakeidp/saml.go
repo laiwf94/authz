@@ -10,6 +10,7 @@ import (
 	"crypto/rsa"
 	_ "crypto/sha1" // MGF1-SHA1 for RSA-OAEP
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -41,18 +42,41 @@ const (
 // SAMLEntityID is the IdP's entity id.
 func (i *IdP) SAMLEntityID() string { return i.cfg.Issuer + "/saml/metadata" }
 
-func (i *IdP) samlMetadata(w http.ResponseWriter, _ *http.Request) {
+func (i *IdP) samlMetadata(w http.ResponseWriter, r *http.Request) {
+	i.mu.Lock()
+	ms := i.mdSigning
+	if r != nil {
+		i.mdFetches++
+	}
+	i.mu.Unlock()
 	doc := etree.NewDocument()
 	ed := doc.CreateElement("md:EntityDescriptor")
 	ed.CreateAttr("xmlns:md", nsMetadata)
 	ed.CreateAttr("xmlns:ds", nsDSig)
 	ed.CreateAttr("entityID", i.SAMLEntityID())
+	if ms != nil {
+		// A fixed ID: the same settings give the same bytes, as a provider
+		// serving a static signed file does.
+		ed.CreateAttr("ID", "_fakeidp-metadata")
+		if !ms.ValidUntil.IsZero() {
+			ed.CreateAttr("validUntil", ms.ValidUntil.UTC().Format(timeFormat))
+		}
+		if ms.CacheDuration != "" {
+			ed.CreateAttr("cacheDuration", ms.CacheDuration)
+		}
+	}
 	idp := ed.CreateElement("md:IDPSSODescriptor")
 	idp.CreateAttr("protocolSupportEnumeration", nsProtocol)
-	kd := idp.CreateElement("md:KeyDescriptor")
-	kd.CreateAttr("use", "signing")
-	kd.CreateElement("ds:KeyInfo").CreateElement("ds:X509Data").CreateElement("ds:X509Certificate").
-		SetText(base64.StdEncoding.EncodeToString(i.cert.Raw))
+	certs := []*x509.Certificate{i.cert}
+	if ms != nil {
+		certs = append(certs, ms.ExtraCerts...)
+	}
+	for _, c := range certs {
+		kd := idp.CreateElement("md:KeyDescriptor")
+		kd.CreateAttr("use", "signing")
+		kd.CreateElement("ds:KeyInfo").CreateElement("ds:X509Data").CreateElement("ds:X509Certificate").
+			SetText(base64.StdEncoding.EncodeToString(c.Raw))
+	}
 	idp.CreateElement("md:NameIDFormat").SetText("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
 	sso := idp.CreateElement("md:SingleSignOnService")
 	sso.CreateAttr("Binding", "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect")
@@ -65,8 +89,61 @@ func (i *IdP) samlMetadata(w http.ResponseWriter, _ *http.Request) {
 		idp.InsertChildAt(idp.SelectElement("NameIDFormat").Index(), slo)
 	}
 	doc.Indent(2)
+	if ms != nil {
+		// Indented first: whitespace inside the element is signed content.
+		ctx, err := dsig.NewSigningContext(ms.Key, [][]byte{ms.Cert.Raw})
+		if err == nil {
+			ctx.Canonicalizer = dsig.MakeC14N10ExclusiveCanonicalizerWithPrefixList("")
+			err = ctx.SetSignatureMethod(dsig.RSASHA256SignatureMethod)
+		}
+		var sig *etree.Element
+		if err == nil {
+			sig, err = ctx.ConstructSignature(ed, true)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		// The signature is the EntityDescriptor's first child, where the
+		// metadata schema puts it.
+		signed := ed.Copy()
+		signed.InsertChildAt(0, sig)
+		doc.SetRoot(signed)
+	}
 	w.Header().Set("Content-Type", "application/samlmetadata+xml")
 	doc.WriteTo(w)
+}
+
+// MetadataSigning makes /saml/metadata a signed document (SAML Metadata
+// section 3), the way federations and identity providers that rotate keys
+// publish it.
+type MetadataSigning struct {
+	// Key and Cert sign the document. They need not be the IdP's own
+	// signing key: federations sign metadata with a separate key.
+	Key  *rsa.PrivateKey
+	Cert *x509.Certificate
+	// ValidUntil and CacheDuration (an xs:duration) are set on the
+	// EntityDescriptor when not empty.
+	ValidUntil    time.Time
+	CacheDuration string
+	// ExtraCerts are published as further signing certificates after the
+	// IdP's own, the way a provider announces its next key.
+	ExtraCerts []*x509.Certificate
+}
+
+// SetMetadataSigning signs /saml/metadata as m says from now on; nil
+// serves it unsigned again.
+func (i *IdP) SetMetadataSigning(m *MetadataSigning) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.mdSigning = m
+}
+
+// MetadataFetches counts the requests /saml/metadata has answered.
+func (i *IdP) MetadataFetches() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.mdFetches
 }
 
 // Metadata returns the IdP metadata document.
