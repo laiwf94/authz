@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 	"time"
@@ -281,7 +280,7 @@ func (s *Store) run(c *compaction) error {
 		if err := syncDir(s.dir); err != nil {
 			release()
 			for _, p := range paths {
-				os.Remove(p)
+				removeFile(p)
 			}
 			return fmt.Errorf("diskstore: compaction: %w", err)
 		}
@@ -394,7 +393,7 @@ func (s *Store) merge(c *compaction) (_ []*table, err error) {
 			}
 			for _, t := range outs {
 				t.f.Close()
-				os.Remove(t.path)
+				removeFile(t.path)
 			}
 		}
 	}()

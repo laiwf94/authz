@@ -181,6 +181,7 @@ var (
 		return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	}
 	renameFile = os.Rename
+	removeFile = os.Remove
 	syncDir    = func(dir string) error {
 		d, err := os.Open(dir)
 		if err != nil {
@@ -210,7 +211,7 @@ func (t *table) unref() {
 	if t.refs.Add(-1) == 0 {
 		t.f.Close()
 		if t.obsolete.Load() {
-			os.Remove(t.path)
+			removeFile(t.path)
 		}
 	}
 }
@@ -415,7 +416,7 @@ func (s *Store) load() (err error) {
 	for _, e := range ents {
 		name := e.Name()
 		if strings.HasSuffix(name, ".tmp") {
-			if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
+			if err := removeFile(filepath.Join(s.dir, name)); err != nil {
 				return err
 			}
 			continue
@@ -520,7 +521,7 @@ func (s *Store) load() (err error) {
 	// compaction left.
 	for _, seq := range segSeqs {
 		if !named[seq] {
-			if err := os.Remove(filepath.Join(s.dir, segName(seq))); err != nil {
+			if err := removeFile(filepath.Join(s.dir, segName(seq))); err != nil {
 				return err
 			}
 		}
@@ -620,7 +621,7 @@ func (s *Store) newLog(seq uint64) (*wal.Stream[record], error) {
 	}
 	if err != nil {
 		l.Close()
-		os.Remove(path)
+		removeFile(path)
 		return nil, err
 	}
 	return l, nil
@@ -932,7 +933,7 @@ func (s *Store) flushOne(m *memtable) error {
 	s.mu.RUnlock()
 	for _, seq := range logs {
 		if seq <= m.walSeq {
-			os.Remove(filepath.Join(s.dir, logName(seq)))
+			removeFile(filepath.Join(s.dir, logName(seq)))
 		}
 	}
 	s.mu.Lock()
@@ -974,14 +975,14 @@ func (s *Store) saveManifest(man manifest, adding ...string) error {
 			s.strays = append(s.strays, adding...)
 		} else {
 			for _, p := range adding {
-				os.Remove(p)
+				removeFile(p)
 			}
 		}
 		return err
 	}
 	s.man = man
 	for _, p := range s.strays {
-		os.Remove(p)
+		removeFile(p)
 	}
 	s.strays = nil
 	return nil
@@ -1013,7 +1014,7 @@ func (s *Store) writeTable(m *memtable) (*table, error) {
 		// The segment may not survive a crash, but its log files do:
 		// they are removed only after a flush that synced.
 		t.f.Close()
-		os.Remove(t.path)
+		removeFile(t.path)
 		return nil, err
 	}
 	return t, nil
@@ -1045,7 +1046,7 @@ func (s *Store) newOutput() (*output, error) {
 
 func (o *output) abort() {
 	o.f.Close()
-	os.Remove(o.tmp)
+	removeFile(o.tmp)
 }
 
 // finish completes the segment, checks its Info with check, fsyncs it,
@@ -1066,16 +1067,16 @@ func (o *output) finish(check func(segment.Info) error) (*table, error) {
 		return nil, err
 	}
 	if err := o.f.Close(); err != nil {
-		os.Remove(o.tmp)
+		removeFile(o.tmp)
 		return nil, err
 	}
 	if err := renameFile(o.tmp, o.final); err != nil {
-		os.Remove(o.tmp)
+		removeFile(o.tmp)
 		return nil, err
 	}
 	t, err := openTable(filepath.Dir(o.final), o.seq)
 	if err != nil {
-		os.Remove(o.final)
+		removeFile(o.final)
 		return nil, err
 	}
 	return t, nil

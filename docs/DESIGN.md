@@ -183,6 +183,24 @@ the disk. A directory written before manifests opens with its segments
 in level 0. A `LOCK` file under flock keeps a second store out of the
 directory.
 
+`TestCrashAtEveryByte` checks those claims rather than a few chosen
+states. It runs a flush, a level-0 compaction, a level-1 merge into level
+2, a move and `CompactAll` with the package's file hooks recording the
+directory before and after every create, rename, remove and directory
+sync. It then opens every distinct directory a crash during the
+operation can leave: a process crash at each of those points, and with
+each temporary segment or manifest cut at every byte it may have reached;
+and a power loss at each point, where every directory entry changed since
+the last directory sync may independently be as it was then or as it is
+now. Each must open with the head, minimum revision, state at every
+readable revision and change history the store had, with no temporary
+file and exactly the segments the manifest names; one left between two
+operations must then take a commit, a flush and a `CompactAll` and open
+again. That is about 4,400 directories, 17 s under the race detector.
+Skipping either directory sync before a manifest names new segments,
+writing the manifest in place, or removing compaction inputs before the
+manifest each fail it.
+
 On a 4-vCPU container with 100,000 relationship keys loaded in batches of
 100: a lookup in the memtable takes 0.73 µs with no allocation and one
 across the five segments a 4 MiB memtable flushes them to 1.5 µs; a scan

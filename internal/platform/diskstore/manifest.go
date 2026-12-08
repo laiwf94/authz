@@ -116,7 +116,7 @@ func readManifest(dir string) (m manifest, ok bool, err error) {
 func writeManifest(dir string, m manifest) (renamed bool, err error) {
 	final := filepath.Join(dir, manifestName)
 	tmp := final + ".tmp"
-	os.Remove(tmp)
+	removeFile(tmp)
 	f, err := createManifest(tmp)
 	if err != nil {
 		return false, fmt.Errorf("diskstore: writing the manifest: %w", err)
@@ -132,7 +132,7 @@ func writeManifest(dir string, m manifest) (renamed bool, err error) {
 		err = renameFile(tmp, final)
 	}
 	if err != nil {
-		os.Remove(tmp)
+		removeFile(tmp)
 		return false, fmt.Errorf("diskstore: writing the manifest: %w", err)
 	}
 	if err := syncDir(dir); err != nil {
