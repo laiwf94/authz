@@ -217,7 +217,9 @@ func (j *JWKS) fetchForUnknownKid(seen *jwksState) bool {
 	now := j.clk.Now()
 	if !j.lastUnknown.IsZero() && now.Sub(j.lastUnknown) < UnknownKidInterval {
 		j.unknownMu.Unlock()
-		return false
+		// A fetch may have stored a newer state after the caller looked
+		// and before it got here: that state is worth a look (#271).
+		return j.cur.Load() != seen
 	}
 	ch := make(chan struct{})
 	j.inflight, j.lastUnknown = ch, now

@@ -846,3 +846,38 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+// TestJWKSUnknownKidAfterTheFetch: a lookup that looked in the old state
+// and gets to the unknown-kid fetch only after another lookup's fetch
+// stored the new one is told to look again, within the interval and with
+// no request (#271). Before the fix it was refused with "no key".
+func TestJWKSUnknownKidAfterTheFetch(t *testing.T) {
+	k := testKeys(t)
+	is := newIssuer(t, jwksDoc(jwkOf(t, "ec1", k.ec.Public(), "")))
+	clk := clock.NewFake(t0)
+	j := newJWKS(t, is, clk, nil)
+	if err := j.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := j.cur.Load()
+	is.set(func(is *issuer) {
+		is.doc = jwksDoc(jwkOf(t, "ec1", k.ec.Public(), ""), jwkOf(t, "ec2", k.ec2.Public(), ""))
+	})
+	// The first lookup of ec2 fetches the new set.
+	if _, ok := j.Lookup("ec2", ES256); !ok {
+		t.Fatal("ec2 not found after the fetch")
+	}
+	hits := is.hits.Load()
+	// The racing lookup, which looked in the state before that fetch.
+	if !j.fetchForUnknownKid(before) {
+		t.Fatal("a lookup that saw the old state was refused within the interval")
+	}
+	// One that looked in the current state is still refused, without a
+	// request.
+	if j.fetchForUnknownKid(j.cur.Load()) {
+		t.Fatal("a second unknown-kid fetch within the interval")
+	}
+	if n := is.hits.Load(); n != hits {
+		t.Fatalf("%d requests, want none", n-hits)
+	}
+}
