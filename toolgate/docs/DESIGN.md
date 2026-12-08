@@ -753,7 +753,11 @@ Supervision:
 | Gateway stops | Each process's input is closed; after 2 s it gets SIGTERM, after 2 s more SIGKILL. A stop is not counted as an exit |
 
 Processes run in a process group of their own, so a server started through a
-shell or a package runner is stopped with everything it started. A start
+shell or a package runner is stopped with everything it started. A wrapper
+script is the way to give a server variables the gateway may not pass on
+(an `AUTHZ_` name, a fixed path): it sets them itself and `exec`s the
+server, which then keeps the script's process id. The end-to-end test runs
+`authz mcpfake` as a stdio upstream that way. A start
 uses pipes created by the gateway, not the `os/exec` copy goroutines, so the
 output of a process that exits right after answering is still read.
 
@@ -857,9 +861,9 @@ pass the same checks a gateway applies to any server.
 | Approval log cannot be written | New requests refused (503 `-31004`), decisions fail, a grant that cannot be marked used does not run |
 | Upstream down | Its last good tool, resource and prompt lists are still used (pins still checked); a never-reached upstream lists nothing; calls, reads and gets get 502 `-31007` |
 | Upstream without resources or prompts | Its "method not found" is an empty list, not an error |
-| Upstream changes a prompt | Quarantined like a tool: hidden and refused with `-31006` until its new hash is approved |
+| Upstream changes a prompt | Quarantined like a tool: hidden and refused with `-31006` until its new hash is approved; with a notification stream open, at its announcement rather than at the next list (`TestMCPResourcesPromptsAndStdioEndToEnd`) |
 | Upstream slow | Call cancelled at `timeout_ms`, 504 `-31008` |
-| Stdio upstream exits, hangs or breaks the protocol | Its waiting calls fail with 502 `-31007` (504 `-31008` for the call that found it hung); it is restarted with backoff on the next request. "Stdio upstreams" has each case |
+| Stdio upstream exits, hangs or breaks the protocol | Its waiting calls fail with 502 `-31007` (504 `-31008` for the call that found it hung); it is restarted with backoff on the next request. "Stdio upstreams" has each case; `TestMCPResourcesPromptsAndStdioEndToEnd` kills one with SIGKILL mid-session and the agent's next call is served by a new process |
 | Upstream floods | Response capped at `max_response_bytes`, 502 |
 | Upstream floods list change notifications | Coalesced: at most one background fetch of each list per upstream per second, within the failure backoff |
 | Upstream notification stream drops or goes silent | Opened again with backoff (1 s to 30 s); every list is fetched again, since announcements in between were lost |

@@ -511,6 +511,39 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Resources, prompts, stdio upstreams and list changes** ([#93](https://github.com/laiwf94/authz/issues/93)).
+  Week 7 is complete. The gateway now passes on more than tools:
+  - `resources/list` and `resources/read` in both eras, under rules that
+    name `resources` (exact URIs or a prefix ending in `*`), with output
+    rules and size caps on the contents; URIs that could climb out of a
+    prefix are refused with `-32602`, and an unlisted or invisible URI is
+    "Resource not found" (`-32002`). Reads are audited as `resource_read`.
+  - `prompts/list` and `prompts/get` in both eras, under rules that name
+    `prompts`. Prompts are namespaced and pinned like tools (pins are now
+    keyed by kind); a changed prompt is hidden and refused with `-31006`
+    until `POST /admin/prompts/{name}/approve` trusts its reviewed hash.
+    `GET /admin/prompts` lists them. Gets are audited as `prompt_get` with
+    the arguments only as an HMAC.
+  - An upstream can be a local `command` (absolute path, `args`,
+    `env_allow`) speaking newline-framed JSON-RPC on standard input and
+    output: started on first use, restarted with a backoff from 250 ms to
+    30 s, killed with its process group when it hangs, floods or breaks
+    framing, and stopped on shutdown; `toolgate_stdio_exits_total` counts
+    exits. `TOOLGATE_` and `AUTHZ_` variables are never passed on.
+  - `notifications/tools/list_changed` (and the prompts and resources
+    ones) from a stdio server, an answering event stream, or the `GET`
+    stream a handshake-era session keeps open, refresh that list at once,
+    coalesced to one fetch per list per upstream per second.
+  - `authz mcpfake` serves resources (`MCPFAKE_RESOURCES=1`), prompts
+    (`MCPFAKE_PROMPTS=1`), stdio (`MCPFAKE_STDIO=1`) and misbehaves on
+    demand (`MCPFAKE_MISBEHAVE=crash|hang|flood`).
+  - Every new method is tested in both eras over Streamable HTTP,
+    handshake-only HTTP and stdio, behaving and misbehaving, and
+    `TestMCPResourcesPromptsAndStdioEndToEnd` runs an agent session
+    through the binary: allowed reports read, a secrets URI refused, a
+    prompt quarantined at its server's announcement and approved, and a
+    stdio server killed with SIGKILL and replaced mid-session.
+
 - **Tool rules that ask the engine** ([#87](https://github.com/laiwf94/authz/issues/87)).
   Week 5 is complete. A policy rule can now say more than who may call
   which tool with which arguments:

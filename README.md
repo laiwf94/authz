@@ -477,6 +477,20 @@ the signatures with the standard library only. A production deploy that
 needs two approvers across a gateway restart, with every event verified by
 a receiver, is `TestMCPDeployNeedsTwoApproversAcrossRestart`.
 
+Resources and prompts pass through as tools do. Rules match resource URIs
+(exact, or a prefix ending in `*`) and prompt names, with the same output
+rules and size caps, and prompts are pinned: a changed prompt is hidden and
+refused until an operator approves its new hash. An upstream can be a local
+command speaking MCP over its standard input and output, started on first
+use with only the environment variables its config allows and restarted
+with backoff when it exits, hangs or breaks the protocol. When an upstream
+announces that a list changed, the gateway fetches it at once, so a changed
+definition is quarantined before an agent next asks.
+`TestMCPResourcesPromptsAndStdioEndToEnd` runs all of it through the binary
+in one agent session: reports read, a secrets URI refused, a prompt
+quarantined on the server's announcement and approved again, and a stdio
+server killed with SIGKILL between two calls and replaced by a new process.
+
 `TOOLGATE_KEYS_FILE` (or `keys_file` in the mcp section) moves the agent
 token signing keys onto a rotating `agent` key ring in the process's key
 ring file, which the first start fills from `TOOLGATE_SIGNING_KEYS` so no
