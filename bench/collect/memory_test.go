@@ -107,15 +107,39 @@ func TestReadMemoryErrors(t *testing.T) {
 func TestSampleMemory(t *testing.T) {
 	dir := t.TempDir()
 	v2Cgroup(t, dir, 10, 1)
-	// Change the counters while sampling runs.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(30 * time.Millisecond)
-		v2Cgroup(t, dir, 30, 3)
-	}()
-	rep, err := SampleMemory(context.Background(), dir, 5*time.Millisecond, 80*time.Millisecond)
-	<-done
+	// Change the counters after the first reading, and end the run at the
+	// first reading of the new ones: no sleep races the sampling (#272).
+	ctx, stop := context.WithCancel(context.Background())
+	sampled = func(s Sample) {
+		switch {
+		case s.Current == 10:
+			v2Cgroup(t, dir, 30, 3)
+		case s.Current == 30:
+			stop()
+		}
+	}
+	rep, err := SampleMemory(ctx, dir, time.Millisecond, time.Hour)
+	sampled = nil
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A tick ready with the cancellation may take one more reading.
+	if len(rep.Samples) < 2 || rep.Samples[0].Current != 10 {
+		t.Fatalf("samples %+v", rep.Samples)
+	}
+	for _, s := range rep.Samples[1:] {
+		if s.Current != 30 || s.Anon != 3 {
+			t.Fatalf("samples %+v", rep.Samples)
+		}
+	}
+	if rep.Current.Min != 10 || rep.Current.Max != 30 || rep.Current.Last != 30 || rep.Anon.Min != 1 || rep.Anon.Last != 3 {
+		t.Errorf("summaries %+v %+v", rep.Current, rep.Anon)
+	}
+
+	// For its duration, at its interval.
+	v2Cgroup(t, dir, 10, 1)
+	rep, err = SampleMemory(context.Background(), dir, 5*time.Millisecond, 80*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,9 +157,10 @@ func TestSampleMemory(t *testing.T) {
 			t.Fatalf("samples out of order: %+v", rep.Samples)
 		}
 	}
-	if rep.Current.Min != 10 || rep.Current.Max != 30 || rep.Current.Last != 30 || rep.Anon.Min != 1 || rep.Anon.Last != 3 {
+	if rep.Current.Min != 10 || rep.Current.Max != 10 || rep.Anon.Last != 1 {
 		t.Errorf("summaries %+v %+v", rep.Current, rep.Anon)
 	}
+	v2Cgroup(t, dir, 30, 3)
 
 	// Cancelling ends sampling early with what was read.
 	ctx, cancel := context.WithCancel(context.Background())

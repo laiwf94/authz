@@ -159,6 +159,11 @@ type MemoryReport struct {
 	Samples  []Sample      `json:"samples"`
 }
 
+// sampled, when set by a test, sees each reading as it is taken, so the
+// test can change the cgroup between readings instead of racing a sleep
+// against the sampling window (#272).
+var sampled func(Sample)
+
 // SampleMemory reads the cgroup in dir every interval, the first reading at
 // once, for duration or until ctx ends, and summarizes the readings. It
 // fails if any reading fails, as when the cgroup goes away because the
@@ -179,6 +184,9 @@ func SampleMemory(ctx context.Context, dir string, interval, duration time.Durat
 			return MemoryReport{}, err
 		}
 		rep.Samples = append(rep.Samples, Sample{At: time.Since(start), Memory: m})
+		if sampled != nil {
+			sampled(rep.Samples[len(rep.Samples)-1])
+		}
 		select {
 		case <-tick.C:
 			continue
