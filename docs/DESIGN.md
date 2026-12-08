@@ -736,6 +736,34 @@ name only the new certificate. Switching before the refresh fails as
 `signature_invalid`. Keycloak's SAML descriptor is unsigned, so signed
 metadata refresh is a SimpleSAMLphp row.
 
+**Provider attack suites** (#88,
+`internal/authn/server/providerattacks_test.go`). Each case is built the
+way an attacker would build it and runs end to end through the gateway.
+The test checks the status, the audited reason (compared exactly), its
+counter, and that no session was created or replaced.
+
+| Attack | Cases | Refusal |
+| --- | --- | --- |
+| Issuer confusion across tenants, at sign-in | An unlisted tenant. An allowed `tid` with another tenant's issuer, or an unlisted one's. An unlisted `tid` with an allowed issuer. `tid` in another case, missing, not a string, or `A/../C`. The template, the discovery issuer, or another host as `iss`. | `id_token_tenant_not_allowed`, `id_token_wrong_issuer` or `id_token_tenant_missing` (400) |
+| The same, in back-channel logout | An unlisted tenant. Tenant B's `tid` with tenant A's issuer. No `tid`. A genuine tenant B token naming `alice` ends only `B/alice`. | `logout_token_*` (400) |
+| The same, on refresh | The provider answers tenant A's refresh with tenant B's `alice`. | The session ends as `refresh_refused` |
+| Metadata signed by the wrong key | Signed by an attacker key, alone or with the federation certificate in KeyInfo. Signed by the provider's own SAML key. The genuine copy with the attacker's certificate, the sign-in address or `validUntil` changed after signing. Each is followed by a response from the attacker's IdP. | `metadata_signature_invalid`, the copy in use kept, the forged response `signature_invalid` |
+| Expired and rolled-back metadata | The provider's older signed copy replayed, before and after it expired. A copy without `validUntil`. An expired copy. Fetches blocked until the copy in use expires. | `metadata_stale`, `metadata_expired`, `metadata_fetch_failed`. Once the copy expires, a login and a response already under way get 502 `metadata_expired` until a current copy arrives. |
+| PAR `request_uri` replay | Replayed after its sign-in, beside the attacker's own `redirect_uri` and `state`, after its minute, from 12 browsers at once, and under the attacker's own client. The callback it led to is replayed without the state cookie and with a stolen one. | The provider's `request_uri is invalid, expired or used` or `was pushed by another client` (one sign-in of 12 succeeds). The gateway's `state_cookie_missing` or `state_replayed` (400). |
+
+The attacker gets more than a real one has wherever that sharpens a case:
+- Tenant tokens are the provider's genuine ones, signed with its key and
+  rewritten through the fake IdP's `SetIDTokenClaims`, so only the tenant
+  or issuer is wrong.
+- Metadata comes through a server between the gateway and the provider,
+  which can replay the provider's own earlier signed copies.
+
+The suite was checked against three broken builds. In each, the cases for
+the removed check fail:
+- the tenant allow-list check removed;
+- the stale-metadata check removed;
+- the fake IdP's single use of a `request_uri` removed.
+
 **Back-channel logout** (#79). `POST /backchannel-logout/{provider}`
 accepts OpenID Connect Back-Channel Logout 1.0 logout tokens. The session
 store indexes sessions by subject and by the provider's `sid` from the ID

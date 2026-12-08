@@ -196,6 +196,10 @@ type IdP struct {
 	mdSigning *MetadataSigning
 	mdFetches int
 
+	// idTokenHook rewrites the claims of every ID token the token
+	// endpoint issues (SetIDTokenClaims).
+	idTokenHook func(u User, claims map[string]any)
+
 	firstLogin   map[string]time.Time // by username, for IgnoreMaxAge
 	ignoreMaxAge bool
 	ignoreACR    bool

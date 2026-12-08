@@ -105,3 +105,49 @@ func decodeSegment(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+// TestSetIDTokenClaims: the hook rewrites the ID tokens of a sign-in and of
+// a refresh, which stay signed by the IdP's key, and nil stops it.
+func TestSetIDTokenClaims(t *testing.T) {
+	f := newFixture(t)
+	var users []string
+	f.idp.SetIDTokenClaims(func(u User, c map[string]any) {
+		users = append(users, u.Username)
+		c["iss"] = f.idp.Issuer() + "/tenants/t1"
+		c["tid"] = "t1"
+		delete(c, "email")
+	})
+	payload := func(tok string) map[string]any {
+		t.Helper()
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			t.Fatalf("not a JWT: %q", tok)
+		}
+		var c map[string]any
+		if err := json.Unmarshal([]byte(decodeSegment(t, parts[1])), &c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	out := f.codeTokens(t)
+	c := payload(out["id_token"].(string))
+	if c["iss"] != f.idp.Issuer()+"/tenants/t1" || c["tid"] != "t1" || c["email"] != nil || c["sub"] != "alice" || c["nonce"] == nil {
+		t.Fatalf("sign-in claims %v", c)
+	}
+	resp, body := f.post(t, "/token", refreshForm(out["refresh_token"].(string)), "app", "pw")
+	if resp.StatusCode != 200 {
+		t.Fatalf("refresh: %d %s", resp.StatusCode, body)
+	}
+	var ref map[string]any
+	json.Unmarshal([]byte(body), &ref)
+	if c := payload(ref["id_token"].(string)); c["tid"] != "t1" || c["email"] != nil || c["sub"] != "alice" {
+		t.Fatalf("refresh claims %v", c)
+	}
+	if len(users) != 2 || users[0] != "alice" || users[1] != "alice" {
+		t.Fatalf("hook called for %v", users)
+	}
+	f.idp.SetIDTokenClaims(nil)
+	if c := payload(f.codeTokens(t)["id_token"].(string)); c["iss"] != f.idp.Issuer() || c["tid"] != nil || c["email"] != "alice@example.org" {
+		t.Fatalf("after nil: %v", c)
+	}
+}

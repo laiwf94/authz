@@ -41,11 +41,13 @@ func (i *IdP) refreshGrant(w http.ResponseWriter, clientID, token string) {
 	i.mu.Unlock()
 	atHash := sha256.Sum256([]byte(access))
 	// Core 12.2: same iss and sub, no nonce (this answers no login request).
-	idToken, err := i.SignJWT(map[string]any{
+	claims := map[string]any{
 		"iss": i.cfg.Issuer, "sub": g.user.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
 		"iat": now.Unix(), "sid": g.sid, "email": g.user.Email, "email_verified": true, "name": g.user.Name, "groups": g.user.Groups,
 		"at_hash": base64.RawURLEncoding.EncodeToString(atHash[:16]),
-	})
+	}
+	i.rewriteIDToken(*g.user, claims)
+	idToken, err := i.SignJWT(claims)
 	if err != nil {
 		tokenError(w, http.StatusInternalServerError, "server_error", "signing failed")
 		return

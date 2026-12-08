@@ -316,6 +316,7 @@ func (i *IdP) issueTokens(w http.ResponseWriter, g *grant) {
 		claims["nonce"] = g.nonce
 	}
 	addClaims(claims, u.Claims)
+	i.rewriteIDToken(*u, claims)
 	idToken, err := i.SignJWT(claims)
 	if err != nil {
 		tokenError(w, http.StatusInternalServerError, "server_error", "signing failed")
@@ -323,6 +324,26 @@ func (i *IdP) issueTokens(w http.ResponseWriter, g *grant) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer",
 		"expires_in": int(tokenTTL.Seconds()), "id_token": idToken, "refresh_token": i.issueRefresh(g)})
+}
+
+// SetIDTokenClaims has f rewrite the claims of every ID token the token
+// endpoint issues from now on, at sign-in and on refresh, before it is
+// signed with the IdP's own key; nil stops it. A test gives a provider's
+// genuine tokens the claims a misbehaving or multi-tenant provider would
+// put in them: a tenant's issuer and tid, or another tenant's.
+func (i *IdP) SetIDTokenClaims(f func(u User, claims map[string]any)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.idTokenHook = f
+}
+
+func (i *IdP) rewriteIDToken(u User, claims map[string]any) {
+	i.mu.Lock()
+	f := i.idTokenHook
+	i.mu.Unlock()
+	if f != nil {
+		f(u, claims)
+	}
 }
 
 // SignJWT signs claims with the IdP's RSA key (RS256).
