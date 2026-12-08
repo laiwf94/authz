@@ -151,3 +151,34 @@ func TestSetIDTokenClaims(t *testing.T) {
 		t.Fatalf("after nil: %v", c)
 	}
 }
+
+// TestAddClient: an added client can sign in and redeem its code; an id
+// already registered is refused and left as it was.
+func TestAddClient(t *testing.T) {
+	f := newFixture(t)
+	if f.idp.AddClient(Client{ID: "app", Secret: "other"}) {
+		t.Fatal("a second client app was added")
+	}
+	if !f.idp.AddClient(Client{ID: "second", Secret: "pw2", RedirectURIs: []string{"https://second/cb"}}) {
+		t.Fatal("second was not added")
+	}
+	q := goodAuthorize()
+	q.Set("client_id", "second")
+	q.Set("redirect_uri", "https://second/cb")
+	q.Set("username", "alice")
+	q.Set("password", "alice-pass")
+	resp, body := f.post(t, "/authorize", q, "", "")
+	loc, _ := url.Parse(resp.Header.Get("Location"))
+	if resp.StatusCode != 302 || loc.Host != "second" {
+		t.Fatalf("authorize: %d %s", resp.StatusCode, body)
+	}
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}, "redirect_uri": {"https://second/cb"},
+		"code_verifier": {"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}}
+	if resp, body := f.post(t, "/token", form, "second", "pw2"); resp.StatusCode != 200 {
+		t.Fatalf("token: %d %s", resp.StatusCode, body)
+	}
+	// app keeps its secret.
+	if resp, _ := f.post(t, "/token", refreshForm("x"), "app", "other"); resp.StatusCode != 401 {
+		t.Fatalf("app with the refused secret: %d", resp.StatusCode)
+	}
+}

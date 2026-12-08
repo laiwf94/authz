@@ -89,8 +89,6 @@ type harnessOpts struct {
 	adminToken   string
 	loginRate    int
 	cfgMutate    func(cfg map[string]any)
-	// idpClients are further clients registered at the fake provider.
-	idpClients []fakeidp.Client
 }
 
 const clientSecret = "test-client-secret-value"
@@ -124,8 +122,8 @@ func newHarness(t testing.TB, o harnessOpts) *harness {
 		sp.RequestCert = h.spCert
 	}
 	h.idp, err = fakeidp.New(fakeidp.Config{Issuer: issuer, Now: h.clk.Now,
-		Clients: append([]fakeidp.Client{{ID: "wicket", Secret: clientSecret, RedirectURIs: []string{h.public + "/callback/corp"},
-			PostLogoutRedirectURIs: []string{h.public + "/logged-out"}}}, o.idpClients...),
+		Clients: []fakeidp.Client{{ID: "wicket", Secret: clientSecret, RedirectURIs: []string{h.public + "/callback/corp"},
+			PostLogoutRedirectURIs: []string{h.public + "/logged-out"}}},
 		ServiceProviders: []fakeidp.ServiceProvider{sp}})
 	if err != nil {
 		t.Fatal(err)

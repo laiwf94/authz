@@ -47,6 +47,22 @@ func (i *IdP) SetBackchannelClient(c *http.Client) {
 	i.mu.Unlock()
 }
 
+// AddClient registers another client, as a test's second relying party or
+// an attacker's own registration would be. It reports false, and changes
+// nothing, when a client with that id exists. Call it before the IdP
+// serves requests from the client.
+func (i *IdP) AddClient(c Client) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for n := range i.cfg.Clients {
+		if i.cfg.Clients[n].ID == c.ID {
+			return false
+		}
+	}
+	i.cfg.Clients = append(i.cfg.Clients, c)
+	return true
+}
+
 // SetBackchannelLogoutURI sets a registered client's BackchannelLogoutURI
 // ("" stops Logout notifying it). It reports whether the client exists.
 func (i *IdP) SetBackchannelLogoutURI(clientID, uri string) bool {

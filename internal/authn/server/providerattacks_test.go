@@ -541,8 +541,10 @@ func TestProviderAttackExpiredMetadata(t *testing.T) {
 // authorization requests, where the attacker has registered a client of
 // their own.
 func parAttackHarness(t *testing.T) *harness {
-	h := newHarness(t, harnessOpts{idpClients: []fakeidp.Client{{ID: "mallory-app", Secret: "mallory-secret",
-		RedirectURIs: []string{"https://mallory.example/cb"}}}})
+	h := newHarness(t, harnessOpts{})
+	if !h.idp.AddClient(fakeidp.Client{ID: "mallory-app", Secret: "mallory-secret", RedirectURIs: []string{"https://mallory.example/cb"}}) {
+		t.Fatal("mallory-app is already registered")
+	}
 	h.idp.SetRequirePAR(true)
 	h.clk.Advance(2 * time.Hour) // past the cached discovery document
 	return h
