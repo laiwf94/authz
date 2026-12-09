@@ -573,6 +573,11 @@ func TestFlushFailureAndRecovery(t *testing.T) {
 		t.Fatalf("Flush after the disk recovers: %v", err)
 	}
 	commit(t, s, "d", "1")
+	// The one-byte memtable froze again on that commit; let its flush
+	// finish before the directory is listed (#275).
+	if err := s.Flush(); err != nil {
+		t.Fatalf("Flush after the last commit: %v", err)
+	}
 	if st := s.Stats(); st.Segments < 2 {
 		t.Errorf("after recovery: %+v", st)
 	}
