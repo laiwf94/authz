@@ -509,6 +509,56 @@ link the roadmap issue they come from.
     DPoP-bound and certificate-bound tokens against one API through the
     built binaries.
 
+- **Provider breadth: private_key_jwt, PAR, multi-tenant issuers and signed metadata refresh** ([#88](https://github.com/laiwf94/authz/issues/88)).
+  [docs/PROVIDERS.md](docs/PROVIDERS.md) covers each setting with configurations the tests load.
+  - `client_auth` `private_key_jwt` authenticates the gateway to a
+    provider with one-minute JWTs signed by a rotating client key ring
+    (`client_key_alg` `ES256`, `RS256` or `EdDSA`;
+    `client_assertion_audience` `token_endpoint` or `issuer`). The public
+    keys are published at `/jwks/client`, the next key a whole rotation
+    period before it signs. Rotation is set with
+    `WICKET_CLIENT_ROTATE_EVERY` (default 168h) and `WICKET_CLIENT_OVERLAP`
+    (default 1h).
+  - Pushed authorization requests (RFC 9126). `par` is `auto` (the
+    default: when discovery requires it), `always` or `never`.
+    `par_fallback` is `refuse` (the default: 502 `par_failed`) or
+    `redirect` when a push gets no answer.
+  - Multi-tenant providers such as Entra ID's `organizations` endpoint.
+    `issuer_template` (`.../{tenantid}/v2.0`), an allow-list in `tenants`,
+    and `tenant_claim` (default `tid`).
+    - Every ID, logout and access token and every introspection answer
+      must name an allowed tenant, and its issuer must be that tenant's.
+      Otherwise it is refused as `<token>_tenant_missing`,
+      `<token>_tenant_not_allowed` or `<token>_wrong_issuer`.
+    - Users are named `<tenant>/<sub>`.
+    - Removing a tenant on reload refuses its next sign-in, but its users'
+      existing sessions stay signed in until they expire
+      ([#274](https://github.com/laiwf94/authz/issues/274)).
+  - Signed SAML metadata. `idp_metadata_signing_cert_file` makes a
+    signature mandatory, and `idp_metadata_refresh` (1m to 168h) fetches
+    `idp_metadata_url` again on a schedule, honouring `validUntil` and
+    `cacheDuration`.
+    - A copy that is unsigned, wrongly signed, expired, older than the one
+      in use, for another entity or incompatible is refused with its reason
+      (`metadata_unsigned`, `metadata_signature_invalid`, and so on), and
+      the last good copy stays in use.
+    - Expired metadata stops sign-ins with 502 `metadata_expired`.
+    - New metric `wicket_saml_metadata_refreshes_total{provider,result}`.
+  - `authz fakeidp` verifies `private_key_jwt` clients against their JWKS
+    URI, answers pushed requests, serves signed metadata with `validUntil`
+    and `cacheDuration`, and with `issuer_template` and `user_tenants`
+    becomes a multi-tenant provider whose users' tokens each come from
+    their tenant.
+  - An interop workflow runs a matrix against Keycloak and SimpleSAMLphp:
+    code flow with PKCE, `private_key_jwt`, PAR, signed and encrypted
+    assertions and metadata refresh, with a key rotation mid-run.
+  - Provider attack suites refuse issuer confusion across tenants,
+    metadata signed by the wrong key, expired or rolled-back metadata and
+    PAR `request_uri` replay, each with its exact reason.
+    `TestGatewayMultiTenantEndToEnd` runs a multi-tenant setup through the
+    binary: three tenants, two of them allowed, with reloads that add and
+    drop a tenant.
+
 ### Agent gateway (agents)
 
 - **Resources, prompts, stdio upstreams and list changes** ([#93](https://github.com/laiwf94/authz/issues/93)).

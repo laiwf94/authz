@@ -52,7 +52,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (i *IdP) discovery(w http.ResponseWriter, _ *http.Request) {
 	iss := i.cfg.Issuer
 	writeJSON(w, http.StatusOK, map[string]any{
-		"issuer":                                           iss,
+		"issuer":                                           i.discoveryIssuer(),
 		"authorization_endpoint":                           iss + "/authorize",
 		"token_endpoint":                                   iss + "/token",
 		"jwks_uri":                                         iss + "/jwks",
@@ -307,7 +307,7 @@ func (i *IdP) issueTokens(w http.ResponseWriter, g *grant) {
 	i.mu.Unlock()
 	atHash := sha256.Sum256([]byte(access))
 	claims := map[string]any{
-		"iss": i.cfg.Issuer, "sub": u.Username, "aud": g.client, "exp": now.Add(tokenTTL).Unix(),
+		"sub": u.Username, "aud": g.client, "exp": now.Add(tokenTTL).Unix(),
 		"iat": now.Unix(), "sid": g.sid, "email": u.Email, "email_verified": true,
 		"name": u.Name, "groups": u.Groups, "auth_time": g.authTime.Unix(), "acr": g.acr,
 		"at_hash": base64.RawURLEncoding.EncodeToString(atHash[:16]),
@@ -315,6 +315,7 @@ func (i *IdP) issueTokens(w http.ResponseWriter, g *grant) {
 	if g.nonce != "" {
 		claims["nonce"] = g.nonce
 	}
+	i.setIssuer(claims, u)
 	addClaims(claims, u.Claims)
 	i.rewriteIDToken(*u, claims)
 	idToken, err := i.SignJWT(claims)

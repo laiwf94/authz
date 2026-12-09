@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"html/template"
 	"math/big"
 	"net/http"
@@ -47,6 +48,10 @@ type User struct {
 	// Neither may name a claim the IdP sets itself.
 	Claims         map[string][]string
 	UserinfoClaims map[string][]string
+	// Tenant is the user's tenant at a multi-tenant IdP (see
+	// Config.IssuerTemplate): their tokens carry it as tid and its issuer
+	// as iss.
+	Tenant string
 }
 
 // addClaims adds extra claims to a token or userinfo body, leaving the
@@ -120,7 +125,16 @@ type ServiceProvider struct {
 // Config configures the identity provider.
 type Config struct {
 	// Issuer is the external base URL, e.g. https://localhost:9443.
-	Issuer           string
+	Issuer string
+	// IssuerTemplate makes the IdP multi-tenant, the way Entra ID's
+	// organizations endpoint is: its discovery document, still served
+	// under Issuer, publishes the template as its issuer, and every token
+	// naming a user (ID tokens at sign-in and on refresh, logout tokens
+	// and introspection answers) carries the user's Tenant as tid and the
+	// template with the tenant in place of TenantPlaceholder as iss. Every
+	// user then needs a tenant. Service tokens of the client credentials
+	// grant name no user and keep Issuer.
+	IssuerTemplate   string
 	Users            []User
 	Clients          []Client
 	ServiceProviders []ServiceProvider
@@ -215,6 +229,9 @@ func New(cfg Config) (*IdP, error) {
 	if cfg.Users == nil {
 		cfg.Users = DemoUsers
 	}
+	if err := checkTenants(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -270,9 +287,14 @@ func (i *IdP) Certificate() *x509.Certificate { return i.cert }
 func (i *IdP) SigningKey() *rsa.PrivateKey { return i.rsaKey }
 
 // SetUsers replaces the accounts, for logins from now on; sign-ins
-// already made keep the account they were made with.
+// already made keep the account they were made with. At a multi-tenant
+// IdP every user needs a tenant: it panics otherwise, as a test that
+// forgot one is wrong.
 func (i *IdP) SetUsers(users []User) {
 	users = append([]User(nil), users...)
+	if err := checkTenants(Config{IssuerTemplate: i.cfg.IssuerTemplate, Users: users}); err != nil {
+		panic(err)
+	}
 	i.mu.Lock()
 	i.cfg.Users = users
 	i.mu.Unlock()
@@ -391,3 +413,62 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 
 // Issuer returns the IdP's issuer URL.
 func (i *IdP) Issuer() string { return i.cfg.Issuer }
+
+// TenantPlaceholder marks where a tenant goes in Config.IssuerTemplate.
+const TenantPlaceholder = "{tenantid}"
+
+// checkTenants requires a multi-tenant configuration to be whole: a
+// template with one placeholder and a tenant for every user, and no
+// tenant without a template.
+func checkTenants(cfg Config) error {
+	if cfg.IssuerTemplate == "" {
+		for _, u := range cfg.Users {
+			if u.Tenant != "" {
+				return fmt.Errorf("fakeidp: user %s has a tenant but there is no issuer template", u.Username)
+			}
+		}
+		return nil
+	}
+	if strings.Count(cfg.IssuerTemplate, TenantPlaceholder) != 1 {
+		return fmt.Errorf("fakeidp: the issuer template must contain %s once", TenantPlaceholder)
+	}
+	if u, err := url.Parse(strings.Replace(cfg.IssuerTemplate, TenantPlaceholder, "t", 1)); err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("fakeidp: the issuer template must be an absolute URL")
+	}
+	for _, u := range cfg.Users {
+		if u.Tenant == "" {
+			return fmt.Errorf("fakeidp: user %s has no tenant at a multi-tenant IdP", u.Username)
+		}
+	}
+	return nil
+}
+
+// discoveryIssuer is the issuer the discovery document publishes: the
+// template at a multi-tenant IdP.
+func (i *IdP) discoveryIssuer() string {
+	if i.cfg.IssuerTemplate != "" {
+		return i.cfg.IssuerTemplate
+	}
+	return i.cfg.Issuer
+}
+
+// setIssuer sets the iss (and, at a multi-tenant IdP, tid) of a token
+// that names u.
+func (i *IdP) setIssuer(claims map[string]any, u *User) {
+	if i.cfg.IssuerTemplate == "" || u == nil {
+		claims["iss"] = i.cfg.Issuer
+		return
+	}
+	claims["iss"] = strings.Replace(i.cfg.IssuerTemplate, TenantPlaceholder, u.Tenant, 1)
+	claims["tid"] = u.Tenant
+}
+
+// userNamed is the configured user with that name, or nil.
+func (i *IdP) userNamed(name string) *User {
+	for k := range i.cfg.Users {
+		if i.cfg.Users[k].Username == name {
+			return &i.cfg.Users[k]
+		}
+	}
+	return nil
+}

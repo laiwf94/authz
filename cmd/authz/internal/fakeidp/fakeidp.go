@@ -14,6 +14,13 @@
 // which binds such a token to it (RFC 8705). The demo users are alice,
 // bob and carol (passwords alice-pass, bob-pass, carol-pass).
 //
+// "issuer_template" makes it a multi-tenant provider, as Entra ID's
+// organizations endpoint is: discovery, still at the issuer URL, publishes
+// the template (such as "https://127.0.0.1:9443/{tenantid}/v2.0"), and
+// "user_tenants" puts every demo user in a tenant, whose id their tokens
+// carry as tid and whose issuer as iss. docs/PROVIDERS.md runs the gateway
+// against it.
+//
 // gencert writes a throwaway CA (ca.pem), a TLS certificate for the hosts
 // (tls.pem, tls-key.pem) and an RSA key pair for a SAML service provider
 // (sp.pem, sp-key.pem).
@@ -41,6 +48,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,7 +64,9 @@ const usageText = `usage: authz fakeidp -config fakeidp.json [-addr :9443] [-tls
 Runs a test identity provider speaking OpenID Connect and SAML 2.0, for tests
 and the demo; it is not for production use. The config file lists the issuer,
 OpenID Connect clients and SAML service providers (see examples/fakeidp.json);
-client secrets come from the environment variables named by secret_env.
+client secrets come from the environment variables named by secret_env. With
+issuer_template and user_tenants it is a multi-tenant provider whose users'
+tokens each come from their tenant's issuer (docs/PROVIDERS.md).
 gencert writes a throwaway CA, a TLS certificate for the hosts and an RSA key
 pair for a SAML service provider into DIR.
 
@@ -88,8 +98,13 @@ func Run(ctx context.Context, args []string, getenv func(string) string, _ io.Re
 }
 
 type fileConfig struct {
-	Issuer  string `json:"issuer"`
-	Clients []struct {
+	Issuer string `json:"issuer"`
+	// IssuerTemplate and UserTenants make a multi-tenant provider: the
+	// issuer of each tenant with {tenantid} where the tenant goes, and
+	// the tenant of every demo user, by name.
+	IssuerTemplate string            `json:"issuer_template"`
+	UserTenants    map[string]string `json:"user_tenants"`
+	Clients        []struct {
 		ID        string `json:"id"`
 		SecretEnv string `json:"secret_env"`
 		// Public registers a client without a secret, as a native or
@@ -122,6 +137,21 @@ func loadConfig(path string, getenv func(string) string) (fakeidp.Config, error)
 		return cfg, fmt.Errorf("%s: %v", path, err)
 	}
 	cfg.Issuer = fc.Issuer
+	cfg.IssuerTemplate = fc.IssuerTemplate
+	if len(fc.UserTenants) > 0 {
+		if fc.IssuerTemplate == "" {
+			return cfg, errors.New("user_tenants needs issuer_template")
+		}
+		for name := range fc.UserTenants {
+			if !slices.ContainsFunc(fakeidp.DemoUsers, func(u fakeidp.User) bool { return u.Username == name }) {
+				return cfg, fmt.Errorf("user_tenants: there is no demo user %q", name)
+			}
+		}
+		for _, u := range fakeidp.DemoUsers {
+			u.Tenant = fc.UserTenants[u.Username]
+			cfg.Users = append(cfg.Users, u)
+		}
+	}
 	for _, c := range fc.Clients {
 		secret := ""
 		switch {
@@ -202,7 +232,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, logOut 
 	if err != nil {
 		return err
 	}
-	log.Info("fakeidp listening", "addr", ln.Addr().String(), "issuer", cfg.Issuer, "tls", *tlsCert != "")
+	attrs := []any{"addr", ln.Addr().String(), "issuer", cfg.Issuer, "tls", *tlsCert != ""}
+	if cfg.IssuerTemplate != "" {
+		attrs = append(attrs, "issuer_template", cfg.IssuerTemplate)
+	}
+	log.Info("fakeidp listening", attrs...)
 	if ready != nil {
 		ready(ln.Addr().String())
 	}

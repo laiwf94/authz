@@ -42,10 +42,11 @@ func (i *IdP) refreshGrant(w http.ResponseWriter, clientID, token string) {
 	atHash := sha256.Sum256([]byte(access))
 	// Core 12.2: same iss and sub, no nonce (this answers no login request).
 	claims := map[string]any{
-		"iss": i.cfg.Issuer, "sub": g.user.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
+		"sub": g.user.Username, "aud": clientID, "exp": now.Add(tokenTTL).Unix(),
 		"iat": now.Unix(), "sid": g.sid, "email": g.user.Email, "email_verified": true, "name": g.user.Name, "groups": g.user.Groups,
 		"at_hash": base64.RawURLEncoding.EncodeToString(atHash[:16]),
 	}
+	i.setIssuer(claims, g.user)
 	i.rewriteIDToken(*g.user, claims)
 	idToken, err := i.SignJWT(claims)
 	if err != nil {

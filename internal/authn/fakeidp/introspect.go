@@ -117,7 +117,7 @@ func (i *IdP) grantClaims(g *grant) map[string]any {
 	default:
 		aud = g.resources
 	}
-	c := map[string]any{"iss": i.cfg.Issuer, "sub": g.user.Username, "username": g.user.Username, "client_id": g.client,
+	c := map[string]any{"sub": g.user.Username, "username": g.user.Username, "client_id": g.client,
 		"aud": aud, "exp": g.expires.Unix(), "iat": g.expires.Add(-tokenTTL).Unix(), "email": g.user.Email,
 		"groups": g.user.Groups}
 	if g.scope != "" {
@@ -132,6 +132,7 @@ func (i *IdP) grantClaims(g *grant) map[string]any {
 	if g.sid != "" {
 		c["sid"] = g.sid
 	}
+	i.setIssuer(c, g.user)
 	addClaims(c, g.user.Claims)
 	return c
 }

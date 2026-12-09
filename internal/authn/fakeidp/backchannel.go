@@ -26,13 +26,25 @@ const LogoutTokenTTL = 2 * time.Minute
 func (i *IdP) LogoutToken(client, sub, sid string) (string, error) {
 	now := i.cfg.Now()
 	claims := map[string]any{
-		"iss": i.cfg.Issuer, "aud": client, "iat": now.Unix(), "exp": now.Add(LogoutTokenTTL).Unix(),
+		"aud": client, "iat": now.Unix(), "exp": now.Add(LogoutTokenTTL).Unix(),
 		"jti":    randomString(),
 		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}},
 	}
 	if sub != "" {
 		claims["sub"] = sub
 	}
+	// At a multi-tenant IdP the token comes from the user's tenant; a
+	// logout naming only a session comes from the tenant of that
+	// session's user.
+	var u *User
+	i.mu.Lock()
+	if sub != "" {
+		u = i.userNamed(sub)
+	} else if g := i.sessions[sid]; g != nil {
+		u = g.user
+	}
+	i.mu.Unlock()
+	i.setIssuer(claims, u)
 	if sid != "" {
 		claims["sid"] = sid
 	}
