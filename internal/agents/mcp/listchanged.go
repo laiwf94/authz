@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
-	"github.com/laiwf94/authz/internal/platform/logging"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // List change notifications: the server's tools, prompts or resources
@@ -240,7 +240,7 @@ func (c *Client) stream(ctx context.Context, sess, version string, lastID *strin
 	if *lastID != "" {
 		req.Header.Set("Last-Event-ID", *lastID)
 	}
-	logging.Propagate(ctx, req.Header)
+	trace.Inject(ctx, req.Header)
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {
 		return err

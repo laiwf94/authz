@@ -54,6 +54,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	platformlimit "github.com/laiwf94/authz/internal/platform/ratelimit"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // Version is reported as serverInfo.version.
@@ -225,7 +226,7 @@ func New(opt Options) (*Gateway, error) {
 		u := &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency)}
 		cc := mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
 			Info:          mcp.Implementation{Name: "toolgate", Version: Version},
-			HTTP:          &http.Client{Transport: opt.Transport, CheckRedirect: mcp.NoRedirects},
+			HTTP:          &http.Client{Transport: trace.Transport(opt.Transport), CheckRedirect: mcp.NoRedirects},
 			Log:           opt.Log.With("upstream", uc.Name),
 			OnListChanged: func(method string) { g.listChanged(u, method) }}
 		if uc.Command != "" {
@@ -461,7 +462,13 @@ func (g *Gateway) loadTools(ctx context.Context, u *upstream, wait bool) (map[st
 	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
+	cctx, sp := trace.Start(cctx, "mcp.list_tools")
+	sp.SetString("mcp.upstream", u.cfg.Name)
 	defs, err := u.client.ListTools(cctx)
+	if err != nil {
+		sp.Fail(err.Error())
+	}
+	sp.End()
 	if err != nil {
 		g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", u.cfg.Name, "op", "tools/list"), "Failed upstream requests.")
 		g.log.Error("listing upstream tools failed", "upstream", u.cfg.Name, "error", err.Error())
@@ -614,9 +621,19 @@ func unknownTool(name string) *mcp.Error {
 func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args map[string]any) (map[string]any, error) {
 	start := g.now()
 	id := c.Principal.(*identity.Identity)
+	// The call's span, with a child for each stage that can take time: the
+	// policy decision (and the relationship checks it makes), waiting for
+	// approval, and the upstream request.
+	ctx, sp := trace.Start(ctx, "mcp.call_tool")
+	defer sp.End()
+	if sp != nil {
+		sp.SetAttr(trace.String("mcp.agent", id.AgentID), trace.String("mcp.tool", truncate(name, 128)),
+			trace.String("mcp.protocol", c.Version))
+	}
 	// early records refusals that happen before the tool is known. The name
 	// came from the agent, so it is cut short and kept out of metric labels.
 	early := func(outcome string, e *mcp.Error) (map[string]any, error) {
+		sp.SetString("mcp.outcome", outcome)
 		_ = g.audit(ctx, "tool_call", map[string]any{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method,
 			"requested_tool": truncate(name, 128), "decision": "deny", "stage": "refused", "outcome": outcome})
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", "", "tool", "", "outcome", outcome), "Tool calls by outcome.")
@@ -653,6 +670,10 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	}
 	refuse := func(outcome string, e *mcp.Error) (map[string]any, error) {
 		rec["stage"], rec["outcome"] = "refused", outcome
+		sp.SetString("mcp.outcome", outcome)
+		if d, ok := rec["decision"].(string); ok {
+			sp.SetString("mcp.decision", d)
+		}
 		_ = g.audit(ctx, "tool_call", rec)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", upName, "tool", toolName, "outcome", outcome), "Tool calls by outcome.")
 		return nil, e
@@ -672,7 +693,17 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 
 	subj := subjectOf(id)
 	subj.Session = policy.Session{Auth: id.Method, Issuer: id.Issuer, KeyID: id.KeyID, Protocol: c.Version}
-	d := p.DecideAt(ctx, start, subj, upName, toolName, args, g.engine)
+	pctx, psp := trace.Start(ctx, "mcp.policy")
+	d := p.DecideAt(pctx, start, subj, upName, toolName, args, g.engine)
+	if psp != nil {
+		psp.SetAttr(trace.String("mcp.rule_id", d.RuleID), trace.Bool("mcp.allowed", d.Allowed),
+			trace.Int("mcp.checks", int64(len(d.Checks))))
+		if d.Unavailable {
+			psp.Fail(d.Reason)
+		}
+		psp.End()
+	}
+	sp.SetString("mcp.rule_id", d.RuleID)
 	rec["rule_id"] = d.RuleID
 	if d.ConstraintRuleID != "" {
 		rec["constraint_rule_id"] = d.ConstraintRuleID
@@ -740,7 +771,16 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 				map[string]any{"rule_id": d.RuleID}, "rule %s cannot name the approvers of this call: %v", d.RuleID, err))
 		}
 		var e *mcp.Error
-		if approvalID, e = g.approve(ctx, id, name, d.RuleID, approvers, d.ApprovalsRequired, canonArgs, hex.EncodeToString(argsSum[:]), rec); e != nil {
+		actx, asp := trace.Start(ctx, "mcp.approval")
+		approvalID, e = g.approve(actx, id, name, d.RuleID, approvers, d.ApprovalsRequired, canonArgs, hex.EncodeToString(argsSum[:]), rec)
+		if asp != nil {
+			asp.SetInt("mcp.approvals_required", int64(d.ApprovalsRequired))
+			if e != nil {
+				asp.SetString("mcp.outcome", rec["outcome"].(string))
+			}
+			asp.End()
+		}
+		if e != nil {
 			return refuse(rec["outcome"].(string), e)
 		}
 	}
@@ -778,6 +818,8 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	}
 	finish := func(outcome string, extra map[string]any) {
 		rec["stage"], rec["outcome"] = "completed", outcome
+		sp.SetString("mcp.outcome", outcome)
+		sp.SetString("mcp.decision", "allow")
 		rec["latency_ms"] = g.now().Sub(start).Milliseconds()
 		for k, v := range extra {
 			rec[k] = v
@@ -804,7 +846,13 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
+	cctx, usp := trace.Start(cctx, "mcp.upstream")
+	usp.SetString("mcp.upstream", upName)
 	res, err := u.client.CallTool(cctx, toolName, args, headers)
+	if err != nil {
+		usp.Fail(err.Error())
+	}
+	usp.End()
 	if err != nil {
 		return nil, g.upstreamFailure(upName, "tools/call", d.RuleID, err, d.Output, finish)
 	}

@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/egress"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // EventType names what happened to a request.
@@ -303,7 +304,7 @@ func NewNotifier(cfg NotifierConfig) (*Notifier, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Notifier{cfg: cfg, events: events, queue: make(chan Event, cfg.QueueSize),
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		client: &http.Client{Transport: rt, Timeout: cfg.Timeout,
+		client: &http.Client{Transport: trace.Transport(rt), Timeout: cfg.Timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	go n.run()
 	return n, nil

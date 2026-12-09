@@ -14,6 +14,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	"github.com/laiwf94/authz/internal/platform/logging"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // Identity headers sent to the proxy on success. The proxy copies them to
@@ -117,15 +118,27 @@ func isNavigation(r *http.Request) bool {
 }
 
 func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.URL, appID string, redirect bool) {
+	// The decision's span; the session lookup, the rule's decision and the
+	// relationship check it makes are its children.
+	if ctx, sp := trace.Start(r.Context(), "authn.forward_auth"); sp != nil {
+		defer sp.End()
+		r = r.WithContext(ctx)
+		if orig != nil {
+			sp.SetString("authn.host", printableASCII(orig.Host, 128))
+		}
+	}
 	rt := s.rt.Load()
 	host := ""
 	if orig != nil {
 		host = orig.Host
 	}
 	a := rt.appFor(appID, host)
+	if a != nil {
+		trace.SpanFromContext(r.Context()).SetString("authn.app", a.id)
+	}
 	if a == nil {
 		// Misconfiguration or a probe: deny by default.
-		s.decision("forbidden")
+		s.decision(r.Context(), "forbidden")
 		h := printableASCII(host, 128)
 		s.audit(r.Context(), audit.Envelope{Subject: "host:" + h, Action: "access", Decision: audit.Deny},
 			audit.AccessDenied{Reason: "unknown_app", Host: h},
@@ -139,7 +152,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	}
 	m := a.policy.Match(originalMethod(r), path)
 	if m.Bad {
-		s.decision("forbidden")
+		s.decision(r.Context(), "forbidden")
 		s.audit(r.Context(), audit.Envelope{Subject: "app:" + a.id, Action: "access", Decision: audit.Deny},
 			audit.AccessDenied{Reason: policy.DeniedBadPath, App: a.id},
 			slog.String("reason", policy.DeniedBadPath), slog.String("app", a.id),
@@ -154,17 +167,22 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			return
 		}
 	}
+	_, ssp := trace.Start(r.Context(), "authn.session")
 	sess, err := s.currentSession(r, rt)
+	if ssp != nil {
+		ssp.SetBool("authn.signed_in", err == nil)
+		ssp.End()
+	}
 	if m.Public {
 		// Anyone may open a public path. A signed-in user's identity is
 		// still passed on, so a public page can greet them.
-		s.decision("public")
+		s.decision(r.Context(), "public")
 		if err != nil || !slices.Contains(a.providers, sess.Identity.Provider) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 	} else if err != nil {
-		s.decision("unauthenticated")
+		s.decision(r.Context(), "unauthenticated")
 		rd := ""
 		if orig != nil {
 			rd, _ = rt.redirects.Validate(orig.String())
@@ -212,13 +230,13 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		}
 		if reason == policy.CheckUnavailable {
 			// An outage, not a denial: the engine could not answer.
-			s.decision("unavailable")
+			s.decision(r.Context(), "unavailable")
 			s.log.LogAttrs(r.Context(), slog.LevelError, "relationship check failed", append(attrs,
 				slog.String("request_id", requestIDFrom(r.Context())))...)
 			writeError(w, r, http.StatusServiceUnavailable, "unavailable", "the access check could not be made; try again")
 			return
 		}
-		s.decision("forbidden")
+		s.decision(r.Context(), "forbidden")
 		s.audit(r.Context(), audit.Envelope{Actor: sess.Identity.Subject, Subject: "app:" + a.id, Action: "access", Decision: audit.Deny},
 			audit.AccessDenied{Reason: reason, App: a.id, Provider: sess.Identity.Provider, Session: sess.ID},
 			attrs...)
@@ -242,7 +260,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		return
 	}
 	if !m.Public {
-		s.decision("allowed")
+		s.decision(r.Context(), "allowed")
 	}
 	s.writeIdentity(w, r, &sess.Identity, tok)
 }
@@ -260,11 +278,11 @@ func (s *Server) writeIdentity(w http.ResponseWriter, r *http.Request, id *polic
 	h.Set(HeaderProvider, id.Provider)
 	h.Set(HeaderToken, tok)
 	// A proxy that traces sent a traceparent; answer with one for it to copy
-	// upstream with the identity headers, carrying the same trace ID with
-	// the gateway's own parent ID. Without one the response is unchanged,
-	// as wicket wrote it.
+	// upstream with the identity headers, carrying the same trace ID and
+	// tracestate with the gateway's own span as the parent. Without one the
+	// response is unchanged, as wicket wrote it.
 	if _, ok := logging.ParseTraceparent(r.Header.Get(logging.HeaderTraceparent)); ok {
-		logging.Propagate(r.Context(), h)
+		trace.Inject(r.Context(), h)
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -307,7 +325,23 @@ func (s *Server) authorize(ctx context.Context, a *app, m *policy.Match, sess *s
 // instead: the check is traced (to at most traceNodes nodes, the default
 // when 0) when the engine can explain, and nothing is changed: no token is
 // kept and no metric counted. The decision is the same either way.
-func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requester, traceNodes int) policy.Decision {
+func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requester, traceNodes int) (d policy.Decision) {
+	ctx, sp := trace.Start(ctx, "authn.decide")
+	if sp != nil {
+		if m.Rule >= 0 {
+			sp.SetString("authn.rule", a.policy.RuleName(m.Rule))
+		}
+		defer func() {
+			sp.SetBool("authn.allowed", d.Allowed)
+			if d.Reason != "" {
+				sp.SetString("authn.reason", d.Reason)
+			}
+			if d.Reason == policy.CheckUnavailable {
+				sp.Fail(d.Reason)
+			}
+			sp.End()
+		}()
+	}
 	explain := traceNodes >= 0
 	ok, reason := a.policy.Evaluate(m, q.id)
 	if !ok && reason != policy.CheckRequired {
@@ -333,7 +367,6 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 	} else {
 		eng = e
 	}
-	var d policy.Decision
 	if explain {
 		d = a.policy.AuthorizeExplain(ctx, m, q.id, eng, q.token, traceNodes)
 	} else {
@@ -364,7 +397,7 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 // URL in X-Auth-Redirect.
 func (s *Server) stepUp(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, sess *session.Session,
 	orig *url.URL, redirect bool, su *policy.StepUp, reason string, attrs []slog.Attr) {
-	s.decision("step_up")
+	s.decision(r.Context(), "step_up")
 	s.m.Counter("wicket_step_ups_total", `reason="`+reason+`"`, "Requests sent to sign in again for a path rule's step-up, by reason.").Inc()
 	attrs = append(attrs, slog.String("request_id", requestIDFrom(r.Context())))
 	if au := sess.Auth(); !au.Time.IsZero() {
@@ -395,7 +428,10 @@ func checkText(c *policy.CheckTrace) string {
 	return q.ResourceType + ":" + q.ResourceID + "#" + q.Permission + "@" + q.Subject.String()
 }
 
-func (s *Server) decision(d string) {
+// decision counts a forward-auth decision and records it on the request's
+// forward-auth span.
+func (s *Server) decision(ctx context.Context, d string) {
+	trace.SpanFromContext(ctx).SetString("authn.decision", d)
 	s.m.Counter("wicket_auth_decisions_total", `decision="`+d+`"`, "Forward-auth decisions.").Inc()
 }
 

@@ -2280,6 +2280,64 @@ the binary does, with and without a `traceparent`, and requires the same ID
 on the request line, in the audit record and, for mcp, on the upstream's
 `traceparent`.
 
+### Trace context and stage spans
+
+`internal/platform/trace` (week 8, #96) turns the correlation ID into W3C
+Trace Context. Every listener of `internal/platform/httpserver` runs its
+handler under `trace.Middleware`, which reads the request's `traceparent`
+and `tracestate` and starts a server span: a child of the caller's span, or
+the root of a new trace. Its trace ID is the correlation ID, so the request
+wrappers' `logging.Correlate` keeps it, and the logs and audit records of a
+request carry the trace they belong to.
+
+- `traceparent` follows `logging.ParseTraceparent`: version 00 exactly, a
+  later version by its version 00 prefix (keeping only the sampled flag),
+  never `ff`, uppercase hex or zero IDs.
+- `tracestate` is checked member by member (keys, multi-tenant keys,
+  values, at most 32 members, no repeated key) and passed on in normal
+  form; a list longer than 512 bytes loses its members over 128 bytes, then
+  members from the right. A malformed `tracestate` is dropped and the
+  `traceparent` kept. `FuzzTracestate` checks that the normal form is a
+  fixed point.
+- Outbound requests carry the trace with the current span as the parent:
+  `trace.Inject` in the MCP client and its list-changed stream, and on the
+  forward-auth answer for the proxy to copy upstream; `trace.Transport`
+  wraps the HTTP clients of MCP upstreams, issuer JWKS fetches, approval
+  webhooks and the OIDC back channel, and opens a client span per request
+  when the trace is recorded.
+- Stage spans: `authn.forward_auth` with `authn.session` and `authn.decide`
+  under it; `authz.check`, `authz.check_bulk`, `authz.lookup_resources`,
+  `authz.lookup_subjects`, `authz.write` and `authz.delete` in
+  `engine.Local`; `mcp.call_tool` with `mcp.list_tools`, `mcp.policy` (and
+  the checks it makes), `mcp.approval` and `mcp.upstream` (and its client
+  span) under it. Attributes are the bounded facts of each stage: rule,
+  decision, outcome, permission, revision, counts.
+
+A `Tracer` records a trace when it has an exporter and the trace is
+sampled: by the caller's sampled flag, or, for a trace this process starts,
+when the trace ID's last 56 bits fall under the sample ratio, so every
+process with the same ratio decides alike. A trace that is not recorded is
+still propagated, with the caller's decision in its flags. Under such a
+trace `trace.Start` returns a nil span without allocating, so a stage costs
+one context lookup. Measured with `go test -bench . ./internal/platform/trace` on a
+4-vCPU Linux machine with go1.27.4:
+
+| | ns/op | B/op | allocs/op |
+|---|---|---|---|
+| `trace.Start`, no span in the context | 3.1 | 0 | 0 |
+| `trace.Start`, trace not recorded | 7.8 | 0 | 0 |
+| `trace.Start`, recorded | 240 | 272 | 3 |
+| `Middleware`, caller's trace, not recorded | 376 | 640 | 6 |
+| `Middleware`, recorded | 567 | 808 | 9 |
+| `Inject` | 79 | 80 | 2 |
+
+The gated benchmarks call the engine and handlers without a server span,
+and are unchanged: `BenchmarkInProcessCheck/engine` keeps 16 allocations,
+`BenchmarkForwardAuth` 70, and `BenchmarkToolCall` goes from 1,061 to 1,060
+because the MCP client's `traceparent` no longer canonicalises its header
+name. In the binary the middleware takes over what each request wrapper
+did with `logging.Correlate`, at three more allocations per request.
+
 A key that the logger or the record already sets at the top level is not
 added again. If the handler has none of these values, it writes exactly the
 bytes slog's JSON handler writes. Moving a subcommand to it therefore changes

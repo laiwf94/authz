@@ -28,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // Defaults for a Spec's Limits fields left at zero, and for Options.
@@ -99,6 +101,12 @@ type Options struct {
 	// ErrorLog receives the servers' own errors (failed TLS handshakes,
 	// recovered panics); nil is the standard logger, as http.Server's.
 	ErrorLog *log.Logger
+	// Tracer starts a server span for every request a Spec's Handler
+	// answers (not the readiness probe's): the request's context carries
+	// its trace context to every outbound request made with it (see
+	// internal/platform/trace). A nil Tracer records nothing and still
+	// reads and propagates trace context.
+	Tracer *trace.Tracer
 }
 
 // ErrDrainTimeout is wrapped by the error Serve returns when requests were
@@ -302,7 +310,7 @@ func (g *Group) track(h http.Handler) http.Handler {
 }
 
 func (g *Group) wrap(s Spec) http.Handler {
-	h := s.Handler
+	h := trace.Middleware(g.opts.Tracer, s.Handler)
 	if s.ReadyPath == "" {
 		return g.track(h)
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/laiwf94/authz/internal/authz/store"
 	"github.com/laiwf94/authz/internal/authz/token"
 	"github.com/laiwf94/authz/internal/platform/metrics"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // Engine answers permission queries and writes relationships. Every read
@@ -446,15 +447,43 @@ func (e *Local) resolve(c Consistency) (store.Revision, error) {
 	}
 }
 
-// run evaluates one check and records its metrics.
-func (e *Local) run(ctx context.Context, sc *schema.Schema, rev store.Revision, q check.Request, caveatCtx map[string]any) (check.Result, error) {
+// run evaluates one check and records its metrics, and its work on sp
+// when sp is recorded.
+func (e *Local) run(ctx context.Context, sp *trace.Span, sc *schema.Schema, rev store.Revision, q check.Request, caveatCtx map[string]any) (check.Result, error) {
 	start := time.Now()
 	r, stats, err := e.eng.CheckResult(ctx, sc, rev, q, caveatCtx)
 	e.checkTime.Observe(time.Since(start))
 	e.dispatches.Add(uint64(stats.Dispatches))
 	e.cacheHits.Add(uint64(stats.CacheHits))
 	e.countCaveats(stats)
+	if sp != nil {
+		sp.SetAttr(trace.Int("authz.dispatches", int64(stats.Dispatches)), trace.Int("authz.cache_hits", int64(stats.CacheHits)))
+	}
 	return r, err
+}
+
+// startStage starts the span of one engine operation with the attributes
+// every operation has. The span is nil, and nothing is spent on it, when
+// ctx's trace is not recorded.
+func startStage(ctx context.Context, name, resourceType, permission string) (context.Context, *trace.Span) {
+	ctx, sp := trace.Start(ctx, name)
+	if sp != nil {
+		sp.SetAttr(trace.String("authz.resource_type", resourceType), trace.String("authz.permission", permission))
+	}
+	return ctx, sp
+}
+
+// endStage ends sp, marking it failed when err is set.
+func endStage(sp *trace.Span, err error) {
+	if err != nil {
+		sp.Fail(err.Error())
+	}
+	sp.End()
+}
+
+// atAttr records the snapshot an operation read or wrote on sp.
+func atAttr(sp *trace.Span, at Snapshot) {
+	sp.SetInt("authz.revision", int64(at.Revision))
 }
 
 // countCaveats adds the caveats a check or lookup evaluated to
@@ -468,13 +497,21 @@ func (e *Local) countCaveats(stats check.Stats) {
 }
 
 // Check implements Engine.
-func (e *Local) Check(ctx context.Context, req CheckRequest) (CheckResult, error) {
+func (e *Local) Check(ctx context.Context, req CheckRequest) (res CheckResult, err error) {
+	ctx, sp := startStage(ctx, "authz.check", req.ResourceType, req.Permission)
+	if sp != nil {
+		defer func() {
+			sp.SetBool("authz.allowed", res.Allowed)
+			atAttr(sp, res.At)
+			endStage(sp, err)
+		}()
+	}
 	rev, err := e.resolve(req.Consistency)
 	if err != nil {
 		return CheckResult{}, err
 	}
 	sc, _ := e.st.Schema()
-	r, err := e.run(ctx, sc, rev, check.Request{ResourceType: req.ResourceType, ResourceID: req.ResourceID,
+	r, err := e.run(ctx, sp, sc, rev, check.Request{ResourceType: req.ResourceType, ResourceID: req.ResourceID,
 		Permission: req.Permission, Subject: req.Subject}, req.Context)
 	if err != nil {
 		return CheckResult{}, err
@@ -484,7 +521,15 @@ func (e *Local) Check(ctx context.Context, req CheckRequest) (CheckResult, error
 
 // CheckBulk implements Engine. An empty request resolves the snapshot and
 // checks nothing.
-func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (CheckBulkResult, error) {
+func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (res CheckBulkResult, err error) {
+	ctx, sp := trace.Start(ctx, "authz.check_bulk")
+	if sp != nil {
+		sp.SetInt("authz.items", int64(len(req.Items)))
+		defer func() {
+			atAttr(sp, res.At)
+			endStage(sp, err)
+		}()
+	}
 	if len(req.Items) > MaxBulkChecks {
 		return CheckBulkResult{}, invalid("items must have between 1 and %d checks", MaxBulkChecks)
 	}
@@ -495,7 +540,7 @@ func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (CheckBulkR
 	sc, _ := e.st.Schema()
 	results := make([]ItemResult, len(req.Items))
 	for i, it := range req.Items {
-		r, err := e.run(ctx, sc, rev, check.Request{ResourceType: it.ResourceType, ResourceID: it.ResourceID,
+		r, err := e.run(ctx, nil, sc, rev, check.Request{ResourceType: it.ResourceType, ResourceID: it.ResourceID,
 			Permission: it.Permission, Subject: it.Subject}, it.Context)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -513,7 +558,15 @@ func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (CheckBulkR
 }
 
 // LookupResources implements Engine.
-func (e *Local) LookupResources(ctx context.Context, req LookupResourcesRequest) (LookupResourcesResult, error) {
+func (e *Local) LookupResources(ctx context.Context, req LookupResourcesRequest) (out LookupResourcesResult, err error) {
+	ctx, sp := startStage(ctx, "authz.lookup_resources", req.ResourceType, req.Permission)
+	if sp != nil {
+		defer func() {
+			sp.SetInt("authz.results", int64(len(out.ResourceIDs)))
+			atAttr(sp, out.At)
+			endStage(sp, err)
+		}()
+	}
 	if req.Limit < 0 || req.Limit > check.MaxLookupLimit {
 		return LookupResourcesResult{}, invalid("limit must be between 0 and %d (0 uses the default of %d)", check.MaxLookupLimit, check.DefaultLookupLimit)
 	}
@@ -558,7 +611,15 @@ func (e *Local) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, er
 
 // LookupSubjects implements Engine. Its dispatches count in
 // grantd_check_dispatches_total with the checks'.
-func (e *Local) LookupSubjects(ctx context.Context, req LookupSubjectsRequest) (LookupSubjectsResult, error) {
+func (e *Local) LookupSubjects(ctx context.Context, req LookupSubjectsRequest) (out LookupSubjectsResult, err error) {
+	ctx, sp := startStage(ctx, "authz.lookup_subjects", req.ResourceType, req.Permission)
+	if sp != nil {
+		defer func() {
+			sp.SetInt("authz.results", int64(len(out.Subjects)))
+			atAttr(sp, out.At)
+			endStage(sp, err)
+		}()
+	}
 	if req.Limit < 0 || req.Limit > check.MaxLookupLimit {
 		return LookupSubjectsResult{}, invalid("limit must be between 0 and %d (0 uses the default of %d)", check.MaxLookupLimit, check.DefaultLookupLimit)
 	}
@@ -625,7 +686,15 @@ func (e *Local) ReadRelationships(ctx context.Context, req ReadRequest) (ReadRes
 
 // Write implements Engine. A ctx that has already ended stops the write
 // before it starts; once the store has the write it runs to completion.
-func (e *Local) Write(ctx context.Context, req WriteRequest) (WriteResult, error) {
+func (e *Local) Write(ctx context.Context, req WriteRequest) (out WriteResult, err error) {
+	_, sp := trace.Start(ctx, "authz.write")
+	if sp != nil {
+		sp.SetInt("authz.updates", int64(len(req.Updates)))
+		defer func() {
+			atAttr(sp, out.At)
+			endStage(sp, err)
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return WriteResult{}, err
 	}
@@ -638,7 +707,15 @@ func (e *Local) Write(ctx context.Context, req WriteRequest) (WriteResult, error
 
 // DeleteRelationships implements Engine. Like Write, a ctx that has already
 // ended stops it before it starts.
-func (e *Local) DeleteRelationships(ctx context.Context, req DeleteRequest) (DeleteResult, error) {
+func (e *Local) DeleteRelationships(ctx context.Context, req DeleteRequest) (out DeleteResult, err error) {
+	_, sp := trace.Start(ctx, "authz.delete")
+	if sp != nil {
+		defer func() {
+			sp.SetInt("authz.deleted", int64(out.Deleted))
+			atAttr(sp, out.At)
+			endStage(sp, err)
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return DeleteResult{}, err
 	}

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // Limits on what identity providers send back.
@@ -56,7 +58,7 @@ func NewHTTPClient(base *http.Transport) *http.Client {
 		base = http.DefaultTransport.(*http.Transport).Clone()
 	}
 	return &http.Client{
-		Transport: base,
+		Transport: trace.Transport(base),
 		Timeout:   requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not followed")

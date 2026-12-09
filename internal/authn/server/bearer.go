@@ -342,7 +342,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 	if m.Public {
 		// A public path takes anyone; a valid token's identity is passed
 		// on, as a signed-in user's is, and a refused one is ignored.
-		s.decision("public")
+		s.decision(r.Context(), "public")
 		if res.token == nil {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -352,7 +352,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 	}
 	if res.token == nil {
 		ans := refusedBearer(a, res)
-		s.decision(ans.decision)
+		s.decision(r.Context(), ans.decision)
 		attrs := []slog.Attr{slog.String("reason", res.reason), slog.String("app", a.id),
 			slog.String("request_id", requestIDFrom(ctx))}
 		if res.provider != "" {
@@ -384,12 +384,12 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 	at := res.token
 	d := s.decide(ctx, a, m, tokenRequester(at), -1)
 	if d.Allowed {
-		s.decision("allowed")
+		s.decision(r.Context(), "allowed")
 		s.allowBearer(w, r, rt, a, raw, at)
 		return
 	}
 	ans := decidedBearer(a, m, d, res.dpop)
-	s.decision(ans.decision)
+	s.decision(r.Context(), ans.decision)
 	id := &at.Identity
 	attrs := []slog.Attr{slog.String("reason", d.Reason), slog.String("app", a.id),
 		slog.String("provider", id.Provider), slog.String("sub", id.Subject), slog.String("client_id", id.ClientID)}

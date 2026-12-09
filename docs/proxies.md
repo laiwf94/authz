@@ -364,7 +364,8 @@ the tool calls an agent makes.
 
 When a proxy that traces sends a `traceparent` with a forward-auth request,
 an allowed answer carries a `traceparent` back: the same trace ID under the
-gateway's own parent ID. Copy it upstream with the identity headers, for
+gateway's own parent ID (its forward-auth span), and the proxy's
+`tracestate`, when it sent a valid one. Copy it upstream with the identity headers, for
 example in nginx:
 
 ```nginx

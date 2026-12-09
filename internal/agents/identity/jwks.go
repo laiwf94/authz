@@ -19,6 +19,7 @@ import (
 	"github.com/laiwf94/authz/internal/agents/egress"
 	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/jose"
+	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
 // JWKS client limits and defaults.
@@ -154,7 +155,7 @@ func NewJWKS(cfg JWKSConfig) (*JWKS, error) {
 		cfg: cfg,
 		url: u.String(),
 		client: &http.Client{
-			Transport: cfg.Guard.Transport(cfg.RootCAs),
+			Transport: trace.Transport(cfg.Guard.Transport(cfg.RootCAs)),
 			Timeout:   cfg.Timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return errors.New("redirects are not followed")
