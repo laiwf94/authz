@@ -344,7 +344,9 @@ func (r *reader) Scan(rg storage.Range, fn func(storage.Item) bool) error {
 	}
 	start := rg.Start
 	inclusive := true
-	buf := make([]storage.Item, 0, scanChunk)
+	// Most scans are short (one object's relationships), so the buffer
+	// starts small and grows to a chunk only for scans that need it.
+	buf := make([]storage.Item, 0, 16)
 	for {
 		buf = buf[:0]
 		more, err := r.chunk(start, inclusive, rg.End, &buf)

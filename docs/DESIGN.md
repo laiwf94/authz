@@ -211,6 +211,53 @@ in ten) and the minimum revision at the head, `CompactAll` merges the 13
 level-0 segments, 7.4 MB, at 88 MB/s into one level-1 segment 31% of
 their size, and a lookup goes from 2.5 µs to 2.4 µs.
 
+### Relationships on a storage.MVCC
+
+`store.Options.Storage` keeps the relationships and the schema in a
+`storage.MVCC` (a `memstore` or a `diskstore`) instead of the in-memory
+index and the JSON log, so they can live on disk and outgrow memory. The
+store's revisions are the MVCC's: each write, delete by filter and schema
+change is one batch, so a snapshot read at a revision is a storage snapshot
+at that revision, and history survives a restart for as long as the
+retention window keeps it (the JSON log checkpoints it away). The layout is
+part of the on-disk format:
+
+| Key space | Tuple | Value |
+| --- | --- | --- |
+| relationships | resource type, resource id, relation, subject type, subject id, subject relation | empty, or a flags byte, the expiry (8 bytes) and the caveat's name, NUL and canonical JSON context |
+| schemas | `schema` | the canonical schema source |
+| schemas | `time` | the batch's commit time, 8 bytes |
+
+Every batch writes `time`, so reading it at a revision gives that
+revision's commit time; Open reads them back for the retained revisions
+and compacts history older than the window first, so that read is
+bounded. `ReadDirect` is one prefix scan of (type, id, relation),
+`ObjectIDs` one of the type, where an object's keys are adjacent and IDs
+arrive sorted, and a filtered read scans the longest prefix its filter
+fixes. Keys of a scan only decode the parts after its prefix. Expiry is
+judged against the commit time exactly as in the index, and an expired
+relationship keeps its value until it is touched or deleted. Within one
+revision `Changes` lists relationships in key order rather than update
+order. Schema checks stream the relationships instead of holding them:
+`WriteSchema` reports the first broken relationship in text order and the
+dry run keeps the first `limit` in a bounded heap. The store must be the
+MVCC's only writer: a commit that lands at another revision fails with
+`ErrUnavailable`.
+
+The package's tests run on all three: `TestOnStorage` runs every existing
+test again, unchanged, in a child process whose `Open` gets a `memstore`
+(a `diskstore` when the test gives a directory) and then a `diskstore`
+with small memtables and levels. Sixteen tests that read, cut or damage
+the JSON log, inject faults into its writes or look inside the index are
+listed with the reason; the disk store's own crash, fault and corruption
+tests cover that ground. `TestStorageMatchesIndex` drives the index and
+each store with the same random writes, deletes, schema changes and
+clock, reopening the disk store along the way, and requires the same
+results, errors and reads at every retained revision. On a 4-vCPU
+container, reading one object's 10 subjects out of 100,000 relationships
+takes 2.6 µs from the index, 4.3 µs from a `memstore` and 4.3 µs from a
+compacted `diskstore`.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,

@@ -12,6 +12,7 @@ import (
 
 	"github.com/laiwf94/authz/internal/authz/schema"
 	"github.com/laiwf94/authz/internal/platform/clock"
+	"github.com/laiwf94/authz/internal/platform/storage"
 )
 
 // Revision identifies a consistent snapshot. Every committed write gets the
@@ -215,6 +216,10 @@ type Store struct {
 	// visibility depends on commit times, and log records leave the time
 	// out (see logTimeLocked).
 	expiring int
+	// kv, when set, holds the relationships and the schema instead of
+	// byType, changes and wal (see kv.go); ownKV says Close closes it.
+	kv    storage.MVCC
+	ownKV bool
 }
 
 // Options configures a Store.
@@ -225,7 +230,17 @@ type Options struct {
 	// relationships with an expiry stop being visible; nil is the wall
 	// clock.
 	Clock clock.Clock
+	// Storage, when set, holds the relationships and the schema, with
+	// their history, in its authz key spaces instead of memory and the
+	// log in Dir, which must then be empty. The store must be its only
+	// writer and does not close it. See kv.go for the layout.
+	Storage storage.MVCC
 }
+
+// testStorage, when set by a test, gives every Open without Storage one,
+// for Dir or a fresh one when Dir is empty, owned by the store, so the
+// package's tests run on an MVCC as well as on the in-memory index.
+var testStorage func(dir string) (storage.MVCC, error)
 
 // Open creates a store, recovering state from the write-ahead log in
 // opts.Dir when one exists.
@@ -239,6 +254,25 @@ func Open(opts Options) (*Store, error) {
 	}
 	if s.retention == 0 {
 		s.retention = DefaultRetention
+	}
+	if opts.Storage == nil && testStorage != nil {
+		m, err := testStorage(opts.Dir)
+		if err != nil {
+			return nil, err
+		}
+		opts.Storage, opts.Dir, s.ownKV = m, "", true
+	}
+	if opts.Storage != nil {
+		if opts.Dir != "" {
+			return nil, invalid("a store takes a log directory or a storage, not both")
+		}
+		if err := s.openKV(opts.Storage); err != nil {
+			if s.ownKV {
+				opts.Storage.Close()
+			}
+			return nil, err
+		}
+		return s, nil
 	}
 	if opts.Dir == "" {
 		return s, nil
@@ -262,10 +296,14 @@ func Open(opts Options) (*Store, error) {
 	return s, nil
 }
 
-// Close releases the write-ahead log.
+// Close releases the write-ahead log. It does not close Options.Storage.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ownKV {
+		s.ownKV = false
+		return s.kv.Close()
+	}
 	if s.wal == nil {
 		return nil
 	}
@@ -359,14 +397,33 @@ func (s *Store) WriteSchema(src string) (Revision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.nextTimeLocked()
-	for _, r := range s.liveLocked(t) {
-		if err := checkAgainstCaveat(sc, r.Relationship, r.Caveat); err != nil {
-			return 0, fmt.Errorf("%w: existing relationship %s would no longer be valid: %v", ErrPrecondition, r.Relationship, err)
+	// The first broken relationship in text order is reported; the
+	// in-memory index lists them in that order, an MVCC in key order.
+	var first *Broken
+	err = s.eachLiveLocked(t, func(r Stored) bool {
+		if first != nil && compareText(r.Relationship, first.Relationship) >= 0 {
+			return true
 		}
+		if err := checkAgainstCaveat(sc, r.Relationship, r.Caveat); err != nil {
+			first = &Broken{Relationship: r.Relationship, Reason: err.Error()}
+			return s.kv != nil
+		}
+		return true
+	})
+	if err != nil {
+		return 0, err
+	}
+	if first != nil {
+		return 0, fmt.Errorf("%w: existing relationship %s would no longer be valid: %s", ErrPrecondition, first.Relationship, first.Reason)
 	}
 	rev := s.head + 1
 	if s.wal != nil {
 		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, nil), Type: recSchema, Schema: canonical}); err != nil {
+			return 0, err
+		}
+	}
+	if s.kv != nil {
+		if err := s.kvCommit(rev, t, nil, &canonical); err != nil {
 			return 0, err
 		}
 	}
@@ -416,16 +473,26 @@ func (s *Store) DryRunSchema(src string, limit int) (SchemaDryRun, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out.Previous, out.Revision = s.schema, s.head
-	for _, r := range s.liveLocked(s.nextTimeLocked()) {
+	h := &brokenHeap{}
+	err = s.eachLiveLocked(s.nextTimeLocked(), func(r Stored) bool {
 		err := checkAgainstCaveat(sc, r.Relationship, r.Caveat)
 		if err == nil {
-			continue
+			return true
 		}
 		out.BrokenCount++
-		if len(out.Broken) < limit {
-			out.Broken = append(out.Broken, Broken{Relationship: r.Relationship, Reason: strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")})
+		b := Broken{Relationship: r.Relationship, Reason: strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")}
+		if h.Len() < limit {
+			heap.Push(h, b)
+		} else if compareText(b.Relationship, (*h)[0].Relationship) < 0 {
+			(*h)[0] = b
+			heap.Fix(h, 0)
 		}
+		return true
+	})
+	if err != nil {
+		return SchemaDryRun{}, err
 	}
+	out.Broken = h.sorted()
 	return out, nil
 }
 
@@ -549,7 +616,10 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 
 	var changes []Change
 	for i, u := range updates {
-		cur, alive := s.lookup(u.Relationship).liveAt(t)
+		cur, alive, err := s.liveVersionLocked(u.Relationship, t)
+		if err != nil {
+			return 0, err
+		}
 		exp := expiryNano(u.ExpiresAt)
 		cv := cavs[i]
 		touch := Change{Op: OpTouch, Relationship: u.Relationship, ExpiresAt: expiryTime(exp), Caveat: cv.caveat(), cav: cv}
@@ -580,6 +650,11 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 	}
 	if s.wal != nil {
 		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}); err != nil {
+			return 0, err
+		}
+	}
+	if s.kv != nil {
+		if err := s.kvCommit(rev, t, changes, nil); err != nil {
 			return 0, err
 		}
 	}
@@ -658,7 +733,7 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 	// first limit and to know whether more remain, in memory bounded by the
 	// limit however many relationships match.
 	h := &relHeap{}
-	s.scanLocked(s.head, t, req.Filter, func(st Stored) bool {
+	err := s.scanLocked(s.head, t, req.Filter, func(st Stored) bool {
 		r := st.Relationship
 		if h.Len() <= limit {
 			heap.Push(h, r)
@@ -668,6 +743,9 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 		}
 		return true
 	})
+	if err != nil {
+		return DeleteResult{}, err
+	}
 	if h.Len() == 0 {
 		return DeleteResult{Revision: s.head}, nil
 	}
@@ -687,6 +765,11 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 	}
 	if s.wal != nil {
 		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}); err != nil {
+			return DeleteResult{}, err
+		}
+	}
+	if s.kv != nil {
+		if err := s.kvCommit(rev, t, changes, nil); err != nil {
 			return DeleteResult{}, err
 		}
 	}
@@ -818,7 +901,10 @@ func compareBytes(a, b Relationship, i int) int {
 // expired by commit time t.
 func (s *Store) preconditionsLocked(preconds []Precondition, t int64) error {
 	for i, p := range preconds {
-		found := s.anyLocked(s.head, t, p.Filter)
+		found, err := s.anyLocked(s.head, t, p.Filter)
+		if err != nil {
+			return err
+		}
 		if found != p.MustExist {
 			want := "exist"
 			if !p.MustExist {
@@ -834,6 +920,12 @@ func (s *Store) preconditionsLocked(preconds []Precondition, t int64) error {
 // touch closes the open version, if any, and opens one with the change's
 // expiry; a delete closes the open version.
 func (s *Store) applyChanges(rev Revision, t int64, changes []Change) {
+	if s.kv != nil {
+		// The MVCC holds them; only the head and its time move.
+		s.setTimeLocked(rev, t)
+		s.head = rev
+		return
+	}
 	for _, c := range changes {
 		r := c.Relationship
 		objs := s.byType[r.ResourceType]
@@ -887,6 +979,15 @@ func (s *Store) commitLocked(rev Revision) {
 // no kept revision can see because commit times never go backwards.
 func (s *Store) gcLocked(newMin Revision) {
 	if newMin <= s.minRev {
+		return
+	}
+	if s.kv != nil {
+		// A failed compaction keeps the history; the next one tries again.
+		if s.kv.Compact(storage.Revision(newMin)) != nil {
+			return
+		}
+		s.times = append([]int64(nil), s.times[newMin-s.minRev:]...)
+		s.minRev = newMin
 		return
 	}
 	s.times = append([]int64(nil), s.times[newMin-s.minRev:]...)
@@ -954,6 +1055,20 @@ func (s *Store) ReadDirect(rev Revision, resourceType, resourceID, relation stri
 	if err != nil {
 		return nil, err
 	}
+	if s.kv != nil {
+		out := []Relationship{}
+		err := s.kvScan(rev, t, newPrefix(resourceType, resourceID, relation), all, func(r Relationship, v version) bool {
+			if v.caveat == nil {
+				out = append(out, r)
+			}
+			return true
+		})
+		if err != nil {
+			return nil, err
+		}
+		sort.Slice(out, func(i, j int) bool { return subjectKey(out[i]) < subjectKey(out[j]) })
+		return out, nil
+	}
 	subs := s.byType[resourceType][objectKey(resourceID, relation)]
 	out := make([]Relationship, 0, len(subs))
 	for _, e := range subs {
@@ -980,6 +1095,18 @@ func (s *Store) ReadDirectCaveated(rev Revision, resourceType, resourceID, relat
 	t, err := s.snapshotLocked(rev)
 	if err != nil {
 		return nil, err
+	}
+	if s.kv != nil {
+		out := []Caveated{}
+		err := s.kvScan(rev, t, newPrefix(resourceType, resourceID, relation), all, func(r Relationship, v version) bool {
+			out = append(out, Caveated{Relationship: r, Caveat: v.caveat.caveat()})
+			return true
+		})
+		if err != nil {
+			return nil, err
+		}
+		sort.Slice(out, func(i, j int) bool { return subjectKey(out[i].Relationship) < subjectKey(out[j].Relationship) })
+		return out, nil
 	}
 	subs := s.byType[resourceType][objectKey(resourceID, relation)]
 	out := make([]Caveated, 0, len(subs))
@@ -1027,23 +1154,31 @@ func (s *Store) ReadStored(rev Revision, f Filter, after string, limit int) ([]S
 	if err != nil {
 		return nil, "", err
 	}
-	var all []Stored
-	s.scanLocked(rev, t, f, func(r Stored) bool {
+	var found []Stored
+	err = s.scanLocked(rev, t, f, func(r Stored) bool {
 		if k := r.String(); k > after {
-			all = append(all, r)
+			found = append(found, r)
 		}
 		return true
 	})
-	sort.Slice(all, func(i, j int) bool { return all[i].String() < all[j].String() })
-	if len(all) > limit {
-		return all[:limit], all[limit-1].String(), nil
+	if err != nil {
+		return nil, "", err
 	}
-	return all, "", nil
+	sort.Slice(found, func(i, j int) bool { return found[i].String() < found[j].String() })
+	if len(found) > limit {
+		return found[:limit], found[limit-1].String(), nil
+	}
+	return found, "", nil
 }
 
 // scanLocked calls fn with each relationship matching f in the snapshot at
 // rev, committed at t, until fn returns false.
-func (s *Store) scanLocked(rev Revision, t int64, f Filter, fn func(Stored) bool) {
+func (s *Store) scanLocked(rev Revision, t int64, f Filter, fn func(Stored) bool) error {
+	if s.kv != nil {
+		return s.kvScan(rev, t, filterPrefix(f), f.matches, func(r Relationship, v version) bool {
+			return fn(Stored{Relationship: r, ExpiresAt: expiryTime(v.expires), Caveat: v.caveat.caveat()})
+		})
+	}
 	objs := s.byType[f.ResourceType]
 	visit := func(subs map[string]*entry) bool {
 		for _, e := range subs {
@@ -1058,19 +1193,30 @@ func (s *Store) scanLocked(rev Revision, t int64, f Filter, fn func(Stored) bool
 	}
 	if f.ResourceID != "" && f.Relation != "" {
 		visit(objs[objectKey(f.ResourceID, f.Relation)])
-		return
+		return nil
 	}
 	for _, subs := range objs {
 		if !visit(subs) {
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
-func (s *Store) anyLocked(rev Revision, t int64, f Filter) bool {
+func (s *Store) anyLocked(rev Revision, t int64, f Filter) (bool, error) {
 	found := false
-	s.scanLocked(rev, t, f, func(Stored) bool { found = true; return false })
-	return found
+	err := s.scanLocked(rev, t, f, func(Stored) bool { found = true; return false })
+	return found, err
+}
+
+// liveVersionLocked returns r's version when it exists at the head and
+// has not expired by commit time t.
+func (s *Store) liveVersionLocked(r Relationship, t int64) (version, bool, error) {
+	if s.kv != nil {
+		return s.kvLive(r, t)
+	}
+	v, ok := s.lookup(r).liveAt(t)
+	return v, ok, nil
 }
 
 // ObjectIDs returns, in order, the IDs of objects of resourceType that have at
@@ -1082,6 +1228,9 @@ func (s *Store) ObjectIDs(rev Revision, resourceType string) ([]string, error) {
 	t, err := s.snapshotLocked(rev)
 	if err != nil {
 		return nil, err
+	}
+	if s.kv != nil {
+		return s.kvObjectIDs(rev, t, resourceType)
 	}
 	seen := map[string]bool{}
 	for ok, subs := range s.byType[resourceType] {
@@ -1116,6 +1265,9 @@ func (s *Store) Changes(after Revision, limit int) ([]Change, error) {
 	}
 	if after > s.head {
 		return nil, ErrFutureRevision
+	}
+	if s.kv != nil {
+		return s.kvChanges(after, limit)
 	}
 	i := sort.Search(len(s.changes), func(i int) bool { return s.changes[i].Revision > after })
 	end := len(s.changes)
