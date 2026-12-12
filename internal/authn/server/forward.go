@@ -14,6 +14,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	"github.com/laiwf94/authz/internal/platform/logging"
+	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/trace"
 )
 
@@ -119,7 +120,9 @@ func isNavigation(r *http.Request) bool {
 
 func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.URL, appID string, redirect bool) {
 	// The decision's span; the session lookup, the rule's decision and the
-	// relationship check it makes are its children.
+	// relationship check it makes are its children. Each is also timed into
+	// authz_stage_duration_seconds, recorded or not.
+	defer s.stages.forwardAuth.Since(time.Now(), false)
 	if ctx, sp := trace.Start(r.Context(), "authn.forward_auth"); sp != nil {
 		defer sp.End()
 		r = r.WithContext(ctx)
@@ -168,7 +171,9 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		}
 	}
 	_, ssp := trace.Start(r.Context(), "authn.session")
+	sessStart := time.Now()
 	sess, err := s.currentSession(r, rt)
+	s.stages.session.Since(sessStart, false)
 	if ssp != nil {
 		ssp.SetBool("authn.signed_in", err == nil)
 		ssp.End()
@@ -327,6 +332,12 @@ func (s *Server) authorize(ctx context.Context, a *app, m *policy.Match, sess *s
 // kept and no metric counted. The decision is the same either way.
 func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requester, traceNodes int) (d policy.Decision) {
 	ctx, sp := trace.Start(ctx, "authn.decide")
+	if traceNodes < 0 {
+		// Explaining counts nothing, so it is not timed either.
+		defer func(start time.Time) {
+			s.stages.decide.Since(start, d.Reason == policy.CheckUnavailable)
+		}(time.Now())
+	}
 	if sp != nil {
 		if m.Rule >= 0 {
 			sp.SetString("authn.rule", a.policy.RuleName(m.Rule))
@@ -518,4 +529,11 @@ func (s *Server) cachedUpstream(rt *runtime, key string, notAfter time.Time, c u
 	s.tokens[key] = cachedToken{value: tok, refresh: now.Add(exp.Sub(now) / 2), signer: sg}
 	s.tokenMu.Unlock()
 	return tok, nil
+}
+
+// authnStages time forward-auth's stages into authz_stage_duration_seconds:
+// the whole decision, the session lookup, and the rule's decision with the
+// relationship check it makes (an error when the engine could not answer).
+type authnStages struct {
+	forwardAuth, session, decide *metrics.Stage
 }

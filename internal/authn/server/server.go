@@ -102,6 +102,7 @@ type Server struct {
 	upstream atomic.Pointer[upstreamKeys]
 	log      *slog.Logger
 	m        *metrics.Registry
+	stages   authnStages
 	now      func() time.Time
 	replay   *saml.ReplayCache // assertion IDs, shared across reloads
 	used     *saml.ReplayCache // consumed login states
@@ -155,6 +156,8 @@ func New(opts Options) (*Server, error) {
 		m: opts.Metrics, now: opts.Now, replay: saml.NewReplayCache(0, opts.Now), used: saml.NewReplayCache(0, opts.Now),
 		jtis: saml.NewReplayCache(0, opts.Now), dpopSeen: newDPoPReplay(DefaultDPoPReplayEntries),
 		limiter: newRateLimiter(opts.LoginRate, opts.Now), tokens: map[string]cachedToken{}}
+	s.stages = authnStages{forwardAuth: s.m.Stage("authn.forward_auth"), session: s.m.Stage("authn.session"),
+		decide: s.m.Stage("authn.decide")}
 	s.auditLog.Store(opts.Audit)
 	if opts.AdminToken != "" {
 		s.admin = sha256.Sum256([]byte(opts.AdminToken))

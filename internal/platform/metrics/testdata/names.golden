@@ -1,0 +1,85 @@
+# Every metric family the platform registers: name, type and label names
+# (le and overflow aside), then every stage of authz_stage_duration_seconds.
+# go test ./internal/platform/metrics -run TestMetricNames -update rewrites it.
+authz_metrics_overflow_total counter metric
+authz_stage_duration_seconds histogram outcome stage
+authz_telemetry_export_retries_total counter signal
+authz_telemetry_exports_total counter result signal
+authz_telemetry_metric_points_dropped_total counter reason
+authz_telemetry_metric_points_exported_total counter
+authz_telemetry_spans_dropped_total counter reason
+authz_telemetry_spans_exported_total counter
+authz_telemetry_spans_queued gauge
+grantd_audit_failures_total counter
+grantd_audit_records_total counter event
+grantd_check_cache_hits_total counter
+grantd_check_caveats_total counter
+grantd_check_dispatches_total counter
+grantd_check_duration_seconds histogram
+grantd_head_revision gauge
+grantd_http_request_duration_seconds histogram route
+grantd_http_requests_total counter code route
+grantd_rate_limited_total counter
+mcpfake_http_request_duration_seconds histogram route server
+mcpfake_http_requests_total counter code route server
+toolgate_admin_refusals_total counter route
+toolgate_approval_notifications_queued gauge
+toolgate_approval_notifications_total counter result webhook
+toolgate_approvals_pending gauge
+toolgate_audit_failures_total counter
+toolgate_audit_records gauge
+toolgate_audit_records_total counter event
+toolgate_auth_failures_total counter
+toolgate_http_request_duration_seconds histogram route server
+toolgate_http_requests_total counter code route server
+toolgate_list_changes_total counter list upstream
+toolgate_list_refreshes_total counter list upstream
+toolgate_policy_reloads_total counter result
+toolgate_prompt_gets_total counter outcome prompt upstream
+toolgate_prompts_quarantined gauge
+toolgate_prompts_quarantined_total counter
+toolgate_rate_limited_total counter scope
+toolgate_redactions_total counter
+toolgate_relationship_checks_total counter result
+toolgate_resource_reads_total counter outcome upstream
+toolgate_rule_limit_agents gauge limit rule_id
+toolgate_rule_limit_daily_used gauge rule_id
+toolgate_rule_limit_exhausted gauge limit rule_id
+toolgate_rule_limit_refusals_total counter limit rule_id
+toolgate_sessions_open gauge
+toolgate_stdio_exits_total counter upstream
+toolgate_tool_calls_total counter outcome tool upstream
+toolgate_tools_quarantined gauge
+toolgate_tools_quarantined_total counter
+toolgate_upstream_errors_total counter op upstream
+wicket_audit_failures_total counter
+wicket_audit_records_total counter event
+wicket_auth_decisions_total counter decision
+wicket_backchannel_logouts_total counter provider result
+wicket_bearer_introspections_total counter source
+wicket_bearer_tokens_total counter result
+wicket_http_request_duration_seconds histogram route
+wicket_http_requests_total counter code route
+wicket_logins_total counter reason result
+wicket_rate_limited_total counter
+wicket_relationship_checks_total counter result
+wicket_revalidations_total counter provider result
+wicket_saml_logouts_total counter initiator provider result
+wicket_saml_metadata_refreshes_total counter provider result
+wicket_sessions gauge
+wicket_sessions_ended_total counter reason
+wicket_step_ups_total counter reason
+stage authn.decide
+stage authn.forward_auth
+stage authn.session
+stage authz.check
+stage authz.check_bulk
+stage authz.delete
+stage authz.lookup_resources
+stage authz.lookup_subjects
+stage authz.write
+stage mcp.approval
+stage mcp.call_tool
+stage mcp.list_tools
+stage mcp.policy
+stage mcp.upstream

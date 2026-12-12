@@ -469,8 +469,11 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	}
 	defer stopTelemetry()
 	cfg.http.Tracer = tracer
+	// The engine's stages are timed when other parts share the process
+	// (h.Metrics is the process's registry): alone, authz serve exposes
+	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
-		Metrics: reg, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit})
+		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit})
 	if err != nil {
 		return err
 	}

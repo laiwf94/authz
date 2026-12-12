@@ -102,6 +102,7 @@ type Gateway struct {
 	cfg       *Config
 	log       *slog.Logger
 	m         *metrics.Registry
+	stages    gatewayStages
 	now       func() time.Time
 	agents    atomic.Pointer[agentSet]
 	limiter   *ratelimit.Limiter
@@ -206,6 +207,8 @@ func New(opt Options) (*Gateway, error) {
 		approvals: approvals,
 		ups:       map[string]*upstream{},
 	}
+	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
+		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
 	g.waits, g.endWaits = context.WithCancel(context.Background())
 	g.bgCtx, g.bgCancel = context.WithCancel(context.Background())
 	g.listDelay, g.listGap = listChangeDelay, listChangeGap
@@ -464,7 +467,9 @@ func (g *Gateway) loadTools(ctx context.Context, u *upstream, wait bool) (map[st
 	defer cancel()
 	cctx, sp := trace.Start(cctx, "mcp.list_tools")
 	sp.SetString("mcp.upstream", u.cfg.Name)
+	listStart := time.Now()
 	defs, err := u.client.ListTools(cctx)
+	g.stages.listTools.Since(listStart, err != nil)
 	if err != nil {
 		sp.Fail(err.Error())
 	}
@@ -618,8 +623,9 @@ func unknownTool(name string) *mcp.Error {
 }
 
 // CallTool implements mcp.Handler.
-func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args map[string]any) (map[string]any, error) {
+func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args map[string]any) (_ map[string]any, err error) {
 	start := g.now()
+	defer func(t time.Time) { g.stages.callTool.Since(t, outage(err)) }(time.Now())
 	id := c.Principal.(*identity.Identity)
 	// The call's span, with a child for each stage that can take time: the
 	// policy decision (and the relationship checks it makes), waiting for
@@ -694,7 +700,9 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	subj := subjectOf(id)
 	subj.Session = policy.Session{Auth: id.Method, Issuer: id.Issuer, KeyID: id.KeyID, Protocol: c.Version}
 	pctx, psp := trace.Start(ctx, "mcp.policy")
+	policyStart := time.Now()
 	d := p.DecideAt(pctx, start, subj, upName, toolName, args, g.engine)
+	g.stages.policy.Since(policyStart, d.Unavailable)
 	if psp != nil {
 		psp.SetAttr(trace.String("mcp.rule_id", d.RuleID), trace.Bool("mcp.allowed", d.Allowed),
 			trace.Int("mcp.checks", int64(len(d.Checks))))
@@ -772,7 +780,9 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		}
 		var e *mcp.Error
 		actx, asp := trace.Start(ctx, "mcp.approval")
+		approvalStart := time.Now()
 		approvalID, e = g.approve(actx, id, name, d.RuleID, approvers, d.ApprovalsRequired, canonArgs, hex.EncodeToString(argsSum[:]), rec)
+		g.stages.approval.Since(approvalStart, e != nil && e.Status >= http.StatusInternalServerError)
 		if asp != nil {
 			asp.SetInt("mcp.approvals_required", int64(d.ApprovalsRequired))
 			if e != nil {
@@ -848,7 +858,9 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	defer cancel()
 	cctx, usp := trace.Start(cctx, "mcp.upstream")
 	usp.SetString("mcp.upstream", upName)
+	upstreamStart := time.Now()
 	res, err := u.client.CallTool(cctx, toolName, args, headers)
+	g.stages.upstream.Since(upstreamStart, err != nil)
 	if err != nil {
 		usp.Fail(err.Error())
 	}
@@ -1019,4 +1031,22 @@ func orDefault(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// gatewayStages time a tool call's stages into authz_stage_duration_seconds:
+// the whole call (an error when it ended in an outage, see outage), the
+// policy decision with its relationship checks (an error when a check could
+// not be made), waiting for approval (an error when the approval store
+// failed), the upstream request and an upstream's tools/list (an error when
+// the upstream failed).
+type gatewayStages struct {
+	listTools, callTool, policy, approval, upstream *metrics.Stage
+}
+
+// outage reports whether a call's error is the platform's or an upstream's
+// failure (a 5xx answer) rather than a refusal or a bad request. CallTool
+// returns its errors as *mcp.Error itself, never wrapped.
+func outage(err error) bool {
+	e, ok := err.(*mcp.Error)
+	return ok && e != nil && e.Status >= http.StatusInternalServerError
 }

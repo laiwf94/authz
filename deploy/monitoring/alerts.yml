@@ -1,0 +1,175 @@
+# Prometheus alerting rules for authz: sign-in and forward-auth, checks,
+# the MCP gateway and the platform. Every expression is held to the metric
+# names, label names and stages of
+# internal/platform/metrics/testdata/names.golden by TestMonitoring.
+# Thresholds are starting points: tune them to your traffic.
+groups:
+  - name: authz-signin
+    rules:
+      - alert: AuthzSignInFailuresHigh
+        expr: |
+          sum(rate(wicket_logins_total{result="failure"}[10m])) / clamp_min(sum(rate(wicket_logins_total[10m])), 1e-9) > 0.2
+          and sum(rate(wicket_logins_total[10m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 20% of logins fail.
+          description: The sign-in dashboard's "Login failures by reason" panel shows why.
+      - alert: AuthzForwardAuthSlow
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(authz_stage_duration_seconds_bucket{stage="authn.forward_auth"}[5m]))) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The 99th percentile forward-auth decision takes over 50 ms.
+          description: Every request behind the proxy waits for this decision; the stage panel shows whether the session lookup or the rule's check is slow.
+      - alert: AuthzForwardAuthChecksFailing
+        expr: |
+          sum(rate(authz_stage_duration_seconds_count{stage="authn.decide",outcome="error"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Forward-auth relationship checks cannot be made.
+          description: Path rules with a relationship check refuse every request while the engine cannot answer.
+      - alert: AuthzGatewayServerErrors
+        expr: |
+          sum(rate(wicket_http_requests_total{code=~"5.."}[5m])) / clamp_min(sum(rate(wicket_http_requests_total[5m])), 1e-9) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: More than 1% of gateway answers are server errors.
+          description: The sign-in dashboard's "Server errors" panel shows the routes.
+
+  - name: authz-checks
+    rules:
+      - alert: AuthzCheckLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(grantd_check_duration_seconds_bucket[5m]))) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The 99th percentile check takes over 10 ms.
+          description: Look at dispatches per check and the cache hit ratio on the checks dashboard.
+      - alert: AuthzAPIServerErrors
+        expr: |
+          sum(rate(grantd_http_requests_total{code=~"5.."}[5m])) / clamp_min(sum(rate(grantd_http_requests_total[5m])), 1e-9) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: More than 1% of authorization API answers are server errors.
+          description: The checks dashboard's "Errors by code" panel shows which.
+      - alert: AuthzInProcessChecksFailing
+        expr: |
+          sum by (stage) (rate(authz_stage_duration_seconds_count{stage=~"authz\\..*",outcome="error"}[5m]))
+          / clamp_min(sum by (stage) (rate(authz_stage_duration_seconds_count{stage=~"authz\\..*"}[5m])), 1e-9) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 5% of {{ $labels.stage }} operations fail.
+          description: Engine operations the other parts make in process return errors.
+      - alert: AuthzAuditWritesFailing
+        expr: |
+          sum(increase(grantd_audit_failures_total[5m])) > 0
+          or sum(increase(wicket_audit_failures_total[5m])) > 0
+          or sum(increase(toolgate_audit_failures_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Audit records could not be written.
+          description: The MCP gateway refuses tool calls while its audit log is unavailable.
+
+  - name: authz-mcp
+    rules:
+      - alert: AuthzMCPCallOutages
+        expr: |
+          sum(rate(authz_stage_duration_seconds_count{stage="mcp.call_tool",outcome="error"}[5m]))
+          / clamp_min(sum(rate(authz_stage_duration_seconds_count{stage="mcp.call_tool"}[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: More than 5% of tool calls end in an outage.
+          description: An upstream, the engine or the audit log failed; the MCP dashboard's stage errors show which stage.
+      - alert: AuthzMCPUpstreamErrors
+        expr: |
+          sum by (upstream) (rate(toolgate_upstream_errors_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Upstream {{ $labels.upstream }} fails more than once every ten seconds.
+          description: Calls to its tools answer with upstream errors.
+      - alert: AuthzMCPUpstreamSlow
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(authz_stage_duration_seconds_bucket{stage="mcp.upstream"}[5m]))) > 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The 99th percentile upstream tool call takes over 5 s.
+          description: Slow upstreams hold their concurrency slots and agents' calls queue behind them.
+      - alert: AuthzMCPChecksUnavailable
+        expr: |
+          sum(rate(toolgate_tool_calls_total{outcome="check_unavailable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Tool rules' relationship checks cannot be made.
+          description: Calls under rules with a check are refused until the engine answers again.
+      - alert: AuthzMCPApprovalsBacklog
+        expr: |
+          sum(toolgate_approvals_pending) > 20
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 20 approval requests have waited for 30 minutes.
+          description: Agents' calls wait for approvers; check that approval notifications reach them.
+      - alert: AuthzMCPApprovalWebhooksFailing
+        expr: |
+          sum(rate(toolgate_approval_notifications_total{result=~"failed|dropped"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Approval webhooks are not delivered.
+          description: Approvers may not hear of requests waiting for them.
+      - alert: AuthzMCPToolsQuarantined
+        expr: |
+          sum(toolgate_tools_quarantined) + sum(toolgate_prompts_quarantined) > 0
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: Tool or prompt definitions changed and wait for review.
+          description: Agents cannot use them until an administrator reviews the change.
+
+  - name: authz-platform
+    rules:
+      - alert: AuthzTelemetryDropping
+        expr: |
+          sum(rate(authz_telemetry_spans_dropped_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Spans are dropped instead of exported.
+          description: The OTLP collector is unreachable or too slow; authz_telemetry_spans_dropped_total says why.
+      - alert: AuthzMetricSeriesCapped
+        expr: |
+          sum by (metric) (increase(authz_metrics_overflow_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: Series of {{ $labels.metric }} fold into its overflow series.
+          description: The family reached its series cap; new label sets are counted together under overflow="true".

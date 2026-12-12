@@ -494,6 +494,19 @@ func TestRunOneProcess(t *testing.T) {
 			t.Errorf("/metrics %d declares other families than /metrics 0:\n%v\n%v", i, s, sets[0])
 		}
 	}
+	// The stages of the sign-in's forward-auth decision and of the tool
+	// call are timed in the one registry, with no trace recorded; the
+	// engine's stages are there, since other parts share the process.
+	_, body := p.mustDo("GET", "http://"+r.gwAdmin+"/metrics", runAdminToken, "", "")
+	for _, stage := range []string{"authn.forward_auth", "authn.session", "authn.decide", "mcp.call_tool", "mcp.policy", "mcp.approval"} {
+		m := regexp.MustCompile(`(?m)^authz_stage_duration_seconds_count\{stage="` + regexp.QuoteMeta(stage) + `",outcome="ok"\} (\d+)$`).FindSubmatch(body)
+		if m == nil || string(m[1]) == "0" {
+			t.Errorf("stage %s was not timed: %q", stage, m)
+		}
+	}
+	if !bytes.Contains(body, []byte(`authz_stage_duration_seconds_count{stage="authz.check",outcome="ok"}`)) {
+		t.Error("the engine's stages are not timed under authz run")
+	}
 
 	parts := map[string]bool{}
 	r.lines.mu.Lock()

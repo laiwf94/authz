@@ -2632,6 +2632,69 @@ can't express, so `scripts/testbody-merge.txt` pairs each of them with
 each one with it in full. The suite-count steps map both old package paths
 to the new one.
 
+### Stage timing and the metric name golden file
+
+Spans exist only for sampled traces, so they cannot say how long checks
+take across all traffic. Each stage that has a span is also timed into one
+histogram family, for every request whether its trace is recorded or not
+(week 8, #96):
+
+```
+authz_stage_duration_seconds{stage="mcp.policy",outcome="ok"}
+```
+
+- **Stages.** `authn.forward_auth`, `authn.session` and `authn.decide` (the
+  gateway's forward-auth); `authz.check`, `authz.check_bulk`,
+  `authz.lookup_resources`, `authz.lookup_subjects`, `authz.write` and
+  `authz.delete` (the engine); `mcp.call_tool`, `mcp.policy`, `mcp.approval`,
+  `mcp.upstream` and `mcp.list_tools` (the MCP gateway). A stage has the
+  name of its span.
+- **Outcome** is `ok`, or `error` when the stage could not do its work: a
+  relationship check the engine could not answer (`authn.decide`,
+  `mcp.policy`), an upstream that failed (`mcp.upstream`, `mcp.list_tools`),
+  a tool call that ended in a 5xx answer (`mcp.call_tool`), a failed
+  approval store (`mcp.approval`), or an engine operation that returned an
+  error. A denial or a call waiting for approval is `ok`.
+- **Buckets** run from 10 µs, an in-process check, to 30 s, an upstream call
+  or a wait for approval: 20 bounds.
+- **Bounded labels.** `Registry.Stage(name)` takes a name of the form
+  `part.stage` and panics on anything else; each component calls it once,
+  with a string literal, when it is built, and observes through the
+  returned `*Stage`. No stage name can come from a request. The family is
+  capped at `StageLimit` (64) series, two per stage, past which stages fold
+  into the overflow series like any family's. `TestMetricNames` fails if a
+  stage is named with an expression.
+- **Cost.** A stage is two monotonic clock readings and one atomic
+  histogram observation: 91 ns and no allocation (`BenchmarkStage`, 4 vCPU,
+  go1.27.5); a component built without stage timing holds a nil `*Stage`
+  and spends 1.6 ns. `TestStageNoAllocs` holds the zero. The gated
+  forward-auth, check and tool call benchmarks keep their allocation
+  counts.
+- **A standalone `authz serve` keeps grantd's exposition.** The serve golden
+  transcript holds `/metrics`' `# TYPE` lines byte for byte, so the engine
+  times its stages only with `engine.Options.StageTiming`, which the binary
+  sets under `authz run`, where the gateway's and mcp's in-process checks
+  are stages of their requests. Checks over the HTTP API keep
+  `grantd_check_duration_seconds` and `grantd_http_request_duration_seconds`.
+
+`testdata/names.golden` lists every metric family the platform registers,
+with its type and label names, and every stage. `TestMetricNames` builds it
+from `registerTracks` and `registerPlatform` and scans every source file of
+`internal/` and `cmd/` (constant prefixes resolved within a file): a name, a
+label name or a stage the sources use and the golden file lacks fails, and
+so does a family in the golden file nothing registers any more. A new metric
+is one `-update` and a reviewed diff.
+
+**Dashboards and alert rules** ship as files under `deploy/monitoring`: three
+Grafana dashboards (sign-in and forward-auth, checks, MCP gateway) and
+Prometheus alerting rules in four groups. `TestMonitoring` reads every query
+and rule and holds it to `names.golden`: each metric it reads exists (a
+histogram only through `_bucket`, `_count` or `_sum`), each label it
+matches, groups by or names in a legend or annotation exists on those
+metrics, and each stage it selects is a stage, by name or by a pattern that
+matches one. Renaming a metric or a stage without the dashboards fails the
+build.
+
 ## One rate limiter (internal/platform/ratelimit)
 
 The gateway's per-agent and per-tool buckets, the sign-on gateway's

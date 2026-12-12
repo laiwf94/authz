@@ -1,0 +1,133 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/laiwf94/authz/internal/agents/mcp"
+	"github.com/laiwf94/authz/internal/authz/engine"
+)
+
+// stageCounts reads every stage's ok and error counts.
+func stageCounts(g *Gateway) map[string][2]uint64 {
+	out := map[string][2]uint64{}
+	for name, s := range map[string]interface{ Count(bool) uint64 }{
+		"list_tools": g.stages.listTools, "call_tool": g.stages.callTool, "policy": g.stages.policy,
+		"approval": g.stages.approval, "upstream": g.stages.upstream,
+	} {
+		out[name] = [2]uint64{s.Count(false), s.Count(true)}
+	}
+	return out
+}
+
+func stageDiff(after, before map[string][2]uint64) string {
+	var b strings.Builder
+	for _, n := range []string{"list_tools", "call_tool", "policy", "approval", "upstream"} {
+		fmt.Fprintf(&b, "%s %d/%d ", n, after[n][0]-before[n][0], after[n][1]-before[n][1])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// Every tool call's stages are timed into authz_stage_duration_seconds with
+// no trace recorded. A stage is an error when it could not do its work: a
+// relationship check that could not be made, an upstream that failed, a
+// call that ended in an outage. A denial or a call waiting for approval is
+// not an error.
+func TestToolCallStages(t *testing.T) {
+	eng := localEngine(t, "project:p1#editor@user:alice")
+	var down atomic.Bool
+	e := newCheckEnv(t, func(context.Context) (engine.Engine, error) {
+		if down.Load() {
+			return nil, errors.New("engine stopped")
+		}
+		return eng, nil
+	})
+	step := func(name, want string, call func()) {
+		t.Helper()
+		before := stageCounts(e.gw)
+		call()
+		if got := stageDiff(stageCounts(e.gw), before); got != want {
+			t.Errorf("%s: stages %s, want %s", name, got, want)
+		}
+	}
+	step("first call, which lists the tools", "list_tools 1/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 1/0", func() {
+		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p1"}, nil); r.text() != "p1" {
+			t.Fatalf("call: %s", r.raw)
+		}
+	})
+	step("denied by the check", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 0/0", func() {
+		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p2"}, nil); !strings.Contains(r.raw, "denied") {
+			t.Fatalf("call: %s", r.raw)
+		}
+	})
+	step("unknown tool", "list_tools 0/0 call_tool 1/0 policy 0/0 approval 0/0 upstream 0/0", func() {
+		e.call(aliceKey, "nope.tool", map[string]any{}, nil)
+	})
+	down.Store(true)
+	step("engine down", "list_tools 0/0 call_tool 0/1 policy 0/1 approval 0/0 upstream 0/0", func() {
+		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p1"}, nil); r.errCode() != mcp.CodeCheckUnavailable {
+			t.Fatalf("call: %s", r.raw)
+		}
+	})
+}
+
+func TestToolCallStagesApprovalAndFailure(t *testing.T) {
+	var listFails atomic.Bool
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.Unmarshal(body, &m)
+		if m.Method != "tools/list" || listFails.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"boom","inputSchema":{"type":"object"}}]}}`, m.ID)
+	}))
+	defer bad.Close()
+	e := newEnv(t, func(c *Config) {
+		c.Upstreams = append(c.Upstreams, UpstreamConfig{Name: "bad", URL: bad.URL, TimeoutMS: 2000, ToolsTTLSeconds: 30})
+	})
+	e.rpc(aliceKey, "tools/list", nil, nil)
+	step := func(name, want string, call func()) {
+		t.Helper()
+		before := stageCounts(e.gw)
+		call()
+		if got := stageDiff(stageCounts(e.gw), before); got != want {
+			t.Errorf("%s: stages %s, want %s", name, got, want)
+		}
+	}
+	step("waits for approval", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 1/0 upstream 0/0", func() {
+		if r := e.call(aliceKey, "fake.translate", map[string]any{"text": "hello", "language": "de"}, lang("de")); r.errCode() != mcp.CodeApprovalPending {
+			t.Fatalf("call needing approval: %s", r.raw)
+		}
+	})
+	writePolicy(t, e, `{"version":1,"rules":[{"id":"all","effect":"allow","agents":["*"],"upstreams":["*"],"tools":["*"]}]}`)
+	e.rpc(bobKey, "tools/list", nil, nil)
+	step("failing upstream", "list_tools 0/0 call_tool 0/1 policy 1/0 approval 0/0 upstream 0/1", func() {
+		if r := e.call(bobKey, "bad.boom", nil, nil); r.errCode() != mcp.CodeUpstreamError {
+			t.Fatalf("call to a failing upstream: %s", r.raw)
+		}
+	})
+	// A list that fails is an error of its own stage.
+	listFails.Store(true)
+	before := stageCounts(e.gw)
+	_, err := e.gw.toolsOf(context.Background(), &upstream{cfg: e.gw.ups["bad"].cfg, client: e.gw.ups["bad"].client})
+	if err == nil {
+		t.Fatal("a failing tools/list succeeded")
+	}
+	if got := stageDiff(stageCounts(e.gw), before); got != "list_tools 0/1 call_tool 0/0 policy 0/0 approval 0/0 upstream 0/0" {
+		t.Fatalf("failed list: stages %s", got)
+	}
+}

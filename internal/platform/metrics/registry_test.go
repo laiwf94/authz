@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-var update = flag.Bool("update", false, "rewrite testdata/tracks.golden")
+var update = flag.Bool("update", false, "rewrite testdata/tracks.golden and testdata/names.golden")
 
 func write(t testing.TB, r *Registry) string {
 	t.Helper()

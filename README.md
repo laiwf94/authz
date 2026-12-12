@@ -182,6 +182,12 @@ call to its upstream; spans are queued without blocking and dropped, and
 counted, when the collector falls behind. See
 [OTLP export](docs/DESIGN.md#otlp-export).
 
+Every stage of those traces is also timed for all traffic, sampled or not,
+in `authz_stage_duration_seconds{stage,outcome}` on `/metrics`, and
+[deploy/monitoring](deploy/monitoring) has Grafana dashboards for sign-in,
+checks and MCP and Prometheus alert rules written against those names. See
+[Stage timing](docs/DESIGN.md#stage-timing-and-the-metric-name-golden-file).
+
 Under `authz run` there is one grantd engine. The gateway and mcp parts ask
 serve's engine in process (`part.Host.Engine` hands it to them): no network
 hop, the same check cache, and the same consistency tokens as the HTTP API,
@@ -772,7 +778,7 @@ internal/agents/...         agent traffic: MCP and JSON-RPC, policy, approvals, 
 internal/platform/keys      key rings with rotation, JWKS and the old key files
 internal/platform/jose      JWS/JWK/JWT: verification, ES256 signing, HS256 agent tokens
 internal/platform/seal      AES-256-GCM cookie sealing with key rotation
-internal/platform/metrics   one metrics registry: counters, gauges, histograms, series caps
+internal/platform/metrics   one metrics registry: counters, gauges, histograms, series caps, stage timing
 internal/platform/trace     W3C trace context, spans and stage spans
 internal/platform/telemetry OTLP/HTTP JSON export of spans and metrics, batched, with drop counters
 internal/platform/httpserver one HTTP server setup: listeners, TLS, limits, readiness, drain, shared groups

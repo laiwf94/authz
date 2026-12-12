@@ -333,6 +333,19 @@ type Options struct {
 	// and, from the first caveat evaluated, grantd_check_caveats_total); nil
 	// keeps them in a private registry.
 	Metrics *metrics.Registry
+	// StageTiming times Check, CheckBulk, LookupResources, LookupSubjects,
+	// Write and DeleteRelationships into Metrics' authz_stage_duration_seconds
+	// as the stages authz.check, authz.check_bulk and so on, an error when
+	// the operation returned one. It is off for a standalone authz serve,
+	// whose exposition stays exactly grantd's, and on under authz run, where
+	// the other parts' in-process checks are stages of their requests.
+	StageTiming bool
+}
+
+// engineStages are the engine's stage timers; all nil without
+// Options.StageTiming.
+type engineStages struct {
+	check, checkBulk, lookupResources, lookupSubjects, write, delete *metrics.Stage
 }
 
 // Local is the Engine over a store in this process. It is safe for
@@ -347,6 +360,7 @@ type Local struct {
 	dispatches *metrics.Counter
 	cacheHits  *metrics.Counter
 	metrics    *metrics.Registry
+	stages     engineStages
 
 	quantum  time.Duration
 	snapMu   sync.Mutex
@@ -371,6 +385,11 @@ func New(opts Options) (*Local, error) {
 		dispatches: m.Counter("grantd_check_dispatches_total", "", "object#relation evaluations across all checks."),
 		cacheHits:  m.Counter("grantd_check_cache_hits_total", "", "Check sub-results served from the cache."),
 		metrics:    m,
+	}
+	if opts.StageTiming {
+		e.stages = engineStages{check: m.Stage("authz.check"), checkBulk: m.Stage("authz.check_bulk"),
+			lookupResources: m.Stage("authz.lookup_resources"), lookupSubjects: m.Stage("authz.lookup_subjects"),
+			write: m.Stage("authz.write"), delete: m.Stage("authz.delete")}
 	}
 	if e.quantum <= 0 {
 		e.quantum = DefaultQuantum
@@ -498,6 +517,7 @@ func (e *Local) countCaveats(stats check.Stats) {
 
 // Check implements Engine.
 func (e *Local) Check(ctx context.Context, req CheckRequest) (res CheckResult, err error) {
+	defer func(start time.Time) { e.stages.check.Since(start, err != nil) }(e.stages.check.Start())
 	ctx, sp := startStage(ctx, "authz.check", req.ResourceType, req.Permission)
 	if sp != nil {
 		defer func() {
@@ -522,6 +542,7 @@ func (e *Local) Check(ctx context.Context, req CheckRequest) (res CheckResult, e
 // CheckBulk implements Engine. An empty request resolves the snapshot and
 // checks nothing.
 func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (res CheckBulkResult, err error) {
+	defer func(start time.Time) { e.stages.checkBulk.Since(start, err != nil) }(e.stages.checkBulk.Start())
 	ctx, sp := trace.Start(ctx, "authz.check_bulk")
 	if sp != nil {
 		sp.SetInt("authz.items", int64(len(req.Items)))
@@ -559,6 +580,7 @@ func (e *Local) CheckBulk(ctx context.Context, req CheckBulkRequest) (res CheckB
 
 // LookupResources implements Engine.
 func (e *Local) LookupResources(ctx context.Context, req LookupResourcesRequest) (out LookupResourcesResult, err error) {
+	defer func(start time.Time) { e.stages.lookupResources.Since(start, err != nil) }(e.stages.lookupResources.Start())
 	ctx, sp := startStage(ctx, "authz.lookup_resources", req.ResourceType, req.Permission)
 	if sp != nil {
 		defer func() {
@@ -612,6 +634,7 @@ func (e *Local) Expand(ctx context.Context, req ExpandRequest) (ExpandResult, er
 // LookupSubjects implements Engine. Its dispatches count in
 // grantd_check_dispatches_total with the checks'.
 func (e *Local) LookupSubjects(ctx context.Context, req LookupSubjectsRequest) (out LookupSubjectsResult, err error) {
+	defer func(start time.Time) { e.stages.lookupSubjects.Since(start, err != nil) }(e.stages.lookupSubjects.Start())
 	ctx, sp := startStage(ctx, "authz.lookup_subjects", req.ResourceType, req.Permission)
 	if sp != nil {
 		defer func() {
@@ -687,6 +710,7 @@ func (e *Local) ReadRelationships(ctx context.Context, req ReadRequest) (ReadRes
 // Write implements Engine. A ctx that has already ended stops the write
 // before it starts; once the store has the write it runs to completion.
 func (e *Local) Write(ctx context.Context, req WriteRequest) (out WriteResult, err error) {
+	defer func(start time.Time) { e.stages.write.Since(start, err != nil) }(e.stages.write.Start())
 	_, sp := trace.Start(ctx, "authz.write")
 	if sp != nil {
 		sp.SetInt("authz.updates", int64(len(req.Updates)))
@@ -708,6 +732,7 @@ func (e *Local) Write(ctx context.Context, req WriteRequest) (out WriteResult, e
 // DeleteRelationships implements Engine. Like Write, a ctx that has already
 // ended stops it before it starts.
 func (e *Local) DeleteRelationships(ctx context.Context, req DeleteRequest) (out DeleteResult, err error) {
+	defer func(start time.Time) { e.stages.delete.Since(start, err != nil) }(e.stages.delete.Start())
 	_, sp := trace.Start(ctx, "authz.delete")
 	if sp != nil {
 		defer func() {

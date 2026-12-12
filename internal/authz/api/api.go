@@ -55,6 +55,8 @@ type Config struct {
 	APIKeys []string // bearer tokens accepted by /v1; must not be empty
 	Logger  *slog.Logger
 	Metrics *metrics.Registry
+	// StageTiming is engine.Options.StageTiming for the server's engine.
+	StageTiming bool
 	// CacheSize is the number of check results kept across requests; 0 disables it.
 	CacheSize int
 	// Quantum is how stale "minimize_latency" reads may be. Snapshots are
@@ -138,7 +140,7 @@ func New(cfg Config) (*Server, error) {
 		s.timeout = DefaultTimeout
 	}
 	eng, err := engine.New(engine.Options{Store: cfg.Store, Tokens: cfg.Tokens, CacheSize: cfg.CacheSize,
-		Snapshot: s.quantizedHead, Metrics: s.m})
+		Snapshot: s.quantizedHead, Metrics: s.m, StageTiming: cfg.StageTiming})
 	if err != nil {
 		return nil, err
 	}
