@@ -15,6 +15,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // logOnly lists the package's tests that cannot run on storage, and why.
@@ -79,26 +80,61 @@ func TestLogOnlyTestsExist(t *testing.T) {
 	}
 }
 
-// stored returns the requests in m's approvals key space, by ID.
-func stored(t *testing.T, m storage.MVCC) map[string]Request {
+// tenants returns a tenant store over m scoping the approvals key space,
+// with the default tenant.
+func tenants(t *testing.T, m storage.MVCC) *tenant.Store {
 	t.Helper()
-	r, err := m.Snapshot(m.Head())
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceApprovals}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ts.EnsureTenant(tenant.Default); err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
+var dflt = tenant.In(tenant.Default)
+
+// openOn opens a store in the default tenant of m.
+func openOn(t *testing.T, m storage.MVCC, cfg Config) (*Store, error) {
+	t.Helper()
+	return OpenStorage(tenants(t, m), dflt, cfg)
+}
+
+// stored returns the requests of the default tenant in m, by ID.
+func stored(t *testing.T, m storage.MVCC) map[string]Request {
+	t.Helper()
+	return storedIn(t, tenants(t, m), dflt)
+}
+
+func storedIn(t *testing.T, ts *tenant.Store, sc tenant.Scope) map[string]Request {
+	t.Helper()
 	out := map[string]Request{}
-	err = r.Scan(storage.SpaceApprovals.Range(), func(it storage.Item) bool {
-		q, err := decodeRequest(it.Key, it.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out[q.ID] = q
-		return true
-	})
-	if err != nil {
+	if err := ts.View(sc, func(tx *tenant.Tx) error {
+		return tx.Scan(storage.SpaceApprovals, nil, func(parts []string, v []byte) bool {
+			q, err := decodeRequest(parts, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[q.ID] = q
+			return true
+		})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// plant writes value to the approvals row parts of the default tenant in
+// m, as a writer other than the store could.
+func plant(t *testing.T, m storage.MVCC, value []byte, parts ...string) {
+	t.Helper()
+	if _, err := tenants(t, m).Update(dflt, func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpaceApprovals, value, parts...)
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Every state a request can be in comes back from a disk store, a used
@@ -117,7 +153,7 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 	if _, err := m.Commit(&other); err != nil {
 		t.Fatal(err)
 	}
-	s, err := OpenStorage(m, logConfig(c))
+	s, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +192,7 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	s2, err := OpenStorage(m, logConfig(c))
+	s2, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,12 +243,12 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 func TestStorageDropsExpired(t *testing.T) {
 	m := memstore.New()
 	c := &clock{t: time.Unix(1000, 0)}
-	s, _ := OpenStorage(m, logConfig(c))
+	s, _ := openOn(t, m, logConfig(c))
 	short, _, _ := s.Begin(bind("alice", "a"))
 	long, _, _ := s.Begin(bind("alice", "b"))
 	s.Decide(long.ID, true, 5*time.Minute, "")
 	c.add(2 * time.Minute) // past the pending TTL, inside the grant
-	s2, err := OpenStorage(m, logConfig(c))
+	s2, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +287,7 @@ func (f *failing) Commit(b *storage.Batch, conds ...storage.Condition) (storage.
 func TestStorageCommitFailures(t *testing.T) {
 	m := &failing{MVCC: memstore.New()}
 	c := &clock{t: time.Unix(1000, 0)}
-	s, err := OpenStorage(m, logConfig(c))
+	s, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +326,7 @@ func TestStorageCommitFailures(t *testing.T) {
 	if len(got) != 2 || got[b.ID].ID != "" || got[a.ID].Status != Pending {
 		t.Fatalf("stored after recovery: %v", got)
 	}
-	s2, _ := OpenStorage(m, logConfig(c))
+	s2, _ := openOn(t, m, logConfig(c))
 	if _, out, _ := s2.Begin(bind("alice", "b")); out != OutcomeOpened {
 		t.Fatalf("the used grant came back: %v", out)
 	}
@@ -301,11 +337,11 @@ func TestStorageCommitFailures(t *testing.T) {
 func TestStorageOpenDeleteFailure(t *testing.T) {
 	m := &failing{MVCC: memstore.New()}
 	c := &clock{t: time.Unix(1000, 0)}
-	s, _ := OpenStorage(m, logConfig(c))
+	s, _ := openOn(t, m, logConfig(c))
 	old, _, _ := s.Begin(bind("alice", "a"))
 	c.add(2 * time.Minute)
 	m.fail.Store(true)
-	s2, err := OpenStorage(m, logConfig(c))
+	s2, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,23 +362,19 @@ func TestStorageOpenDeleteFailure(t *testing.T) {
 func TestStorageDuplicateBinding(t *testing.T) {
 	m := memstore.New()
 	c := &clock{t: time.Unix(1000, 0)}
-	s, _ := OpenStorage(m, logConfig(c))
+	s, _ := openOn(t, m, logConfig(c))
 	first, _, _ := s.Begin(bind("alice", "a"))
 	c.add(time.Second)
 	second := first
 	second.ID, second.CreatedAt = "apr_second", c.now()
 	v, _ := json.Marshal(second)
-	if _, err := m.Commit(new(storage.Batch).Put(requestKey(second.ID), v)); err != nil {
-		t.Fatal(err)
-	}
+	plant(t, m, v, requestParts(second.ID)...)
 	// An older request whose key sorts after the newer one is not loaded.
 	third := first
 	third.ID, third.CreatedAt = "apr_zthird", c.now().Add(-time.Hour)
 	v, _ = json.Marshal(third)
-	if _, err := m.Commit(new(storage.Batch).Put(requestKey(third.ID), v)); err != nil {
-		t.Fatal(err)
-	}
-	s2, err := OpenStorage(m, logConfig(c))
+	plant(t, m, v, requestParts(third.ID)...)
+	s2, err := openOn(t, m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,28 +396,29 @@ func TestStorageDamage(t *testing.T) {
 	good := Request{ID: "apr_x", Status: Pending, AgentID: "a", Tool: "t", ArgsHash: "h",
 		Arguments: json.RawMessage(`{}`), CreatedAt: c.now(), ExpiresAt: c.now().Add(time.Minute)}
 	gv, _ := json.Marshal(good)
+	x := requestParts("apr_x")
 	bad := map[string]struct {
-		key, value []byte
+		parts []string
+		value []byte
 	}{
-		"not json":       {requestKey("apr_x"), []byte("nope")},
-		"unknown field":  {requestKey("apr_x"), bytes.Replace(gv, []byte(`{`), []byte(`{"extra":1,`), 1)},
-		"trailing data":  {requestKey("apr_x"), append(bytes.Clone(gv), " {}"...)},
-		"bad status":     {requestKey("apr_x"), bytes.Replace(gv, []byte(`"pending"`), []byte(`"maybe"`), 1)},
-		"no id":          {requestKey(""), bytes.Replace(gv, []byte(`"apr_x"`), []byte(`""`), 1)},
-		"bad votes":      {requestKey("apr_x"), bytes.Replace(gv, []byte(`"rule_id"`), []byte(`"approvals_required":1,"rule_id"`), 1)},
-		"wrong key":      {requestKey("apr_y"), gv},
-		"key of another": {storage.SpaceApprovals.Key("request", "apr_x", "more"), gv},
+		"not json":       {x, []byte("nope")},
+		"unknown field":  {x, bytes.Replace(gv, []byte(`{`), []byte(`{"extra":1,`), 1)},
+		"trailing data":  {x, append(bytes.Clone(gv), " {}"...)},
+		"bad status":     {x, bytes.Replace(gv, []byte(`"pending"`), []byte(`"maybe"`), 1)},
+		"no id":          {requestParts(""), bytes.Replace(gv, []byte(`"apr_x"`), []byte(`""`), 1)},
+		"bad votes":      {x, bytes.Replace(gv, []byte(`"rule_id"`), []byte(`"approvals_required":1,"rule_id"`), 1)},
+		"wrong row":      {requestParts("apr_y"), gv},
+		"row of another": {[]string{"request", "apr_x", "more"}, gv},
+		"not a request":  {[]string{"grant", "apr_x"}, gv},
 	}
 	for name, kv := range bad {
 		t.Run(name, func(t *testing.T) {
 			m := memstore.New()
-			if _, err := m.Commit(new(storage.Batch).Put(kv.key, kv.value)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := OpenStorage(m, logConfig(c)); err == nil || !strings.Contains(err.Error(), "damaged") {
+			plant(t, m, kv.value, kv.parts...)
+			if _, err := openOn(t, m, logConfig(c)); err == nil || !strings.Contains(err.Error(), "damaged") {
 				t.Fatalf("open: %v", err)
 			}
-			if _, err := openStorage(m, logConfig(c), true); err == nil {
+			if _, err := openOwned(m, logConfig(c)); err == nil {
 				t.Fatal("accepted")
 			}
 			if _, err := m.Commit(new(storage.Batch).Put([]byte{1}, nil)); !errors.Is(err, storage.ErrClosed) {
@@ -394,15 +427,19 @@ func TestStorageDamage(t *testing.T) {
 		})
 	}
 	m := memstore.New()
-	if _, err := m.Commit(new(storage.Batch).Put(requestKey(good.ID), gv)); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := OpenStorage(m, logConfig(c)); err != nil || len(s.List()) != 1 {
+	plant(t, m, gv, requestParts(good.ID)...)
+	ts := tenants(t, m)
+	if s, err := OpenStorage(ts, dflt, logConfig(c)); err != nil || len(s.List()) != 1 {
 		t.Fatalf("the undamaged request: %v", err)
 	}
 	m.Close()
-	if _, err := OpenStorage(m, logConfig(c)); !errors.Is(err, ErrUnavailable) {
+	if _, err := OpenStorage(ts, dflt, logConfig(c)); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("open on a closed store: %v", err)
+	}
+	m = memstore.New()
+	m.Close()
+	if _, err := openOwned(m, logConfig(c)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("openOwned on a closed store: %v", err)
 	}
 }
 
@@ -411,7 +448,7 @@ func TestStorageDamage(t *testing.T) {
 func TestStorageOwnedClose(t *testing.T) {
 	m := memstore.New()
 	c := &clock{t: time.Unix(1000, 0)}
-	s, err := openStorage(m, logConfig(c), true)
+	s, err := openOwned(m, logConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,5 +501,117 @@ func TestTestStorageSeam(t *testing.T) {
 	testStorage = func(string) (storage.MVCC, error) { return nil, errors.New("injected") }
 	if _, err := Open(path, logConfig(c)); err == nil {
 		t.Fatal("a failing seam opened")
+	}
+}
+
+// Requests written before tenancy, one unscoped key each, load as the
+// default tenant's after the first tenant store opens the MVCC: a pending
+// request is still pending and a grant is still single use.
+func TestStorageAdoptsUnscopedRequests(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	m := memstore.New()
+	pend := Request{ID: "apr_p", Status: Pending, AgentID: "alice", Owner: "o", Tool: "ops.deploy", ArgsHash: "h-p",
+		Arguments: json.RawMessage(`{"a":"p"}`), RuleID: "deploy", CreatedAt: c.now(), ExpiresAt: c.now().Add(time.Minute)}
+	grant := pend
+	grant.ID, grant.ArgsHash, grant.Arguments, grant.Status = "apr_g", "h-g", json.RawMessage(`{"a":"g"}`), Approved
+	grant.DecidedAt, grant.ExpiresAt = c.now(), c.now().Add(5*time.Minute)
+	var b storage.Batch
+	for _, q := range []Request{pend, grant} {
+		v, _ := json.Marshal(q)
+		b.Put(storage.SpaceApprovals.Key("request", q.ID), v)
+	}
+	if _, err := m.Commit(&b); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openOn(t, m, logConfig(c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, out, _ := s.Begin(bind("alice", "p")); out != OutcomePending || r.ID != pend.ID {
+		t.Fatalf("adopted pending request: %v %+v", out, r)
+	}
+	if !s.Consume(grant.ID) || s.Consume(grant.ID) {
+		t.Fatal("the adopted grant is not single use")
+	}
+	if got := stored(t, m); len(got) != 1 || got[pend.ID].ID == "" {
+		t.Fatalf("stored after adoption: %v", got)
+	}
+	r, _ := m.Snapshot(m.Head())
+	n := 0
+	r.Scan(storage.SpaceApprovals.Range("request"), func(storage.Item) bool { n++; return true })
+	if n != 0 {
+		t.Fatalf("%d unscoped keys are still there", n)
+	}
+}
+
+// Stores of two tenants and an organization over one MVCC each see their
+// own requests only: the same binding is a separate request in each, a
+// grant in one is not usable in another, and a disabled tenant's store
+// fails closed.
+func TestStorageTenantsAreSeparate(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	m := memstore.New()
+	ts := tenants(t, m)
+	if _, err := ts.CreateTenant(tenant.Tenant{ID: "acme"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.CreateOrg(tenant.Organization{Tenant: "acme", ID: "eng"}); err != nil {
+		t.Fatal(err)
+	}
+	scopes := []tenant.Scope{dflt, tenant.In("acme"), tenant.InOrg("acme", "eng")}
+	stores := make([]*Store, len(scopes))
+	ids := make([]string, len(scopes))
+	for i, sc := range scopes {
+		s, err := OpenStorage(ts, sc, logConfig(c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, out, err := s.Begin(bind("alice", "x"))
+		if out != OutcomeOpened || err != nil {
+			t.Fatalf("%s: %v %v", sc, out, err)
+		}
+		stores[i], ids[i] = s, r.ID
+	}
+	if _, err := stores[1].Decide(ids[1], true, time.Minute, ""); err != nil {
+		t.Fatal(err)
+	}
+	for i, sc := range scopes {
+		s, err := OpenStorage(ts, sc, logConfig(c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := storedIn(t, ts, sc)
+		if len(got) != 1 || got[ids[i]].ID == "" {
+			t.Fatalf("%s holds %v", sc, got)
+		}
+		for j, id := range ids {
+			if _, ok := s.Get(id); ok != (i == j) {
+				t.Fatalf("%s sees request %s of %s: %v", sc, id, scopes[j], ok)
+			}
+		}
+	}
+	if stores[0].Consume(ids[1]) || stores[2].Consume(ids[1]) {
+		t.Fatal("another tenant's grant was used")
+	}
+	if _, out, _ := stores[2].Begin(bind("alice", "x")); out != OutcomePending {
+		t.Fatalf("the organization's request: %v", out)
+	}
+
+	if _, err := ts.UpdateTenant("acme", func(t *tenant.Tenant) error { t.Disabled = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if stores[1].Consume(ids[1]) {
+		t.Fatal("a grant was used in a disabled tenant")
+	}
+	if _, _, err := stores[2].Begin(bind("bob", "y")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("begin in a disabled tenant: %v", err)
+	}
+	for _, sc := range scopes[1:] {
+		if _, err := OpenStorage(ts, sc, logConfig(c)); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "disabled") {
+			t.Errorf("open %s of a disabled tenant: %v", sc, err)
+		}
+	}
+	if _, _, err := stores[0].Begin(bind("bob", "y")); err != nil {
+		t.Fatalf("the default tenant stopped with acme: %v", err)
 	}
 }

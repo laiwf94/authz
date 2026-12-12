@@ -262,17 +262,22 @@ compacted `diskstore`.
 
 The agents track's approvals and pins can live in the same kind of store:
 `approval.OpenStorage` and `pins.OpenStorage` keep them in a
-`storage.MVCC`, in their own key spaces, instead of a wal stream. Both
+`storage.MVCC`, in their own key spaces, instead of a wal stream. Since
+week 7 (#91) each store belongs to one tenant or organization: it takes a
+`tenant.Store` and a `tenant.Scope` and reads and writes its rows only
+through `tenant.Tx` (see "Tenants and organizations"), so every key
+carries the scope's prefix before the tuple below, and a store cannot see
+or change another scope's approvals or pins. Both
 keep their working set in memory as before (approvals are bounded by
 `MaxOpen`, pins by the tools and prompts upstreams serve); the MVCC is
 what a restart reads back. The layout is part of the on-disk format:
 
-| Key space | Tuple | Value |
+| Key space | Row (after the scope) | Value |
 | --- | --- | --- |
 | approvals | `request`, request ID | the request as JSON, exactly the request of a `put` record in the approval log |
 | pins | kind (empty for a tool), name | the pin as compact JSON without HTML escaping, exactly a pin log record, so a definition is stored as the bytes its hash covers |
 
-Each change is one commit, as durable as the MVCC makes it (a disk store
+Each change is one transaction, as durable as the MVCC makes it (a disk store
 fsyncs every commit unless told otherwise), so opening a request is now
 as durable as deciding it. Approvals: a request that is used, lapses or
 is replaced leaves memory at once and its key is deleted by the next
@@ -287,7 +292,9 @@ the newer one. Pins: a pin whose change memory keeps after a failed
 commit (a quarantine) is written again by the next commit, as the pin
 log's resync does, and a new pin whose first write failed is forgotten.
 Either store refuses a key space whose value does not decode strictly,
-fails its record's checks or does not match its key. Neither compacts the
+fails its record's checks or does not match its row; a disabled tenant
+or organization refuses to open and fails every later commit closed (no
+request opens, no grant is used, no new tool is trusted). Neither compacts the
 MVCC, since other key spaces may share it: its owner does.
 
 Each package's existing tests run again, unchanged, in a child process
@@ -3063,6 +3070,34 @@ container a View with one Get costs 1.6 us and 15 allocations, and an
 Update with one Put 2.7 us, most of it decoding the tenant's record on
 every transaction; the week's 10,000-tenant benchmark holds tenant routing
 under 1 us.
+
+### Rows written before tenancy
+
+A space a track filled before it used tenant transactions holds unscoped
+rows, `<space> parts...`. Those cannot be told from scoped rows by their
+keys (an unscoped row's first part can be a valid tenant ID), so every
+space a `tenant.Store` scopes carries a marker, `SpaceMeta` (`tenancy`,
+space name) -> `1`. The first `tenant.New` over an MVCC finds the marker
+missing, moves every row of the space into the `default` tenant (creating
+that tenant when it moved anything) and writes the marker, all in one
+commit conditioned on the marker still being absent; a concurrent `New`
+that loses reads again and finds the space adopted. From then on `New`
+only reads the marker, so no row is moved twice and no row a `Tx` wrote is
+ever taken for an old one. `Store.Adopted(space)` says how many rows the
+move took. Because the move is one batch, it suits the spaces of a node's
+own state (approvals, pins); a row that would exceed the key limit once
+prefixed stops `New` and nothing in its space moves. `EnsureTenant`
+creates a tenant only if it is missing, the way a single-tenant
+configuration makes sure of `default`.
+
+The agents approvals and pins (#89) were the first rows moved onto
+`tenant.Tx`. The authz store keeps its relationships and schema unscoped
+for now: it reads at past revisions and serves a change feed, which a
+`Tx` (always at the head) does not offer yet. The authn sessions kept in
+a `storage.MVCC` (#89, "Sign-in sessions on a storage.MVCC") are still unscoped as
+well; moving them and the authz rows onto `tenant.Tx`, adopted into the
+`default` tenant, is the task after this one in #91. The user directory
+(week 8) is built on `tenant.Tx` from the start.
 
 ## One clock (internal/platform/clock)
 

@@ -15,6 +15,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // logOnly lists the package's tests that cannot run on storage, and why.
@@ -86,26 +87,65 @@ func TestLogOnlyTestsExist(t *testing.T) {
 	}
 }
 
-// stored returns the values in m's pins key space, by key.
-func stored(t *testing.T, m storage.MVCC) map[string][]byte {
+// tenants returns a tenant store over m scoping the pins key space, with
+// the default tenant.
+func tenants(t *testing.T, m storage.MVCC) *tenant.Store {
 	t.Helper()
-	r, err := m.Snapshot(m.Head())
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpacePins}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ts.EnsureTenant(tenant.Default); err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
+var dflt = tenant.In(tenant.Default)
+
+// openOn opens a store in the default tenant of m.
+func openOn(t *testing.T, m storage.MVCC) (*Store, error) {
+	t.Helper()
+	return OpenStorage(tenants(t, m), dflt, now)
+}
+
+// rowName is the name stored returns for the pin row of k.
+func rowName(k key) string { return strings.Join(pinParts(k), "/") }
+
+// stored returns the values of the pin rows of the default tenant in m,
+// by row name.
+func stored(t *testing.T, m storage.MVCC) map[string][]byte {
+	t.Helper()
+	return storedIn(t, tenants(t, m), dflt)
+}
+
+func storedIn(t *testing.T, ts *tenant.Store, sc tenant.Scope) map[string][]byte {
+	t.Helper()
 	out := map[string][]byte{}
-	if err := r.Scan(storage.SpacePins.Range(), func(it storage.Item) bool {
-		out[string(it.Key)] = it.Value
-		return true
+	if err := ts.View(sc, func(tx *tenant.Tx) error {
+		return tx.Scan(storage.SpacePins, nil, func(parts []string, v []byte) bool {
+			out[strings.Join(parts, "/")] = bytes.Clone(v)
+			return true
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return out
 }
 
+// plant writes value to the pin row parts of the default tenant in m.
+func plant(t *testing.T, m storage.MVCC, value []byte, parts ...string) {
+	t.Helper()
+	if _, err := tenants(t, m).Update(dflt, func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpacePins, value, parts...)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Pins of both kinds, a quarantine and an approval come back from a disk
-// store; each pin is one key holding exactly what a pin log record holds,
-// and other key spaces in the same store are left alone.
+// store; each pin is one row of the tenant holding exactly what a pin log
+// record holds, and other key spaces in the same store are left alone.
 func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 	dir := t.TempDir()
 	m, err := diskstore.Open(dir, diskstore.Options{})
@@ -115,7 +155,7 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 	if _, err := m.Commit(new(storage.Batch).Put(storage.SpaceApprovals.Key("request", "apr_x"), []byte("x"))); err != nil {
 		t.Fatal(err)
 	}
-	s, err := OpenStorage(m, now)
+	s, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +169,11 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 	}
 	got := stored(t, m)
 	if len(got) != 3 {
-		t.Fatalf("%d keys for 3 pins", len(got))
+		t.Fatalf("%d rows for 3 pins", len(got))
 	}
 	tool, _ := s.Get("fake.echo")
 	want, _ := codec{}.Marshal(tool)
-	if v := got[string(pinKey(key{KindTool, "fake.echo"}))]; !bytes.Equal(v, want) || bytes.Contains(v, []byte(`"kind"`)) {
+	if v := got[rowName(key{KindTool, "fake.echo"})]; !bytes.Equal(v, want) || bytes.Contains(v, []byte(`"kind"`)) {
 		t.Fatalf("stored tool pin %s, want %s", v, want)
 	}
 	if !bytes.Contains(want, []byte(`<text> &`)) {
@@ -151,7 +191,7 @@ func TestStorageSurvivesRestartOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	s2, err := OpenStorage(m, now)
+	s2, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +237,7 @@ func (f *failing) Commit(b *storage.Batch, conds ...storage.Condition) (storage.
 // quarantine holds in memory and reaches the store with the next commit.
 func TestStorageCommitFailures(t *testing.T) {
 	m := &failing{MVCC: memstore.New()}
-	s, err := OpenStorage(m, now)
+	s, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +269,7 @@ func TestStorageCommitFailures(t *testing.T) {
 	if ok, _, err := s.Observe("a.z", defA); !ok || err != nil {
 		t.Fatal(err)
 	}
-	s2, err := OpenStorage(m, now)
+	s2, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,28 +293,29 @@ func TestStorageDamage(t *testing.T) {
 	good, _ := codec{}.Marshal(Pin{Tool: "a.x", Hash: Hash(defA), Definition: defA, FirstSeen: now().UTC(), ApprovedAt: now().UTC(), ApprovedBy: "first-use"})
 	prompt, _ := codec{}.Marshal(Pin{Kind: KindPrompt, Tool: "a.x", Hash: Hash(promptA), Definition: promptA})
 	unknown := bytes.Replace(prompt, []byte(`"prompt"`), []byte(`"resource"`), 1)
+	tool := pinParts(key{KindTool, "a.x"})
 	bad := map[string]struct {
-		key, value []byte
+		parts []string
+		value []byte
 	}{
-		"not json":       {pinKey(key{KindTool, "a.x"}), []byte("nope")},
-		"unknown field":  {pinKey(key{KindTool, "a.x"}), bytes.Replace(good, []byte(`{`), []byte(`{"extra":1,`), 1)},
-		"trailing data":  {pinKey(key{KindTool, "a.x"}), append(bytes.Clone(good), " {}"...)},
-		"hash mismatch":  {pinKey(key{KindTool, "a.x"}), bytes.Replace(good, []byte(`Echo <text>`), []byte(`Echo [text]`), 1)},
-		"unknown kind":   {storage.SpacePins.Key("resource", "a.x"), unknown},
-		"wrong name":     {pinKey(key{KindTool, "a.y"}), good},
-		"wrong kind":     {pinKey(key{KindTool, "a.x"}), prompt},
-		"key of another": {storage.SpacePins.Key("", "a.x", "more"), good},
+		"not json":       {tool, []byte("nope")},
+		"unknown field":  {tool, bytes.Replace(good, []byte(`{`), []byte(`{"extra":1,`), 1)},
+		"trailing data":  {tool, append(bytes.Clone(good), " {}"...)},
+		"hash mismatch":  {tool, bytes.Replace(good, []byte(`Echo <text>`), []byte(`Echo [text]`), 1)},
+		"unknown kind":   {[]string{"resource", "a.x"}, unknown},
+		"wrong name":     {pinParts(key{KindTool, "a.y"}), good},
+		"wrong kind":     {tool, prompt},
+		"row of another": {[]string{"", "a.x", "more"}, good},
+		"short row":      {[]string{""}, good},
 	}
 	for name, kv := range bad {
 		t.Run(name, func(t *testing.T) {
 			m := memstore.New()
-			if _, err := m.Commit(new(storage.Batch).Put(kv.key, kv.value)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := OpenStorage(m, now); err == nil || !strings.Contains(err.Error(), "damaged") {
+			plant(t, m, kv.value, kv.parts...)
+			if _, err := openOn(t, m); err == nil || !strings.Contains(err.Error(), "damaged") {
 				t.Fatalf("open: %v", err)
 			}
-			if _, err := openStorage(m, now, true); err == nil {
+			if _, err := openOwned(m, now); err == nil {
 				t.Fatal("accepted")
 			}
 			if _, err := m.Commit(new(storage.Batch).Put([]byte{1}, nil)); !errors.Is(err, storage.ErrClosed) {
@@ -283,16 +324,24 @@ func TestStorageDamage(t *testing.T) {
 		})
 	}
 	m := memstore.New()
-	if _, err := m.Commit(new(storage.Batch).Put(pinKey(key{KindTool, "a.x"}), good).Put(pinKey(key{KindPrompt, "a.x"}), prompt)); err != nil {
-		t.Fatal(err)
-	}
-	s, err := OpenStorage(m, nil)
+	plant(t, m, good, tool...)
+	plant(t, m, prompt, pinParts(key{KindPrompt, "a.x"})...)
+	ts := tenants(t, m)
+	s, err := OpenStorage(ts, dflt, nil)
 	if err != nil || len(s.List()) != 1 || len(s.Prompts().List()) != 1 {
 		t.Fatalf("undamaged pins: %v", err)
 	}
 	m.Close()
-	if _, err := OpenStorage(m, now); err == nil || !errors.Is(err, storage.ErrClosed) {
+	if _, err := OpenStorage(ts, dflt, now); err == nil || !errors.Is(err, storage.ErrClosed) {
 		t.Fatalf("open on a closed store: %v", err)
+	}
+	if _, err := openOwned(memstore.New(), now); err != nil {
+		t.Fatalf("openOwned on an empty store: %v", err)
+	}
+	m = memstore.New()
+	m.Close()
+	if _, err := openOwned(m, now); !errors.Is(err, storage.ErrClosed) {
+		t.Fatalf("openOwned on a closed store: %v", err)
 	}
 }
 
@@ -305,7 +354,7 @@ func TestStorageConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := OpenStorage(m, now)
+	s, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +384,7 @@ func TestStorageConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	s2, err := OpenStorage(m, now)
+	s2, err := openOn(t, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,5 +433,105 @@ func TestTestStorageSeam(t *testing.T) {
 	testStorage = func(string) (storage.MVCC, error) { return nil, errors.New("injected") }
 	if _, err := Open(path, now); err == nil {
 		t.Fatal("a failing seam opened")
+	}
+}
+
+// Pins written before tenancy, one unscoped key per pin, load as the
+// default tenant's after the first tenant store opens the MVCC, with their
+// exact bytes, and the unscoped keys are gone.
+func TestStorageAdoptsUnscopedPins(t *testing.T) {
+	m := memstore.New()
+	tool, _ := codec{}.Marshal(Pin{Tool: "a.x", Hash: Hash(defA), Definition: defA, FirstSeen: now().UTC(), ApprovedAt: now().UTC(), ApprovedBy: "first-use"})
+	prompt, _ := codec{}.Marshal(Pin{Kind: KindPrompt, Tool: "a.x", Hash: Hash(promptA), Definition: promptA})
+	var b storage.Batch
+	b.Put(storage.SpacePins.Key("", "a.x"), tool)
+	b.Put(storage.SpacePins.Key("prompt", "a.x"), prompt)
+	if _, err := m.Commit(&b); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openOn(t, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.Get("a.x"); !ok || !bytes.Equal(p.Definition, defA) {
+		t.Fatalf("tool pin: %+v %v", p, ok)
+	}
+	if p, ok := s.Prompts().Get("a.x"); !ok || !bytes.Equal(p.Definition, promptA) {
+		t.Fatalf("prompt pin: %+v %v", p, ok)
+	}
+	if ok, _, _ := s.Observe("a.x", defB); ok {
+		t.Fatal("an adopted pin did not hold")
+	}
+	got := stored(t, m)
+	if p, _ := s.Get("a.x"); len(got) != 2 || !bytes.Equal(got["prompt/a.x"], prompt) {
+		t.Fatalf("stored after adoption: %d rows, %+v", len(got), p)
+	}
+	r, _ := m.Snapshot(m.Head())
+	for _, k := range [][]byte{storage.SpacePins.Key("", "a.x"), storage.SpacePins.Key("prompt", "a.x")} {
+		if _, ok, _ := r.Get(k); ok {
+			t.Errorf("unscoped key %q is still there", k)
+		}
+	}
+}
+
+// Stores of two tenants and an organization over one MVCC each see their
+// own pins only: one tool name trusted with three definitions stays three
+// separate pins, across a restart; a disabled tenant's store fails closed.
+func TestStorageTenantsAreSeparate(t *testing.T) {
+	m := memstore.New()
+	ts := tenants(t, m)
+	if _, err := ts.CreateTenant(tenant.Tenant{ID: "acme"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.CreateOrg(tenant.Organization{Tenant: "acme", ID: "eng"}); err != nil {
+		t.Fatal(err)
+	}
+	scopes := []tenant.Scope{dflt, tenant.In("acme"), tenant.InOrg("acme", "eng")}
+	defs := [][]byte{defA, defB, defC}
+	for i, sc := range scopes {
+		s, err := OpenStorage(ts, sc, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _, err := s.Observe("a.x", defs[i]); !ok || err != nil {
+			t.Fatalf("%s: first use: %v %v", sc, ok, err)
+		}
+	}
+	for i, sc := range scopes {
+		s, err := OpenStorage(ts, sc, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l := s.List(); len(l) != 1 || l[0].Hash != Hash(defs[i]) {
+			t.Fatalf("%s holds %+v", sc, l)
+		}
+		if ok, q, _ := s.Observe("a.x", defs[(i+1)%3]); ok || !q {
+			t.Fatalf("%s trusted another tenant's definition", sc)
+		}
+		if got := storedIn(t, ts, sc); len(got) != 1 {
+			t.Fatalf("%s has %d rows", sc, len(got))
+		}
+	}
+
+	s, err := OpenStorage(ts, tenant.In("acme"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.UpdateTenant("acme", func(t *tenant.Tenant) error { t.Disabled = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := s.Observe("a.new", defA); ok || !errors.Is(err, tenant.ErrDisabled) {
+		t.Fatalf("a new tool in a disabled tenant: %v %v", ok, err)
+	}
+	for _, sc := range scopes[1:] {
+		if _, err := OpenStorage(ts, sc, now); !errors.Is(err, tenant.ErrDisabled) {
+			t.Errorf("open %s of a disabled tenant: %v", sc, err)
+		}
+	}
+	if _, err := OpenStorage(ts, tenant.In("nobody"), now); !errors.Is(err, tenant.ErrNotFound) {
+		t.Errorf("open of a missing tenant: %v", err)
+	}
+	if got := storedIn(t, ts, dflt); len(got) != 1 {
+		t.Errorf("the default tenant has %d rows", len(got))
 	}
 }

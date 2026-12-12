@@ -33,9 +33,12 @@ type Store struct {
 	spaces  [256]bool
 	clk     clock.Clock
 	retries int
+	adopted map[storage.Space]int
 }
 
-// New returns a Store over m.
+// New returns a Store over m. The first New over an MVCC moves the rows
+// each of its spaces held before tenancy into the Default tenant (see
+// Adopted), so New reads, and may write, the MVCC.
 func New(m storage.MVCC, o Options) (*Store, error) {
 	if m == nil {
 		return nil, fmt.Errorf("%w: nil store", ErrInvalid)
@@ -43,7 +46,7 @@ func New(m storage.MVCC, o Options) (*Store, error) {
 	if len(o.Spaces) == 0 {
 		return nil, fmt.Errorf("%w: no key spaces to scope", ErrInvalid)
 	}
-	s := &Store{m: m, clk: clock.Or(o.Clock), retries: o.Retries}
+	s := &Store{m: m, clk: clock.Or(o.Clock), retries: o.Retries, adopted: map[storage.Space]int{}}
 	for _, sp := range o.Spaces {
 		if sp == storage.SpaceMeta || sp == storage.SpaceTenants {
 			return nil, fmt.Errorf("%w: space %s cannot be scoped by tenant", ErrInvalid, sp)
@@ -55,6 +58,13 @@ func New(m storage.MVCC, o Options) (*Store, error) {
 		s.retries = DefaultRetries
 	case s.retries < 0:
 		s.retries = 0
+	}
+	for sp := range s.spaces {
+		if s.spaces[sp] {
+			if err := s.adopt(storage.Space(sp)); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return s, nil
 }

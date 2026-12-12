@@ -477,8 +477,8 @@ func isolation(t *testing.T, m storage.MVCC, steps int) {
 			}
 		}
 	}
-	// Every key in the store is the registry or a row whose first two
-	// tuple elements are a registered scope.
+	// Every key in the store is the registry, a space's tenancy marker or
+	// a row whose first two tuple elements are a registered scope.
 	r, err := m.Snapshot(m.Head())
 	if err != nil {
 		t.Fatal(err)
@@ -491,6 +491,12 @@ func isolation(t *testing.T, m storage.MVCC, steps int) {
 		sp, parts, err := storage.SplitKey(it.Key)
 		if err != nil || sp == storage.SpaceTenants {
 			return err == nil
+		}
+		if sp == storage.SpaceMeta {
+			if len(parts) != 2 || parts[0] != "tenancy" || string(it.Value) != "1" {
+				t.Fatalf("meta row %q (%q) is not a tenancy marker", it.Key, it.Value)
+			}
+			return true
 		}
 		if len(parts) < 3 || !known[tenant.Scope{Tenant: parts[0], Org: parts[1]}] || !strings.HasPrefix(string(it.Value), (tenant.Scope{Tenant: parts[0], Org: parts[1]}).String()+"|") {
 			t.Fatalf("row %q (%q) is not under its scope", it.Key, it.Value)
@@ -976,8 +982,9 @@ func TestRaces(t *testing.T) {
 
 	// Reads that fail part way.
 	for left := 0; left < 6; left++ {
-		f := &failingMVCC{MVCC: m, left: left}
+		f := &failingMVCC{MVCC: m, left: 1 << 20}
 		fs := newStore(t, f)
+		f.left = left
 		errs := []error{
 			fs.DeleteTenant("x"),
 			fs.DeleteOrg("x", "o"),

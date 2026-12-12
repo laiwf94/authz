@@ -9,7 +9,8 @@
 // administrator approves the new definition by its exact hash. Pins are persisted in a
 // wal stream, one fsynced record per change and compacted into a snapshot
 // as it grows, so a restart does not reset trust; or, from OpenStorage, in
-// a storage.MVCC, one key per pin (see storage.go).
+// a storage.MVCC, one row per pin of a tenant or organization (see
+// storage.go).
 package pins
 
 import (
@@ -27,8 +28,8 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
-	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Errors.
@@ -99,8 +100,9 @@ type Store struct {
 	// store holds in memory, so the next write rewrites it whole.
 	resync bool
 
-	kv    storage.MVCC // nil unless made by OpenStorage
-	ownKV bool         // kv was opened for this store, which closes it
+	kv    *tenant.Store // nil unless made by OpenStorage
+	scope tenant.Scope  // the tenant or organization whose pins kv holds
+	ownKV bool          // kv's MVCC was opened for this store, which closes it
 	// unsaved holds the pins whose last commit failed; the next commit
 	// writes them as memory holds them.
 	unsaved map[key]struct{}
@@ -151,7 +153,7 @@ func Open(path string, now func() time.Time) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		return openStorage(m, now, true)
+		return openOwned(m, now)
 	}
 	s := &Store{pins: map[key]*Pin{}, path: path, now: now}
 	if path == "" {
@@ -292,7 +294,7 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 	if s.ownKV {
 		s.ownKV = false
-		return s.kv.Close()
+		return s.kv.MVCC().Close()
 	}
 	if s.log == nil {
 		return nil

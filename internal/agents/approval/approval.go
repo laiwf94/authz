@@ -11,7 +11,7 @@
 // survive a restart, and a grant used up before a crash stays used up: the
 // record of its use is fsynced before Consume lets the call run. One made by
 // OpenStorage keeps the same state in a storage.MVCC instead, in the
-// approvals key space (see storage.go).
+// approvals of one tenant or organization (see storage.go).
 //
 // A request can need more than one approval (Binding.Required): it stays
 // pending until that many distinct administrators have approved it, and a
@@ -35,8 +35,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Status of a request.
@@ -195,10 +195,11 @@ type Store struct {
 	// memory, so the next write replaces it with a snapshot.
 	resync bool
 
-	kv    storage.MVCC // nil unless made by OpenStorage
-	ownKV bool         // kv was opened for this store, which closes it
+	kv    *tenant.Store // nil unless made by OpenStorage
+	scope tenant.Scope  // the tenant or organization whose requests kv holds
+	ownKV bool          // kv's MVCC was opened for this store, which closes it
 	// dead holds the requests removed from memory (used, expired or
-	// replaced) whose keys are still in kv; the next commit deletes them.
+	// replaced) whose rows are still in kv; the next commit deletes them.
 	dead map[string]struct{}
 }
 
@@ -262,7 +263,9 @@ func New(cfg Config) *Store {
 	if testStorage != nil {
 		// A fresh memory store cannot fail to open or to load.
 		m, _ := testStorage("")
-		s.kv, s.ownKV, s.dead = m, true, map[string]struct{}{}
+		if st, err := openOwned(m, cfg); err == nil {
+			return st
+		}
 	}
 	return s
 }
@@ -314,7 +317,7 @@ func Open(path string, cfg Config) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		return openStorage(m, cfg, true)
+		return openOwned(m, cfg)
 	}
 	return open(path, cfg, nil)
 }
@@ -381,7 +384,7 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 	if s.ownKV {
 		s.ownKV = false
-		return s.kv.Close()
+		return s.kv.MVCC().Close()
 	}
 	if s.log == nil {
 		return nil
