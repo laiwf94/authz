@@ -462,8 +462,15 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		defer auditLog.Close()
 	}
 
+	reg := h.Registry()
+	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
+	if err != nil {
+		return err
+	}
+	defer stopTelemetry()
+	cfg.http.Tracer = tracer
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
-		Metrics: h.Registry(), CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit})
+		Metrics: reg, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit})
 	if err != nil {
 		return err
 	}

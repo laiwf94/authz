@@ -2379,6 +2379,63 @@ because the MCP client's `traceparent` no longer canonicalises its header
 name. In the binary the middleware takes over what each request wrapper
 did with `logging.Correlate`, at three more allocations per request.
 
+### OTLP export
+
+`internal/platform/telemetry` (week 8, #96) sends spans and metrics to an
+OpenTelemetry collector over OTLP/HTTP with the JSON encoding, written with
+the standard library: trace and span IDs as hex, 64-bit integers as decimal
+strings, doubles JSON cannot hold as `"NaN"` and `"Infinity"`. It is off
+until an endpoint is set, and is configured with the SDK's own variables,
+so a deployment that already sets them needs nothing new:
+
+```console
+$ OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 \
+  OTEL_SERVICE_NAME=authz-edge \
+  OTEL_TRACES_SAMPLER=parentbased_traceidratio OTEL_TRACES_SAMPLER_ARG=0.1 \
+  authz run -parts serve,gateway,mcp
+```
+
+`OTEL_EXPORTER_OTLP_{TRACES,METRICS}_ENDPOINT`, `_HEADERS`, `_TIMEOUT` and
+`_COMPRESSION` (gzip), `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_{TRACES,METRICS}_EXPORTER=none`, `OTEL_METRIC_EXPORT_INTERVAL`,
+`OTEL_BSP_*` and `OTEL_SDK_DISABLED` work as the SDKs read them. Only the
+parent-based samplers are accepted, because a caller's sampled flag is
+always honoured, and only `http/json` as the protocol; any other value, or a
+malformed one, stops the process at start with the variable named rather
+than leaving telemetry quietly off. Under `authz run` the process has one
+exporter, so one metrics export carries every part's families; a subcommand
+running alone starts its own.
+
+- **Spans**: `ExportSpan` is a non-blocking send on a queue of 2,048
+  (`OTEL_BSP_MAX_QUEUE_SIZE`). One worker sends batches of 512 spans, or
+  what is queued every 5 s. A span that finds the queue full is dropped and
+  counted; the request that ended it never waits for the collector.
+- **Metrics**: every 60 s the worker reads `metrics.Registry.Snapshot` (the
+  typed view of what `/metrics` renders, byte for byte the same values) and
+  sends counters as monotonic cumulative sums, gauges as gauges and
+  histograms as cumulative explicit-bucket histograms, at most 2,000 data
+  points per request.
+- **Failures**: 429, 502, 503, 504 and network errors are retried with a
+  doubling, jittered backoff from 0.5 s to 8 s, or after the collector's
+  `Retry-After` (at most 30 s), five attempts in all; any other answer drops
+  the batch. Redirects are not followed. A partial success's rejected count
+  is honoured. The first failure and the recovery are logged once each.
+- **Counters**, on the registry it exports:
+  `authz_telemetry_spans_exported_total`,
+  `authz_telemetry_spans_dropped_total{reason}` (queue_full, export_failed,
+  rejected, shutdown), `authz_telemetry_metric_points_exported_total`,
+  `authz_telemetry_metric_points_dropped_total{reason}`,
+  `authz_telemetry_exports_total{signal,result}`,
+  `authz_telemetry_export_retries_total{signal}` and the gauge
+  `authz_telemetry_spans_queued`.
+- **Shutdown**: after the listeners drain, the exporter sends what is
+  queued and the metrics one last time, for at most 5 s.
+
+Measured with `go test -bench . ./internal/platform/telemetry` on the same
+machine: a span handed to the exporter costs 33 ns and no allocation, one
+dropped on a full queue 17 ns, and encoding a batch of 512 spans with four
+attributes each 222 µs (434 ns and 427 bytes a span, 2 allocations a batch).
+
 A key that the logger or the record already sets at the top level is not
 added again. If the handler has none of these values, it writes exactly the
 bytes slog's JSON handler writes. Moving a subcommand to it therefore changes

@@ -535,8 +535,15 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	if err != nil {
 		return err
 	}
+	reg := h.Registry()
+	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
+	if err != nil {
+		return err
+	}
+	defer stopTelemetry()
+	cfg.http.Tracer = tracer
 	gw, err := gateway.New(gateway.Options{Config: gc, Auth: auth, Policy: pol, Audit: auditLog, Pins: pinStore,
-		ApprovalLog: approvalPath, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AllowedOrigins: cfg.origins, Log: log, Metrics: h.Registry(),
+		ApprovalLog: approvalPath, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
 		Engine: h.Engine})
 	if err != nil {
 		return err

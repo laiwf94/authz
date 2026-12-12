@@ -173,6 +173,15 @@ and `AUTHZ_DRAIN_TIMEOUT`; a part's own TLS or drain setting is refused.
 `-parts serve,gateway` runs a subset. If a part cannot start, nothing is
 bound and the command exits 1 naming that part.
 
+Traces and metrics go to any OpenTelemetry collector when
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set, over OTLP/HTTP JSON and with the
+standard `OTEL_` variables for headers, sampling, intervals and the service
+name, from `authz run` or any subcommand alone. A trace follows a request
+from the server span through forward-auth, the in-process check and the MCP
+call to its upstream; spans are queued without blocking and dropped, and
+counted, when the collector falls behind. See
+[OTLP export](docs/DESIGN.md#otlp-export).
+
 Under `authz run` there is one grantd engine. The gateway and mcp parts ask
 serve's engine in process (`part.Host.Engine` hands it to them): no network
 hop, the same check cache, and the same consistency tokens as the HTTP API,
@@ -764,6 +773,8 @@ internal/platform/keys      key rings with rotation, JWKS and the old key files
 internal/platform/jose      JWS/JWK/JWT: verification, ES256 signing, HS256 agent tokens
 internal/platform/seal      AES-256-GCM cookie sealing with key rotation
 internal/platform/metrics   one metrics registry: counters, gauges, histograms, series caps
+internal/platform/trace     W3C trace context, spans and stage spans
+internal/platform/telemetry OTLP/HTTP JSON export of spans and metrics, batched, with drop counters
 internal/platform/httpserver one HTTP server setup: listeners, TLS, limits, readiness, drain, shared groups
 internal/platform/storage/wal one append log: typed record streams, CRC32C, fsync policy, recovery
 ```

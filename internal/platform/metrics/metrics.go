@@ -515,53 +515,7 @@ func splitSeries(k string) (name, labels string) {
 // counters, then gauges, then histograms, each in series order. Gauge
 // functions are called after the registry's lock is released.
 func (r *Registry) Write(w io.Writer) error {
-	r.mu.RLock()
-	cs := make([]*collector, 0, len(r.collectors))
-	for _, c := range r.collectors {
-		cs = append(cs, c)
-	}
-	r.mu.RUnlock()
-	// Collected first, so the overflow counts below include this Write's.
-	collected := r.collect(cs)
-	r.mu.RLock()
-	counters := make([]sample, 0, len(r.counters)+1)
-	gauges := make([]sample, 0, len(r.gauges)+len(r.gaugeFns))
-	hists := make([]sample, 0, len(r.histograms))
-	help := make(map[string]string, len(r.families)+1)
-	for k, c := range r.counters {
-		counters = append(counters, sample{key: k, c: c})
-	}
-	for k, g := range r.gauges {
-		gauges = append(gauges, sample{key: k, g: g})
-	}
-	for k, fn := range r.gaugeFns {
-		gauges = append(gauges, sample{key: k, fn: fn})
-	}
-	for k, h := range r.histograms {
-		hists = append(hists, sample{key: k, h: h})
-	}
-	gauges = append(gauges, collected...)
-	var overflow []sample
-	for name, f := range r.families {
-		help[name] = f.help
-		if n := f.folded.Load(); n > 0 {
-			c := &Counter{}
-			c.Add(n)
-			overflow = append(overflow, sample{key: series(OverflowMetric, Labels("metric", name)), c: c})
-		}
-	}
-	r.mu.RUnlock()
-	if len(overflow) > 0 {
-		help[OverflowMetric] = "Series lookups folded into a family's overflow series by its cap."
-		counters = append(counters, overflow...)
-	}
-	byKey := func(s []sample) {
-		slices.SortFunc(s, func(a, b sample) int { return strings.Compare(a.key, b.key) })
-	}
-	byKey(counters)
-	byKey(gauges)
-	byKey(hists)
-
+	g := r.gather()
 	var b strings.Builder
 	typed := map[string]bool{}
 	header := func(name, typ string) {
@@ -569,26 +523,19 @@ func (r *Registry) Write(w io.Writer) error {
 			return
 		}
 		typed[name] = true
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", name, escapeHelp(help[name]), name, typ)
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", name, escapeHelp(g.help[name]), name, typ)
 	}
-	for _, s := range counters {
+	for _, s := range g.counters {
 		name, _ := splitSeries(s.key)
 		header(name, "counter")
 		fmt.Fprintf(&b, "%s %d\n", s.key, s.c.Value())
 	}
-	for _, s := range gauges {
+	for _, s := range g.gauges {
 		name, _ := splitSeries(s.key)
 		header(name, "gauge")
-		v := s.v
-		switch {
-		case s.fn != nil:
-			v = s.fn()
-		case !s.fixed:
-			v = s.g.Value()
-		}
-		fmt.Fprintf(&b, "%s %s\n", s.key, formatFloat(v))
+		fmt.Fprintf(&b, "%s %s\n", s.key, formatFloat(s.gaugeValue()))
 	}
-	for _, s := range hists {
+	for _, s := range g.hists {
 		name, labels := splitSeries(s.key)
 		header(name, "histogram")
 		h := s.h
@@ -610,6 +557,171 @@ func (r *Registry) Write(w io.Writer) error {
 	return err
 }
 
+// gathered is every series of one Write or Snapshot, each kind sorted by
+// series key, and the help text of every family.
+type gathered struct {
+	counters, gauges, hists []sample
+	help                    map[string]string
+}
+
+// gather runs the collectors and lists every series.
+func (r *Registry) gather() gathered {
+	r.mu.RLock()
+	cs := make([]*collector, 0, len(r.collectors))
+	for _, c := range r.collectors {
+		cs = append(cs, c)
+	}
+	r.mu.RUnlock()
+	// Collected first, so the overflow counts below include this Write's.
+	collected := r.collect(cs)
+	r.mu.RLock()
+	g := gathered{
+		counters: make([]sample, 0, len(r.counters)+1),
+		gauges:   make([]sample, 0, len(r.gauges)+len(r.gaugeFns)),
+		hists:    make([]sample, 0, len(r.histograms)),
+		help:     make(map[string]string, len(r.families)+1),
+	}
+	for k, c := range r.counters {
+		g.counters = append(g.counters, sample{key: k, c: c})
+	}
+	for k, gg := range r.gauges {
+		g.gauges = append(g.gauges, sample{key: k, g: gg})
+	}
+	for k, fn := range r.gaugeFns {
+		g.gauges = append(g.gauges, sample{key: k, fn: fn})
+	}
+	for k, h := range r.histograms {
+		g.hists = append(g.hists, sample{key: k, h: h})
+	}
+	g.gauges = append(g.gauges, collected...)
+	var overflow []sample
+	for name, f := range r.families {
+		g.help[name] = f.help
+		if n := f.folded.Load(); n > 0 {
+			c := &Counter{}
+			c.Add(n)
+			overflow = append(overflow, sample{key: series(OverflowMetric, Labels("metric", name)), c: c})
+		}
+	}
+	r.mu.RUnlock()
+	if len(overflow) > 0 {
+		g.help[OverflowMetric] = "Series lookups folded into a family's overflow series by its cap."
+		g.counters = append(g.counters, overflow...)
+	}
+	byKey := func(s []sample) {
+		slices.SortFunc(s, func(a, b sample) int { return strings.Compare(a.key, b.key) })
+	}
+	byKey(g.counters)
+	byKey(g.gauges)
+	byKey(g.hists)
+	return g
+}
+
+// Type is a metric family's type in a Snapshot.
+type Type uint8
+
+// The types.
+const (
+	TypeCounter Type = iota + 1
+	TypeGauge
+	TypeHistogram
+)
+
+// Label is one label of a series in a Snapshot, unescaped.
+type Label struct{ Name, Value string }
+
+// Family is one metric family in a Snapshot.
+type Family struct {
+	Name, Help string
+	Type       Type
+	// Bounds are a histogram's bucket upper bounds in seconds, without
+	// the +Inf bucket.
+	Bounds []float64
+	Series []Series
+}
+
+// Series is the value of one series in a Snapshot.
+type Series struct {
+	Labels []Label
+	// Count is a counter's value, or a histogram's observation count.
+	Count uint64
+	// Value is a gauge's value, or the sum of a histogram's observations
+	// in seconds.
+	Value float64
+	// Buckets are a histogram's per-bucket counts, not cumulative:
+	// len(Bounds)+1 of them, the last for observations above every bound.
+	// Their sum can trail Count by observations made while the snapshot
+	// was read.
+	Buckets []uint64
+}
+
+// Snapshot returns every family with the values of its series: counters,
+// then gauges, then histograms, each in series order, as Write renders
+// them. It is what an exporter that does not speak the exposition format
+// reads.
+func (r *Registry) Snapshot() []Family {
+	g := r.gather()
+	var out []Family
+	// Series keys sort a family's unlabelled series apart from its
+	// labelled ones when another name sits between them ("a", "a_b",
+	// "a{x}"), so families are found by name, not by position.
+	index := map[string]int{}
+	add := func(key string, t Type, bounds []float64, s Series) {
+		name, labels := splitSeries(key)
+		s.Labels = parseLabels(labels)
+		if i, ok := index[name]; ok {
+			out[i].Series = append(out[i].Series, s)
+			return
+		}
+		index[name] = len(out)
+		out = append(out, Family{Name: name, Help: g.help[name], Type: t, Bounds: bounds, Series: []Series{s}})
+	}
+	for _, s := range g.counters {
+		add(s.key, TypeCounter, nil, Series{Count: s.c.Value()})
+	}
+	for _, s := range g.gauges {
+		add(s.key, TypeGauge, nil, Series{Value: s.gaugeValue()})
+	}
+	for _, s := range g.hists {
+		h := s.h
+		b := make([]uint64, len(h.counts))
+		for i := range h.counts {
+			b[i] = h.counts[i].Load()
+		}
+		add(s.key, TypeHistogram, h.bounds, Series{Count: h.total.Load(), Value: float64(h.sumNs.Load()) / 1e9, Buckets: b})
+	}
+	return out
+}
+
+// parseLabels splits a label set checked by checkLabels into its labels,
+// unescaping the values.
+func parseLabels(s string) []Label {
+	if s == "" {
+		return nil
+	}
+	var out []Label
+	for len(s) > 0 {
+		eq := strings.IndexByte(s, '=')
+		name := s[:eq]
+		s = s[eq+2:] // past ="
+		var v strings.Builder
+		i := 0
+		for ; s[i] != '"'; i++ {
+			if s[i] == '\\' {
+				i++
+				if s[i] == 'n' {
+					v.WriteByte('\n')
+					continue
+				}
+			}
+			v.WriteByte(s[i])
+		}
+		out = append(out, Label{Name: name, Value: v.String()})
+		s = strings.TrimPrefix(s[i+1:], ",")
+	}
+	return out
+}
+
 // sample is one series of a Write.
 type sample struct {
 	key   string
@@ -619,6 +731,18 @@ type sample struct {
 	h     *Histogram
 	v     float64 // a collected value, when fixed
 	fixed bool
+}
+
+// gaugeValue reads a gauge sample: a function's result, a collected value
+// or the gauge's own.
+func (s sample) gaugeValue() float64 {
+	switch {
+	case s.fn != nil:
+		return s.fn()
+	case s.fixed:
+		return s.v
+	}
+	return s.g.Value()
 }
 
 func braces(labels string) string {

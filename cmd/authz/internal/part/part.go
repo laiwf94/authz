@@ -33,6 +33,10 @@ type Host struct {
 	// of the process (see Engines). Nil means there is none: the
 	// subcommand runs alone, or the process has no serve part.
 	Engines *Engines
+	// ProcessTelemetry is the process's telemetry under "authz run", started once
+	// for every part; nil lets a subcommand running alone start its own
+	// (see Host.Telemetry).
+	ProcessTelemetry *Telemetry
 }
 
 // Binder returns Bind, or httpserver.Bind when it is not set.

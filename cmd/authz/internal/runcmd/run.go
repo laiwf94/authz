@@ -186,8 +186,14 @@ var starters = map[string]starter{
 func run(ctx context.Context, parts []string, opts httpserver.Options, getenv func(string) string, path string,
 	logOut io.Writer, hup <-chan os.Signal, ready func(*httpserver.Shared)) error {
 	log := logging.NewLogger(logOut, logging.Options{Subcommand: "run"})
-	shared := httpserver.NewShared(opts, len(parts))
 	reg := metrics.New()
+	tel, err := part.StartTelemetry(getenv, reg, log)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	defer tel.Stop()
+	opts.Tracer = tel.Tracer()
+	shared := httpserver.NewShared(opts, len(parts))
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -218,7 +224,7 @@ func run(ctx context.Context, parts []string, opts httpserver.Options, getenv fu
 		engines = part.NewEngines()
 	}
 	for i, p := range parts {
-		h := part.Host{Name: p, Bind: shared.Part(i), Metrics: reg, Keys: keyFiles, Engines: engines}
+		h := part.Host{Name: p, Bind: shared.Part(i), Metrics: reg, Keys: keyFiles, Engines: engines, ProcessTelemetry: tel}
 		wg.Go(func() {
 			errs[i] = starters[p](pctx, h, getenv, path, logOut, hups[p])
 			if p == "serve" {

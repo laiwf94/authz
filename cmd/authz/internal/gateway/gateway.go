@@ -566,6 +566,13 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		defer auditLog.Close()
 	}
 
+	reg := h.Registry()
+	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
+	if err != nil {
+		return err
+	}
+	defer stopTelemetry()
+	st.http.Tracer = tracer
 	first := true
 	srv, err := server.New(server.Options{
 		Load: func() (*config.Config, error) {
@@ -575,7 +582,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			}
 			return load()
 		},
-		Sessions: sessions, Keys: cookies, Upstream: upstream, ClientKeys: clientKeys, Logger: log, Metrics: h.Registry(),
+		Sessions: sessions, Keys: cookies, Upstream: upstream, ClientKeys: clientKeys, Logger: log, Metrics: reg,
 		AdminToken: st.adminToken, TrustedProxies: st.trusted, LoginRate: st.loginRate, Now: now,
 		Audit: auditLog, Engine: h.Engine,
 	})
