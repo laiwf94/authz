@@ -1,5 +1,6 @@
 // Package session keeps server-side sessions: in memory, optionally backed by
-// an append-only log so sessions and revocations survive restarts.
+// an append-only log or a storage.MVCC (see storage.go) so sessions and
+// revocations survive restarts.
 //
 // The browser holds only a random 256-bit secret (inside a sealed cookie).
 // The store keys sessions by a hash of that secret, so neither the log file
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/policy"
+	"github.com/laiwf94/authz/internal/platform/storage"
 )
 
 // Defaults and limits.
@@ -222,7 +224,11 @@ var ErrTooLarge = errors.New("session: sealed refresh token too large")
 // Options configures a Store.
 type Options struct {
 	// Path of the append-only log; empty keeps sessions in memory only.
-	Path            string
+	Path string
+	// Storage, when set, keeps the sessions in its sessions key space
+	// instead of a log; Path must then be empty. The store must be the
+	// only writer of that key space, and Close does not close Storage.
+	Storage         storage.MVCC
 	IdleTimeout     time.Duration
 	AbsoluteTimeout time.Duration
 	MaxSessions     int
@@ -240,12 +246,21 @@ type Store struct {
 	// bySID indexes sessions by provider and provider session handle, for
 	// back-channel logout.
 	bySID map[string]map[string]bool
-	log   *logFile // nil when in memory only
+	log   *logFile // nil when in memory only or on storage
+
+	kv    storage.MVCC // nil unless on storage
+	ownKV bool         // kv was opened for this store, which closes it
+	// dead holds the sessions dropped from memory (revoked or expired)
+	// whose keys may still be in kv; the next commit deletes them.
+	dead map[string]struct{}
 }
 
-// Open loads the log at opts.Path (if any), drops expired sessions and
-// compacts the log.
+// Open loads the log at opts.Path or the sessions in opts.Storage (if
+// either), drops expired sessions and compacts the log or deletes their keys.
 func Open(opts Options) (*Store, error) {
+	if opts.Storage != nil && opts.Path != "" {
+		return nil, ErrStorageAndPath
+	}
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = DefaultIdleTimeout
 	}
@@ -263,6 +278,23 @@ func Open(opts Options) (*Store, error) {
 	}
 	s := &Store{opts: opts, byID: map[string]*Session{}, bySubject: map[string]map[string]bool{},
 		bySID: map[string]map[string]bool{}}
+	kv, own := opts.Storage, false
+	if kv == nil && testStorage != nil {
+		m, err := testStorage(opts.Path)
+		if err != nil {
+			return nil, err
+		}
+		kv, own = m, true
+	}
+	if kv != nil {
+		if err := s.openStorage(kv, own); err != nil {
+			if own {
+				kv.Close()
+			}
+			return nil, err
+		}
+		return s, nil
+	}
 	if opts.Path == "" {
 		return s, nil
 	}
@@ -298,10 +330,14 @@ func (s *Store) SetTimeouts(idle, absolute time.Duration) {
 	}
 }
 
-// Close releases the log file.
+// Close releases the log file. It does not close Options.Storage.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ownKV {
+		s.ownKV = false
+		return s.kv.Close()
+	}
 	if s.log == nil {
 		return nil
 	}
@@ -338,6 +374,9 @@ func (s *Store) index(sess *Session) {
 
 func (s *Store) unindex(sess *Session) {
 	delete(s.byID, sess.ID)
+	if s.dead != nil {
+		s.dead[sess.ID] = struct{}{}
+	}
 	k := subjectKey(sess.Identity.Provider, sess.Identity.Subject)
 	delete(s.bySubject[k], sess.ID)
 	if len(s.bySubject[k]) == 0 {
@@ -458,6 +497,7 @@ func (s *Store) CreateWith(id policy.Identity, e Extra) (string, *Session, error
 	}
 	for _, e := range evict {
 		s.unindex(e)
+		delete(s.dead, e.ID) // the commit deleted it
 	}
 	s.index(sess)
 	cp := sess.copy()
@@ -731,11 +771,15 @@ func (s *Store) Len() int {
 }
 
 // Sweep drops expired sessions from memory and compacts the log when it
-// holds mostly dead records. Call it periodically.
+// holds mostly dead records, or deletes their keys from Options.Storage.
+// Call it periodically.
 func (s *Store) Sweep() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweepLocked(s.opts.Now())
+	if s.kv != nil {
+		return s.commitLocked(nil)
+	}
 	if s.log != nil && s.log.records() > 2*len(s.byID)+compactSlack {
 		return s.log.compact(s.snapshot())
 	}
@@ -750,7 +794,13 @@ func (s *Store) sweepLocked(now time.Time) {
 	}
 }
 
+// append makes recs part of the log, or commits them to the storage; with
+// sync the log fsyncs them before returning (a storage commit is always as
+// durable as the MVCC makes it).
 func (s *Store) append(sync bool, recs ...record) error {
+	if s.kv != nil {
+		return s.commitLocked(recs)
+	}
 	if s.log == nil {
 		return nil
 	}

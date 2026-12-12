@@ -299,6 +299,46 @@ damage or inject faults into the wal stream are listed with the reason
 values and keys, and run pins concurrently over a disk store that flushes
 and compacts underneath.
 
+### Sign-in sessions on a storage.MVCC
+
+The authn track's sessions can live there too: `session.Options.Storage`
+keeps them in the sessions key space of a `storage.MVCC` instead of the
+session log (`Path` must then be empty). The store still holds every live
+session in memory, with its indexes by subject and by the provider's
+`sid`; the MVCC is what a restart reads back. The layout is part of the
+on-disk format:
+
+| Key space | Tuple | Value |
+| --- | --- | --- |
+| sessions | `session`, session ID | the session as JSON, exactly the `create` record a compaction of the session log writes for it, without the log's checksum framing |
+
+The ID is the public handle, a hash of the cookie secret, so the store
+never holds a value that could be replayed as a cookie. Every change is
+one commit that puts or deletes the keys it touches: a login puts its
+session and deletes the sessions it evicts; a touch (at most one a minute
+per session, as with the log) and a confirmation by the identity provider
+put the session again with its new last-seen time, refresh token or
+confirmation time; a revocation deletes it. Sessions that expire or are
+revoked leave memory at once and their keys are deleted by the next
+commit, or by `Sweep`; a failed commit writes nothing and keeps those
+deletes for the next one, so a revocation that could not be stored still
+ends the session at once, as with the log, and reaches the store with the
+next commit. A rotated refresh token whose commit failed stays in memory
+for this process. Opening drops sessions that expired while the store was
+closed and deletes their keys without failing to open if that delete
+fails, and refuses a value that does not decode strictly, fails the log's
+record checks, is larger than a log record may be or does not match its
+key. The store does not compact or close the MVCC.
+
+The package's existing tests run again, unchanged, in a child process
+(`TestOnStorage`) whose `Open` keeps sessions in a `memstore`, one per path
+so a restart finds what was written; the 13 tests that read, cut, damage
+or inject faults into the log are listed with the reason. The storage
+tests restart on a `diskstore` shared with another key space and compare
+every field a session carries, fail commits on demand, damage values and
+keys, and run random and concurrent logins, uses, confirmations and
+revocations over a disk store that flushes and compacts underneath.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,
