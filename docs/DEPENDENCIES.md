@@ -6,9 +6,11 @@ it is for, why the standard library is not enough, where it is confined and
 when, if ever, it goes away. A change that adds a requirement without a
 section in this file does not pass review.
 
-The module targets Go 1.27.4 (`go` directive in `go.mod`), the same version
-grantd, wicket and toolgate each used before the merge, so the toolchain did
-not move with the tree.
+The module targets Go 1.27.5 (`go` directive in `go.mod`). The merge kept
+Go 1.27.4, the version grantd, wicket and toolgate each used before it, so
+the toolchain did not move with the tree; the patch release came in week 6
+for GO-2026-7052, a standard library fix that govulncheck reports as
+reachable through net/http (#276).
 
 ## Direct requirements
 
