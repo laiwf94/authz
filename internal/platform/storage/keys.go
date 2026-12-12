@@ -13,6 +13,9 @@ type Space byte
 const (
 	// SpaceMeta holds a store's own records (format version, settings).
 	SpaceMeta Space = 0x01
+	// SpaceTenants holds the tenant and organization registry
+	// (internal/platform/tenant).
+	SpaceTenants Space = 0x02
 
 	// SpaceRelationships holds authz relationships.
 	SpaceRelationships Space = 0x10
@@ -34,6 +37,7 @@ const (
 
 var spaceNames = map[Space]string{
 	SpaceMeta:          "meta",
+	SpaceTenants:       "tenants",
 	SpaceRelationships: "relationships",
 	SpaceSchemas:       "schemas",
 	SpaceSessions:      "sessions",

@@ -202,7 +202,7 @@ func TestSpaceKeys(t *testing.T) {
 		t.Fatal("a range holds a key it should not")
 	}
 	// Each space's range is disjoint from the others and they are in order.
-	spaces := []storage.Space{storage.SpaceMeta, storage.SpaceRelationships, storage.SpaceSchemas, storage.SpaceSessions,
+	spaces := []storage.Space{storage.SpaceMeta, storage.SpaceTenants, storage.SpaceRelationships, storage.SpaceSchemas, storage.SpaceSessions,
 		storage.SpaceDirectory, storage.SpaceApprovals, storage.SpacePins, storage.SpaceAudit}
 	for i := 1; i < len(spaces); i++ {
 		if bytes.Compare(spaces[i-1].Range().End, spaces[i].Range().Start) > 0 {

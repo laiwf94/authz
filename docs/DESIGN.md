@@ -2906,6 +2906,67 @@ on that directory and reads the caveat and stored context back from the
 recovered log, with the expired link gone. The test needs bash, curl and
 python3, as the script does, and runs in the CI Test step.
 
+## Tenants and organizations (internal/platform/tenant)
+
+A tenant is a whole deployment inside one process: its own providers,
+apps, users, sessions, relationships, MCP policies and audit records. An
+organization is a group of members inside a tenant (a customer of a B2B
+app, a department) with rows of its own. `tenant.Scope` names one of
+them, written `acme` or `acme/eng`; IDs are DNS labels (lowercase letters,
+digits and inner hyphens, at most 63), so a tenant can be resolved from a
+host name. Single-tenant configurations live in the tenant `default`.
+
+`tenant.Store` keeps the registry and hands out scoped transactions over a
+`storage.MVCC`. The layout is part of the on-disk format:
+
+| Key | Value |
+| --- | --- |
+| `SpaceTenants` `t` tenant | the tenant as JSON: ID, display name, disabled, created |
+| `SpaceTenants` `o` tenant org | the organization as JSON |
+| `<space>` tenant org parts... | a track's row; a whole tenant's rows have the empty organization |
+
+Isolation is a property of the API, not a filter applied afterwards.
+`View(scope, fn)` and `Update(scope, fn)` give `fn` a `Tx` bound to one
+scope, and a `Tx` only takes a key space and a tuple of strings. It puts
+the space byte, then the tenant and the organization, tuple encoded, in
+front of every key, so a part holding `0x00 0x01`, another tenant's ID or
+an encoded prefix is escaped and stays inside the scope; it never accepts
+or returns a raw key; a scan decodes only the parts after the scope and
+refuses a key outside it. A store scopes only the spaces it is given, so
+code that keeps its own layout in another space shares the MVCC without
+meeting it, and the registry space and `SpaceMeta` cannot be given.
+
+A transaction reads one revision with its own writes merged in (Get and
+Scan both). `Update` commits the writes in one batch with conditions: the
+tenant's record, and the organization's for an organization scope, are
+still the versions read (so a tenant disabled or deleted meanwhile refuses
+the commit), and every row read with `Get` is unchanged. A conflict runs
+`fn` again on a fresh transaction, up to `Options.Retries` (8 by default).
+Scans are snapshot reads and are not checked again; read-modify-write
+code reads what it depends on with `Get`.
+
+Disabling a tenant or an organization refuses new transactions on it.
+`DeleteTenant` and `DeleteOrg` disable first and then delete the record
+and every row under the scope in the store's spaces, read at one snapshot
+and committed on condition that the record is still the disabled version.
+A transaction that read the enabled record conflicts with the disable; one
+that reads the disabled record never starts; so no row of the scope can
+appear between the snapshot and the delete. `TestDeleteWhileWriting`
+deletes tenants and organizations under concurrent writers to them and to
+their neighbours and checks that nothing of the victim survives and every
+neighbour keeps its rows.
+
+`TestIsolation` runs 2,000 random writes and deletes over 20 scopes whose
+IDs are prefixes of each other and organizations named like tenants, with
+parts drawn from the encoding's own bytes, on a `memstore` and a
+`diskstore` with 4 KiB memtables, and compares every scope's rows with a
+model kept per scope; then it checks that every key in the store sits
+under a registered scope and holds a value that scope wrote. On a 4-vCPU
+container a View with one Get costs 1.6 us and 15 allocations, and an
+Update with one Put 2.7 us, most of it decoding the tenant's record on
+every transaction; the week's 10,000-tenant benchmark holds tenant routing
+under 1 us.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,
