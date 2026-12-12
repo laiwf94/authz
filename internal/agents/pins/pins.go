@@ -8,7 +8,8 @@
 // definition, it is quarantined: hidden from agents and refused, until an
 // administrator approves the new definition by its exact hash. Pins are persisted in a
 // wal stream, one fsynced record per change and compacted into a snapshot
-// as it grows, so a restart does not reset trust.
+// as it grows, so a restart does not reset trust; or, from OpenStorage, in
+// a storage.MVCC, one key per pin (see storage.go).
 package pins
 
 import (
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
 )
 
@@ -96,6 +98,12 @@ type Store struct {
 	// resync is set after a write failed: the file may lack state the
 	// store holds in memory, so the next write rewrites it whole.
 	resync bool
+
+	kv    storage.MVCC // nil unless made by OpenStorage
+	ownKV bool         // kv was opened for this store, which closes it
+	// unsaved holds the pins whose last commit failed; the next commit
+	// writes them as memory holds them.
+	unsaved map[key]struct{}
 }
 
 type key struct {
@@ -137,6 +145,13 @@ func valid(p Pin) error {
 func Open(path string, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
+	}
+	if testStorage != nil {
+		m, err := testStorage(path)
+		if err != nil {
+			return nil, err
+		}
+		return openStorage(m, now, true)
 	}
 	s := &Store{pins: map[key]*Pin{}, path: path, now: now}
 	if path == "" {
@@ -273,6 +288,12 @@ func isHex(c byte) bool { return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' }
 
 // Close closes the pin log. A memory-only store has nothing to close.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ownKV {
+		s.ownKV = false
+		return s.kv.Close()
+	}
 	if s.log == nil {
 		return nil
 	}
@@ -447,6 +468,9 @@ func less(a, b *Pin) bool {
 // file at the store's path is no longer the one the log appends to (removed
 // or replaced while the gateway ran, where appends would be lost).
 func (s *Store) writeLocked(p *Pin) error {
+	if s.kv != nil {
+		return s.commitLocked(p)
+	}
 	if s.log == nil {
 		return nil
 	}

@@ -9,7 +9,9 @@
 // A store made by New keeps everything in memory. One made by Open also
 // keeps it in a wal stream, so pending requests, decisions and unused grants
 // survive a restart, and a grant used up before a crash stays used up: the
-// record of its use is fsynced before Consume lets the call run.
+// record of its use is fsynced before Consume lets the call run. One made by
+// OpenStorage keeps the same state in a storage.MVCC instead, in the
+// approvals key space (see storage.go).
 //
 // A request can need more than one approval (Binding.Required): it stays
 // pending until that many distinct administrators have approved it, and a
@@ -33,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
 )
 
@@ -191,6 +194,12 @@ type Store struct {
 	// resync is set after a failed write: the log may disagree with
 	// memory, so the next write replaces it with a snapshot.
 	resync bool
+
+	kv    storage.MVCC // nil unless made by OpenStorage
+	ownKV bool         // kv was opened for this store, which closes it
+	// dead holds the requests removed from memory (used, expired or
+	// replaced) whose keys are still in kv; the next commit deletes them.
+	dead map[string]struct{}
 }
 
 // record is one change in the approval log: a request as it now stands
@@ -249,6 +258,18 @@ const compactAfter = 256
 // New returns an empty store that keeps nothing on disk, filling in
 // defaults for zero limits.
 func New(cfg Config) *Store {
+	s := withDefaults(cfg)
+	if testStorage != nil {
+		// A fresh memory store cannot fail to open or to load.
+		m, _ := testStorage("")
+		s.kv, s.ownKV, s.dead = m, true, map[string]struct{}{}
+	}
+	return s
+}
+
+// withDefaults is an empty memory-only store with cfg's zero limits filled
+// in.
+func withDefaults(cfg Config) *Store {
 	if cfg.PendingTTL <= 0 {
 		cfg.PendingTTL = 10 * time.Minute
 	}
@@ -287,7 +308,16 @@ func New(cfg Config) *Store {
 // at the next compaction. A snapshot that cannot be written does not stop
 // the store from opening: the old log still holds its state, and the next
 // write tries the snapshot again.
-func Open(path string, cfg Config) (*Store, error) { return open(path, cfg, nil) }
+func Open(path string, cfg Config) (*Store, error) {
+	if testStorage != nil {
+		m, err := testStorage(path)
+		if err != nil {
+			return nil, err
+		}
+		return openStorage(m, cfg, true)
+	}
+	return open(path, cfg, nil)
+}
 
 // syncDir fsyncs a directory; a variable for fault injection in tests.
 var syncDir = func(dir string) error {
@@ -347,6 +377,12 @@ func (s *Store) replay(r record) error {
 
 // Close closes the approval log. A memory-only store has nothing to close.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ownKV {
+		s.ownKV = false
+		return s.kv.Close()
+	}
 	if s.log == nil {
 		return nil
 	}
@@ -356,6 +392,9 @@ func (s *Store) Close() error {
 // writeLocked makes r part of the log, fsynced when durable is set. It
 // writes a snapshot instead when an earlier write failed.
 func (s *Store) writeLocked(r record, durable bool) error {
+	if s.kv != nil {
+		return s.commitLocked(r)
+	}
 	if s.log == nil {
 		return nil
 	}
@@ -413,6 +452,9 @@ func (s *Store) removeLocked(e *entry) {
 	delete(s.byID, e.ID)
 	if s.byBinding[e.key] == e {
 		delete(s.byBinding, e.key)
+	}
+	if s.dead != nil {
+		s.dead[e.ID] = struct{}{}
 	}
 }
 
@@ -474,6 +516,7 @@ func (s *Store) Begin(b Binding) (Request, Outcome, error) {
 	q := e.Request
 	if err := s.writeLocked(record{Op: opPut, Request: &q}, false); err != nil {
 		s.removeLocked(e)
+		delete(s.dead, e.ID) // it never reached the store
 		return Request{}, 0, err
 	}
 	return e.Request, OutcomeOpened, nil

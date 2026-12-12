@@ -258,6 +258,47 @@ container, reading one object's 10 subjects out of 100,000 relationships
 takes 2.6 µs from the index, 4.3 µs from a `memstore` and 4.3 µs from a
 compacted `diskstore`.
 
+### Approvals and pins on a storage.MVCC
+
+The agents track's approvals and pins can live in the same kind of store:
+`approval.OpenStorage` and `pins.OpenStorage` keep them in a
+`storage.MVCC`, in their own key spaces, instead of a wal stream. Both
+keep their working set in memory as before (approvals are bounded by
+`MaxOpen`, pins by the tools and prompts upstreams serve); the MVCC is
+what a restart reads back. The layout is part of the on-disk format:
+
+| Key space | Tuple | Value |
+| --- | --- | --- |
+| approvals | `request`, request ID | the request as JSON, exactly the request of a `put` record in the approval log |
+| pins | kind (empty for a tool), name | the pin as compact JSON without HTML escaping, exactly a pin log record, so a definition is stored as the bytes its hash covers |
+
+Each change is one commit, as durable as the MVCC makes it (a disk store
+fsyncs every commit unless told otherwise), so opening a request is now
+as durable as deciding it. Approvals: a request that is used, lapses or
+is replaced leaves memory at once and its key is deleted by the next
+commit, together with that commit's own put; a failed commit writes
+nothing and leaves those deletes for the next one, so a grant whose use
+could not be saved is used up in memory, never runs, and is deleted from
+the store when the store can be written again. Opening loads the key
+space, drops requests that expired while the store was closed and deletes
+their keys, without failing to open if that delete fails. Two live
+requests for one binding, which only another writer could leave, load as
+the newer one. Pins: a pin whose change memory keeps after a failed
+commit (a quarantine) is written again by the next commit, as the pin
+log's resync does, and a new pin whose first write failed is forgotten.
+Either store refuses a key space whose value does not decode strictly,
+fails its record's checks or does not match its key. Neither compacts the
+MVCC, since other key spaces may share it: its owner does.
+
+Each package's existing tests run again, unchanged, in a child process
+(`TestOnStorage`) whose `New` and `Open` keep everything in a `memstore`,
+one per path so a restart finds what was written. Tests that read, cut,
+damage or inject faults into the wal stream are listed with the reason
+(7 of approval's, 14 of pins'); the storage tests restart on a
+`diskstore` with other key spaces present, fail commits on demand, damage
+values and keys, and run pins concurrently over a disk store that flushes
+and compacts underneath.
+
 ### Commit times and expiring relationships
 
 Every revision has a **commit time**: the store's clock when it committed,
