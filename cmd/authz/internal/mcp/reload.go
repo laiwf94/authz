@@ -154,8 +154,8 @@ func toolgateVars(getenv func(string) string) []string {
 }
 
 // reloader applies a changed mcp section to the running gateway: the
-// agents, token settings and limits of the agents config and the signing
-// keys through gateway.SetAgents, the policy through its store, and the
+// agents, upstreams, token settings and limits of the agents config and
+// the signing keys through gateway.Apply, the policy through its store, and the
 // log level, all at once. The members that cannot change while the gateway
 // runs are logged as applying on restart.
 type reloader struct {
@@ -209,10 +209,14 @@ func (r *reloader) reload(_, cur *pcfg.Config, warnings pcfg.Problems) {
 	// With a keys_file the signing keys only seeded its agent ring, which
 	// rotates on its own.
 	keysChanged := r.fileRing == nil && !sameKeys(r.applied, cfg)
-	if agentsChanged || issuersChanged || keysChanged {
+	// An upstream's resolved credential and environment count: a rotated
+	// secret file replaces its connection.
+	upstreamsChanged := !reflect.DeepEqual(r.appliedAgents.Upstreams, s.agents.Upstreams)
+	if agentsChanged || issuersChanged || keysChanged || upstreamsChanged {
 		pd, err := r.authenticator(s.agents, cfg, s.cas)
+		var ch gateway.Change
 		if err == nil {
-			err = r.gw.SetAgents(s.agents, pd.auth)
+			ch, err = r.gw.Apply(s.agents, pd.auth)
 		}
 		if err != nil {
 			r.log.Error("configuration change refused; keeping the running agents", "error", err.Error())
@@ -226,6 +230,10 @@ func (r *reloader) reload(_, cur *pcfg.Config, warnings pcfg.Problems) {
 			}
 			if keysChanged {
 				applied = append(applied, "signing_keys")
+			}
+			if upstreamsChanged {
+				applied = append(applied, "config.upstreams")
+				r.log.Info("upstreams reloaded", "added", ch.UpstreamsAdded, "removed", ch.UpstreamsRemoved, "changed", ch.UpstreamsChanged)
 			}
 			r.appliedAgents, r.appliedIssuers = s.agents, s.Issuers
 			r.applied.keys, r.applied.activeKey = cfg.keys, cfg.activeKey
@@ -321,7 +329,6 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	add(a.addr != b.addr, "addr")
 	add(a.adminAddr != b.adminAddr, "admin_addr")
 	add(a.adminToken != b.adminToken, "admin_token")
-	add(!reflect.DeepEqual(ga.Upstreams, gb.Upstreams), "config.upstreams")
 	add(!reflect.DeepEqual(ga.Approvals, gb.Approvals), "config.approvals")
 	add(a.policyPath != b.policyPath, "policy")
 	add(a.auditPath != b.auditPath, "audit_log")

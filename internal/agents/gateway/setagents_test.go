@@ -77,8 +77,8 @@ func TestSetAgents(t *testing.T) {
 		t.Fatalf("new default agent limit: %s", r.raw)
 	}
 	// The upstreams are those the gateway was built with.
-	if len(e.gw.ups) != 1 || e.gw.ups["fake"] == nil {
-		t.Fatalf("upstreams changed: %v", e.gw.upNames)
+	if len(e.gw.upstreams().names) != 1 || e.gw.upstreams().get("fake") == nil {
+		t.Fatalf("upstreams changed: %v", e.gw.upstreams().names)
 	}
 }
 

@@ -276,24 +276,25 @@ func TestServeFileStartsAndReloads(t *testing.T) {
 		t.Fatal("agents lost after a refused change")
 	}
 
-	// Upstreams apply on restart, as do the listeners; carol goes at once.
-	// SIGHUP reads the files without waiting for the next poll.
+	// The upstream's new timeout applies at once on a new connection, as
+	// carol's removal does; the listeners apply on restart. SIGHUP reads
+	// the files without waiting for the next poll.
 	f.write(t, f.agents, f.agentsDoc(t, false, 9000))
 	f.writeDoc(t, map[string]any{"admin_addr": "127.0.0.1:1", "log_level": "debug"})
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
 	within(t, "restart-only members logged", func() bool {
-		return strings.Contains(r.logs.String(), `"msg":"configuration changes apply when authz mcp restarts","members":["admin_addr","config.upstreams"]`)
+		return strings.Contains(r.logs.String(), `"msg":"configuration changes apply when authz mcp restarts","members":["admin_addr"]`)
 	})
-	if !strings.Contains(r.logs.String(), `"applied":["config","log_level"],"on_restart":["admin_addr","config.upstreams"]`) {
+	if !strings.Contains(r.logs.String(), `"applied":["config","config.upstreams","log_level"],"on_restart":["admin_addr"]`) {
 		t.Fatalf("reload log: %s", r.logs.String())
 	}
 	if readFile(t, r, carolKey)["error"] == nil {
 		t.Fatal("carol still authenticates after she was removed")
 	}
 	if !ok(readFile(t, r, agentKey)) {
-		t.Fatal("call after restart-only change")
+		t.Fatal("call after the upstream was replaced")
 	}
 
 	// A file without the mcp section is refused.
@@ -528,7 +529,7 @@ func TestRestartOnly(t *testing.T) {
 	gb := *s.agents
 	gb.Approvals.WaitSeconds++
 	gb.Upstreams = nil
-	want := []string{"addr", "admin_addr", "admin_token", "config.upstreams", "config.approvals", "policy", "audit_log",
+	want := []string{"addr", "admin_addr", "admin_token", "config.approvals", "policy", "audit_log",
 		"audit_key", "state_dir", "allowed_origins", "policy_poll", "drain"}
 	if got := restartOnly(a, b, s.agents, &gb); !reflect.DeepEqual(got, want) {
 		t.Fatalf("restart-only:\n got %v\nwant %v", got, want)

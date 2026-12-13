@@ -873,7 +873,7 @@ func TestRefreshAndStaleList(t *testing.T) {
 	}
 	// If the upstream goes away, the last good list is still used for checks.
 	e.fake.SetRugPull(false)
-	e.gw.ups["fake"].client = mcp.NewClient(mcp.ClientConfig{URL: "http://127.0.0.1:1/mcp"})
+	e.gw.upstreams().get("fake").client = mcp.NewClient(mcp.ClientConfig{URL: "http://127.0.0.1:1/mcp"})
 	e.clk.add(time.Minute)
 	if names := toolNames(e.rpc(aliceKey, "tools/list", nil, nil)); len(names) != 4 {
 		t.Fatalf("stale list not served: %v", names)

@@ -159,19 +159,17 @@ func (g *Gateway) buildResources(up string, defs []mcp.ResourceInfo) ([]mcp.Reso
 
 // allResources lists every upstream's resources in parallel; an upstream
 // that cannot list them has none for now.
-func (g *Gateway) allResources(ctx context.Context) (lists [][]mcp.ResourceInfo, sets []map[string]bool) {
-	lists = make([][]mcp.ResourceInfo, len(g.upNames))
-	sets = make([]map[string]bool, len(g.upNames))
-	var wg sync.WaitGroup
-	for i, name := range g.upNames {
-		wg.Go(func() {
-			if l, s, err := g.resourcesOf(ctx, g.ups[name]); err == nil {
-				lists[i], sets[i] = l, s
-			}
-		})
-	}
-	wg.Wait()
-	return lists, sets
+// names are the upstreams, in the order of lists and sets.
+func (g *Gateway) allResources(ctx context.Context) (names []string, lists [][]mcp.ResourceInfo, sets []map[string]bool) {
+	set := g.upstreams()
+	lists = make([][]mcp.ResourceInfo, len(set.names))
+	sets = make([]map[string]bool, len(set.names))
+	names = g.eachUpstreamOf(set, func(i int, u *upstream) {
+		if l, s, err := g.resourcesOf(ctx, u); err == nil {
+			lists[i], sets[i] = l, s
+		}
+	})
+	return names, lists, sets
 }
 
 // ListResources implements mcp.ResourceHandler: the resources this agent
@@ -180,9 +178,9 @@ func (g *Gateway) ListResources(ctx context.Context, c *mcp.Caller) ([]mcp.Resou
 	id := c.Principal.(*identity.Identity)
 	p := g.opt.Policy.Current()
 	subj := subjectOf(id)
-	lists, sets := g.allResources(ctx)
+	names, lists, sets := g.allResources(ctx)
 	var out []mcp.ResourceInfo
-	for i, name := range g.upNames {
+	for i, name := range names {
 		for _, r := range lists[i] {
 			if owners(sets, r.URI) == 1 && p.ResourceVisible(subj, name, r.URI) {
 				out = append(out, r)
@@ -226,16 +224,21 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	if err := policy.ValidResourceURI(uri); err != nil {
 		return refuse("invalid_uri", rpcErr(http.StatusBadRequest, jsonrpc.CodeInvalidParams, nil, "invalid resource URI: %v", err))
 	}
-	_, sets := g.allResources(ctx)
-	var u *upstream
-	for i, name := range g.upNames {
+	names, _, sets := g.allResources(ctx)
+	for i, name := range names {
 		if sets[i][uri] {
-			if u != nil {
-				u = nil // listed by two upstreams: not readable
+			if upName != "" {
+				upName = "" // listed by two upstreams: not readable
 				break
 			}
-			u, upName = g.ups[name], name
+			upName = name
 		}
+	}
+	var u *upstream
+	if upName != "" {
+		var release func()
+		u, release = g.acquire(upName)
+		defer release()
 	}
 	if u == nil {
 		upName = ""

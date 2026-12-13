@@ -153,13 +153,20 @@ doc:plan#viewer@group:eng#member
 }
 
 func TestUsage(t *testing.T) {
-	cases := map[string][]string{
-		"nothing to check":        {},
-		"unexpected argument":     {"-serve", "extra"},
-		"only one of -schema and": {"-schema", "-", "-relationships", "-"},
-		"flag provided but not":   {"-nope"},
+	stdin := "only one of -schema, -relationships, -agents and -policy can read standard input"
+	cases := []struct {
+		want string
+		args []string
+	}{
+		{"nothing to check", nil},
+		{"unexpected argument", []string{"-serve", "extra"}},
+		{stdin, []string{"-schema", "-", "-relationships", "-"}},
+		{stdin, []string{"-agents", "-", "-policy", "-"}},
+		{stdin, []string{"-agents", "-", "-schema", "-"}},
+		{"flag provided but not", []string{"-nope"}},
 	}
-	for want, args := range cases {
+	for _, c := range cases {
+		want, args := c.want, c.args
 		code, _, errb := run(t, nil, "", args...)
 		if code != Usage || !strings.Contains(errb, want) {
 			t.Errorf("%q: code %d, stderr %q, want %q", args, code, errb, want)

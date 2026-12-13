@@ -110,10 +110,15 @@ type Gateway struct {
 	ruleQuota *platformlimit.Daily // daily limits of tool rules
 	approvals *approval.Store
 	notifiers []*approval.Notifier // approval webhooks
-	ups       map[string]*upstream
-	upNames   []string
 	server    *mcp.Server
-	static    *keys.StaticStore
+
+	// cfgMu serializes SetAgents and Apply. applied is the agents config
+	// in force; cfg, the one the gateway was built with, still holds the
+	// approval settings. upset is the upstreams in force (upstreams.go).
+	cfgMu   sync.Mutex
+	applied *Config
+	upset   atomic.Pointer[upstreamSet]
+	static  *keys.StaticStore
 
 	// waits ends when the gateway is stopping (EndWaits): calls waiting
 	// for an approval answer "pending" at once instead of holding up the
@@ -136,6 +141,12 @@ type upstream struct {
 	cfg    UpstreamConfig
 	client *mcp.Client
 	sem    *ratelimit.Semaphore
+
+	// Requests using the upstream, and the channel closed when none is
+	// left after Apply replaced or removed it (upstreams.go).
+	useMu   sync.Mutex
+	active  int
+	retired chan struct{}
 
 	refreshMu sync.Mutex // one refresh at a time
 	mu        sync.Mutex // guards the fields below
@@ -205,7 +216,6 @@ func New(opt Options) (*Gateway, error) {
 		quota:     ratelimit.NewQuota(opt.Now),
 		ruleQuota: platformlimit.NewDaily(platformlimit.Options{Now: opt.Now}),
 		approvals: approvals,
-		ups:       map[string]*upstream{},
 	}
 	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
 		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
@@ -217,34 +227,14 @@ func New(opt Options) (*Gateway, error) {
 		return nil, err
 	}
 	g.agents.Store(g.newAgentSet(c, opt.Auth))
+	set := &upstreamSet{byName: make(map[string]*upstream, len(c.Upstreams))}
 	for _, uc := range c.Upstreams {
-		h := http.Header{}
-		switch {
-		case uc.credential == "":
-		case uc.CredentialHeader != "":
-			h.Set(uc.CredentialHeader, uc.credential)
-		default:
-			h.Set("Authorization", "Bearer "+uc.credential)
-		}
-		u := &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency)}
-		cc := mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
-			Info:          mcp.Implementation{Name: "toolgate", Version: Version},
-			HTTP:          &http.Client{Transport: trace.Transport(opt.Transport), CheckRedirect: mcp.NoRedirects},
-			Log:           opt.Log.With("upstream", uc.Name),
-			OnListChanged: func(method string) { g.listChanged(u, method) }}
-		if uc.Command != "" {
-			name := uc.Name
-			cc.Stdio = &mcp.StdioConfig{Command: uc.Command, Args: uc.Args, Env: uc.env,
-				Log: opt.Log.With("upstream", name),
-				OnExit: func(error) {
-					g.count("toolgate_stdio_exits_total", metrics.Labels("upstream", name), "Stdio upstream processes that ended other than at shutdown.")
-				}}
-		}
-		u.client = mcp.NewClient(cc)
-		g.ups[uc.Name] = u
-		g.upNames = append(g.upNames, uc.Name)
+		set.byName[uc.Name] = g.newUpstream(uc)
+		set.names = append(set.names, uc.Name)
 	}
-	sort.Strings(g.upNames)
+	sort.Strings(set.names)
+	g.upset.Store(set)
+	g.applied = c
 	g.server = mcp.NewServer(mcp.ServerConfig{
 		Info:           mcp.Implementation{Name: "toolgate", Version: Version},
 		Instructions:   "Tools are named <upstream>.<tool>. Calls are checked against policy, rate limited and audited.",
@@ -289,7 +279,9 @@ func (g *Gateway) Close() error {
 	errs := []error{g.stopWebhooks()}
 	g.stopRefreshes()
 	var wg sync.WaitGroup
-	for _, u := range g.ups {
+	g.cfgMu.Lock() // no Apply replaces the set while it closes
+	defer g.cfgMu.Unlock()
+	for _, u := range g.upstreams().byName {
 		wg.Go(func() { _ = u.client.Close() })
 	}
 	wg.Wait()
@@ -369,8 +361,13 @@ func (g *Gateway) SetAgents(c *Config, auth *identity.Authenticator) error {
 	if err != nil {
 		return err
 	}
+	g.cfgMu.Lock()
+	defer g.cfgMu.Unlock()
 	g.agents.Store(g.newAgentSet(c, auth))
 	g.server.SetResource(res)
+	applied := *c
+	applied.Upstreams, applied.Approvals = g.applied.Upstreams, g.applied.Approvals
+	g.applied = &applied
 	return nil
 }
 
@@ -549,18 +546,15 @@ func (g *Gateway) ListTools(ctx context.Context, c *mcp.Caller) ([]mcp.Tool, err
 	subj := subjectOf(id)
 	// Upstreams are asked in parallel, so one slow upstream delays the list
 	// by its own timeout at most, not by the sum of all of them.
-	lists := make([]map[string]*upTool, len(g.upNames))
-	var wg sync.WaitGroup
-	for i, name := range g.upNames {
-		wg.Go(func() {
-			if tools, err := g.toolsOf(ctx, g.ups[name]); err == nil {
-				lists[i] = tools
-			}
-		})
-	}
-	wg.Wait()
+	set := g.upstreams()
+	lists := make([]map[string]*upTool, len(set.names))
+	names := g.eachUpstreamOf(set, func(i int, u *upstream) {
+		if tools, err := g.toolsOf(ctx, u); err == nil {
+			lists[i] = tools
+		}
+	})
 	var out []mcp.Tool
-	for i, name := range g.upNames {
+	for i, name := range names {
 		tools := lists[i] // nil when the upstream is down; list the others
 		names := make([]string, 0, len(tools))
 		for n := range tools {
@@ -646,8 +640,12 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		return nil, e
 	}
 	upName, toolName, ok := strings.Cut(name, ".")
-	u := g.ups[upName]
-	if !ok || u == nil {
+	if !ok {
+		return early("unknown_tool", unknownTool(name))
+	}
+	u, release := g.acquire(upName)
+	defer release()
+	if u == nil {
 		return early("unknown_tool", unknownTool(name))
 	}
 	tools, err := g.toolsOf(ctx, u)

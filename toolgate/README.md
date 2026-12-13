@@ -537,11 +537,18 @@ configuration file, `authz mcp serve -config authz.json` (or
 ```
 
 The file, its secret files, the agents config and the policy are watched:
-agents, signing keys, the policy and the log level change within about a
-second, and an invalid change is refused with the running configuration
-kept. With a file the `TOOLGATE_` variables are ignored and the
-`AUTHZ_MCP_` ones override its members. `authz check -config authz.json`
-validates it without starting.
+agents, upstreams, signing keys, the policy and the log level change within
+about a second, and an invalid change is refused with the running
+configuration kept. An added upstream is served at once and a removed one
+is no longer listed or called; a changed one (address, command,
+credential, timeout, limits) gets a new connection, while calls already on
+the old one finish there. Upstreams that did not change keep their
+connections and cached lists. With a file the `TOOLGATE_` variables are
+ignored and the `AUTHZ_MCP_` ones override its members. `authz check
+-config authz.json` validates it without starting, and `authz check -agents
+agents.json -policy policy.json` validates an agents config and a policy on
+their own, resolving the credentials the agents config names from the
+environment and warning about rules for an upstream it does not configure.
 
 Then point any MCP client at `http://127.0.0.1:8080/mcp` with
 `Authorization: Bearer <agent key>`. Configuration is documented in

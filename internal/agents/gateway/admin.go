@@ -331,10 +331,10 @@ func (g *Gateway) auditExport(w http.ResponseWriter, r *http.Request) error {
 // Refresh lists every upstream's tools and prompts now, so that definition
 // changes are noticed without waiting for an agent request.
 func (g *Gateway) Refresh(ctx context.Context) {
-	for _, name := range g.upNames {
-		_, _ = g.toolsOf(ctx, g.ups[name])
-		_, _ = g.promptsOf(ctx, g.ups[name])
-	}
+	g.eachUpstreamOf(g.upstreams(), func(_ int, u *upstream) {
+		_, _ = g.toolsOf(ctx, u)
+		_, _ = g.promptsOf(ctx, u)
+	})
 }
 
 // auditProof serves an RFC 6962 proof over the audit log's records, as

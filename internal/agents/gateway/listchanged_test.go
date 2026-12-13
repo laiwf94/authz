@@ -153,7 +153,7 @@ func TestListChangedCoalesces(t *testing.T) {
 	g := e.gw
 	t.Cleanup(func() { g.Close() })
 	g.listDelay, g.listGap = 20*time.Millisecond, 100*time.Millisecond
-	u := g.ups["fake"]
+	u := g.upstreams().get("fake")
 
 	e.rpc(aliceKey, "tools/list", nil, nil)
 	if cu.count("tools/list") != 1 {
@@ -209,7 +209,7 @@ func TestListChangedDuringFetch(t *testing.T) {
 	g := e.gw
 	t.Cleanup(func() { g.Close() })
 	g.listDelay = time.Millisecond
-	u := g.ups["fake"]
+	u := g.upstreams().get("fake")
 	e.rpc(aliceKey, "tools/list", nil, nil)
 
 	e.clk.add(31 * time.Second) // past the TTL
@@ -248,7 +248,7 @@ func TestListChangedObeysFailureBackoff(t *testing.T) {
 	g := e.gw
 	t.Cleanup(func() { g.Close() })
 	g.listDelay, g.listGap = time.Millisecond, 10*time.Millisecond
-	u := g.ups["fake"]
+	u := g.upstreams().get("fake")
 	e.rpc(aliceKey, "tools/list", nil, nil)
 
 	cu.failing.Store(true)
@@ -277,7 +277,7 @@ func TestListChangedObeysFailureBackoff(t *testing.T) {
 func TestListChangedAfterClose(t *testing.T) {
 	e := newEnv(t)
 	g := e.gw
-	u := g.ups["fake"]
+	u := g.upstreams().get("fake")
 	e.rpc(aliceKey, "tools/list", nil, nil)
 	g.listDelay = time.Hour
 	g.listChanged(u, mcp.MethodToolsListChanged) // waits for its delay

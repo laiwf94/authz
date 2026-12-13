@@ -157,8 +157,10 @@ file of relationships against a schema before you load it, and
 API key and log level changes while it runs, and `authz gateway -config
 authz.json` from its gateway section, applying cookie key, provider, app and
 log level changes while it runs, and `authz mcp serve -config authz.json`
-from its mcp section, applying agent, signing key, policy and log level
-changes while it runs.
+from its mcp section, applying agent, upstream, signing key, policy and log
+level changes while it runs. `authz check -agents agents.json -policy
+policy.json` validates the gateway's agents config and tool policy on their
+own.
 
 `authz run` starts `serve`, `gateway` and `mcp serve` in one process. Each
 part reads the configuration its own subcommand reads (the `GRANTD_`,
@@ -757,7 +759,7 @@ the trade-offs taken and what would change to run this across many machines.
 cmd/authz                   the one binary: subcommand dispatcher and version
 cmd/authz/internal/serve    authz serve (formerly grantd): configuration and startup
 cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, checks
-cmd/authz/internal/checkcmd authz check: validate the config file, environment, schema and relationship files
+cmd/authz/internal/checkcmd authz check: validate the config file, environment, agents config, tool policy, schema and relationship files
 cmd/authz/internal/runcmd   authz run: serve, gateway and mcp in one process, one listener group and one registry
 cmd/authz/internal/part     what a serving subcommand takes from its process: listeners, registry, log name, the engine
 internal/authz/schema       schema language: lexer, parser, validation, canonical printer

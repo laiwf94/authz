@@ -157,6 +157,13 @@ func (g *Gateway) refreshLists(u *upstream) {
 		w.due = [3]bool{}
 		w.last = time.Now()
 		w.mu.Unlock()
+		if !u.enter() {
+			// Replaced or removed by Apply: its lists are nobody's now.
+			w.mu.Lock()
+			w.running = false
+			w.mu.Unlock()
+			return
+		}
 		for i, ok := range due {
 			if !ok {
 				continue
@@ -172,6 +179,7 @@ func (g *Gateway) refreshLists(u *upstream) {
 			g.count("toolgate_list_refreshes_total", metrics.Labels("upstream", u.cfg.Name, "list", listNames[i]),
 				"Upstream lists fetched again in the background after a list change.")
 		}
+		u.leave()
 		w.mu.Lock()
 		if w.due == [3]bool{} {
 			w.running = false

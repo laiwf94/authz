@@ -168,6 +168,18 @@ type Policy struct {
 	checks     bool  // some rule has a relationship check
 }
 
+// NamedUpstreams lists, sorted, the upstreams that some rule names (not
+// through "*"), so a configuration check can point out rules for an
+// upstream that is not configured.
+func (p *Policy) NamedUpstreams() []string {
+	out := make([]string, 0, len(p.byUpstream))
+	for u := range p.byUpstream {
+		out = append(out, u)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Subject is who is calling.
 type Subject struct {
 	AgentID string

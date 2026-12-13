@@ -15,13 +15,14 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/cmd/authz/internal/serve"
+	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/authn/check"
 	"github.com/laiwf94/authz/internal/authz/schema"
 	"github.com/laiwf94/authz/internal/authz/store"
 )
 
 // Summary is the one-line description shown in "authz help".
-const Summary = "validate the platform config file, the serve environment, schema files and relationship files"
+const Summary = "validate the platform config file, the serve environment, agents configs, tool policies, schema files and relationship files"
 
 // Exit codes of "authz check".
 const (
@@ -34,7 +35,7 @@ const (
 // a few hundred bytes; anything longer is reported rather than buffered.
 const maxLine = 64 << 10
 
-const usage = `usage: authz check [-config file [-online] [-timeout 10s]] [-serve] [-schema file] [-relationships file]
+const usage = `usage: authz check [-config file [-online] [-timeout 10s]] [-serve] [-agents file] [-policy file] [-schema file] [-relationships file]
 
 Validates configuration without starting anything and prints every problem
 as "where: error: message". At least one flag is required.
@@ -46,6 +47,12 @@ as "where: error: message". At least one flag is required.
   -online              with -config, also fetch the gateway's provider metadata
   -timeout d           time limit for each provider's online checks (default 10s)
   -serve               the GRANTD_* environment "authz serve" would start with
+  -agents file         an agents config ($.mcp.config, TOOLGATE_CONFIG), as
+                       "authz mcp serve" would start with it or reload it: the
+                       upstream and webhook credentials it names must be set
+  -policy file         a tool policy ($.mcp.policy, TOOLGATE_POLICY); with
+                       -agents, rules for an upstream it does not configure
+                       are warnings
   -schema file         a schema file, as PUT /v1/schema would accept it
   -relationships file  one relationship per line (type:id#relation@type:id[#relation]);
                        blank lines and lines starting with // are skipped. With
@@ -63,6 +70,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	schemaFile := fs.String("schema", "", "schema `file` to validate")
 	relFile := fs.String("relationships", "", "relationships `file` to validate, one per line")
 	configFile := fs.String("config", "", "platform configuration `file` to validate")
+	agentsFile := fs.String("agents", "", "agents config `file` to validate")
+	policyFile := fs.String("policy", "", "tool policy `file` to validate")
 	online := fs.Bool("online", false, "with -config, also fetch the gateway's provider metadata")
 	timeout := fs.Duration("timeout", check.DefaultTimeout, "time limit for each provider's online checks")
 	fs.Usage = func() { fmt.Fprint(fs.Output(), usage) }
@@ -76,8 +85,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprintf(stderr, "authz check: unexpected argument %q\n", fs.Arg(0))
 		return Usage
 	}
-	if !*env && *schemaFile == "" && *relFile == "" && *configFile == "" {
-		fmt.Fprint(stderr, "authz check: nothing to check; pass -config, -serve, -schema or -relationships\n")
+	if !*env && *schemaFile == "" && *relFile == "" && *configFile == "" && *agentsFile == "" && *policyFile == "" {
+		fmt.Fprint(stderr, "authz check: nothing to check; pass -config, -serve, -agents, -policy, -schema or -relationships\n")
 		return Usage
 	}
 	if *configFile == "" && (*online || *timeout != check.DefaultTimeout) {
@@ -88,8 +97,14 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprint(stderr, "authz check: -timeout must be between 1ns and 5m\n")
 		return Usage
 	}
-	if *schemaFile == "-" && *relFile == "-" {
-		fmt.Fprint(stderr, "authz check: only one of -schema and -relationships can read standard input\n")
+	stdinUsers := 0
+	for _, f := range []string{*schemaFile, *relFile, *agentsFile, *policyFile} {
+		if f == "-" {
+			stdinUsers++
+		}
+	}
+	if stdinUsers > 1 {
+		fmt.Fprint(stderr, "authz check: only one of -schema, -relationships, -agents and -policy can read standard input\n")
 		return Usage
 	}
 	open := func(name string) (io.ReadCloser, error) {
@@ -111,6 +126,13 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if len(errs) == 0 {
 			r.ok("env: serve environment is valid")
 		}
+	}
+	var agents *gateway.Config
+	if *agentsFile != "" {
+		agents = checkAgents(r, *agentsFile, open, getenv)
+	}
+	if *policyFile != "" {
+		checkPolicy(r, *policyFile, open, agents)
 	}
 	var sc *schema.Schema
 	if *schemaFile != "" {

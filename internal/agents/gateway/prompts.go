@@ -171,18 +171,15 @@ func (g *Gateway) ListPrompts(ctx context.Context, c *mcp.Caller) ([]mcp.Prompt,
 	id := c.Principal.(*identity.Identity)
 	p := g.opt.Policy.Current()
 	subj := subjectOf(id)
-	lists := make([]map[string]*upPrompt, len(g.upNames))
-	var wg sync.WaitGroup
-	for i, name := range g.upNames {
-		wg.Go(func() {
-			if l, err := g.promptsOf(ctx, g.ups[name]); err == nil {
-				lists[i] = l
-			}
-		})
-	}
-	wg.Wait()
+	set := g.upstreams()
+	lists := make([]map[string]*upPrompt, len(set.names))
+	names := g.eachUpstreamOf(set, func(i int, u *upstream) {
+		if l, err := g.promptsOf(ctx, u); err == nil {
+			lists[i] = l
+		}
+	})
 	var out []mcp.Prompt
-	for i, name := range g.upNames {
+	for i, name := range names {
 		names := make([]string, 0, len(lists[i]))
 		for n := range lists[i] {
 			names = append(names, n)
@@ -230,8 +227,12 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 			"unknown prompt: %s", truncate(name, 128)))
 	}
 	up, pn, ok := strings.Cut(name, ".")
-	u := g.ups[up]
-	if !ok || u == nil {
+	if !ok {
+		return unknown()
+	}
+	u, release := g.acquire(up)
+	defer release()
+	if u == nil {
 		return unknown()
 	}
 	prompts, err := g.promptsOf(ctx, u)

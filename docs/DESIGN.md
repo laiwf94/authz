@@ -2328,14 +2328,38 @@ the watcher loads and checks the whole section again when either changes,
 as it does for a secret file. The check keeps what it built (the parsed
 agents config and the authenticator for it and the signing keys) in
 unexported members of the section, so the gateway starts and reloads from
-exactly what was checked, not from a second read. A reload applies:
+exactly what was checked, not from a second read. `gateway.Config.Validate`
+is the one validation, separate from building anything: it checks every
+member, fills in the upstreams' defaults and resolves the credentials and
+environment they name, and reads nothing else, so `authz check -agents`,
+the section check and a reload all run it before a gateway is touched, and
+a config it accepts is one `gateway.New` and `Apply` accept. A reload applies:
 
-- the agents, the token settings and the limits of the agents config, and
-  `signing_keys`, through `gateway.SetAgents`, which swaps the
-  authenticator and the limits behind one atomic pointer. Each request
-  reads it once; rate-limit buckets and daily quotas are kept per agent,
+- the agents, the upstreams, the token settings and the limits of the
+  agents config, and `signing_keys`, through `gateway.Apply`, which swaps
+  the authenticator and the limits behind one atomic pointer and the
+  upstreams behind another, under the gateway's config lock. Each request
+  reads them once; rate-limit buckets and daily quotas are kept per agent,
   so an agent that stays keeps what it has used. A token signed by a key
-  that was removed stops verifying.
+  that was removed stops verifying. `gateway.Diff` compares the config in
+  force with the new one by name: agents and upstreams added, removed and
+  changed, the other members that apply at once, and the approval settings,
+  which apply on restart. An upstream counts as changed when any of its
+  settings differs, its resolved credential and environment included, so a
+  rotated secret file replaces its connection. An upstream that did not
+  change keeps its `*upstream`: connection, cached tool, prompt and
+  resource lists, concurrency slots and notification stream. An added or
+  changed one is built new and connects (or starts its stdio process) on
+  first use. A request that uses an upstream counts itself in (`enter`)
+  for as long as it uses it, so a replaced or removed upstream refuses new
+  requests at once and closes its connection when the last request on it
+  ends, or after three minutes, which covers the longest approval wait and
+  upstream timeout; a request that loaded the set just before the swap
+  finds the successor instead. Under four clients calling a kept upstream
+  and one that comes and goes while 60 configs are applied, no call to the
+  kept upstream fails and a call to the other is answered or refused as an
+  unknown tool, never anything else (`TestApplyUnderLoad`), and a call held
+  in flight on a removed upstream completes (`TestApplyKeepsCallsInFlight`).
 - the policy, through `policy.Store.Poll`, the unforced read one tick of
   the store's own watch makes: a version the store has already applied or
   rejected is not reported twice, so the store's `policy_poll` and the
@@ -2344,7 +2368,7 @@ exactly what was checked, not from a second read. A reload applies:
   metric and `policy_rejected` audit record.
 - `log_level`, as serve does.
 
-The upstreams and approval settings of the agents config, the listeners,
+The approval settings of the agents config, the listeners,
 `admin_token`, the policy path, `audit_log`, `audit_key`, `state_dir`,
 `allowed_origins`, `policy_poll`, TLS and drain are logged as applying on
 restart. SIGHUP polls the files first, then reloads the policy as it always

@@ -67,7 +67,7 @@ func (g *Gateway) explainCall(w http.ResponseWriter, r *http.Request) error {
 		out.Outcome, out.Status, out.Code = outcome, status, code
 	}
 	// The steps of CallTool before the call goes on, in its order.
-	u := g.ups[c.Tool.Upstream]
+	u := g.upstreams().get(c.Tool.Upstream)
 	var t *upTool
 	if u != nil {
 		u.mu.Lock()

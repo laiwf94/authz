@@ -194,9 +194,10 @@ func (c *Config) checkAudiences() error {
 	return nil
 }
 
-// ParseConfig validates a configuration document. getenv resolves upstream
-// credentials; nil skips them, for commands that only need agents and
-// token settings (such as minting a token).
+// ParseConfig decodes a configuration document and validates it
+// (Validate). getenv resolves upstream credentials; nil skips them, for
+// commands that only need agents and token settings (such as minting a
+// token).
 func ParseConfig(src []byte, getenv func(string) string) (*Config, error) {
 	if len(src) > MaxConfigBytes {
 		return nil, fmt.Errorf("config: larger than %d bytes", MaxConfigBytes)
@@ -210,66 +211,79 @@ func ParseConfig(src []byte, getenv func(string) string) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
+	if err := c.Validate(getenv); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// Validate checks c, fills in the upstreams' defaults and resolves the
+// credentials and environment its upstreams and webhooks name with getenv
+// (nil skips them). It only reads: nothing is started, dialled or opened,
+// so "authz check" and a live reload run it before anything is built, and
+// a config that passes it is one New and Apply accept. Validating again is
+// harmless.
+func (c *Config) Validate(getenv func(string) string) error {
 	if err := c.Limits.validate(); err != nil {
-		return nil, fmt.Errorf("config: limits: %w", err)
+		return fmt.Errorf("config: limits: %w", err)
 	}
 	for _, a := range c.Agents {
 		if a.Limits != nil {
 			if err := a.Limits.validate(); err != nil {
-				return nil, fmt.Errorf("config: agent %q: %w", a.ID, err)
+				return fmt.Errorf("config: agent %q: %w", a.ID, err)
 			}
 		}
 		if h, err := hex.DecodeString(a.TokenSHA256); err != nil || len(h) != 32 {
-			return nil, fmt.Errorf("config: agent %q: token_sha256 must be 64 hex characters", a.ID)
+			return fmt.Errorf("config: agent %q: token_sha256 must be 64 hex characters", a.ID)
 		}
 	}
 	if err := checkAdmins(c.Admins, c.Agents); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	if c.Tokens != nil {
 		if c.Tokens.Issuer == "" || c.Tokens.Audience == "" {
-			return nil, errors.New("config: tokens needs issuer and audience")
+			return errors.New("config: tokens needs issuer and audience")
 		}
 		if c.Tokens.MaxTTLSeconds < 0 || c.Tokens.MaxTTLSeconds > 86400 {
-			return nil, errors.New("config: tokens.max_ttl_seconds must be from 0 to 86400")
+			return errors.New("config: tokens.max_ttl_seconds must be from 0 to 86400")
 		}
 	}
 	if err := CheckIssuers(c.Issuers); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	if c.Resource != nil {
 		if _, err := c.NewResource(); err != nil {
-			return nil, fmt.Errorf("config: %w", err)
+			return fmt.Errorf("config: %w", err)
 		}
 	}
 	if err := c.checkAudiences(); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	a := &c.Approvals
 	if a.WaitSeconds < 0 || a.WaitSeconds > 60 {
-		return nil, errors.New("config: approvals.wait_seconds must be from 0 to 60")
+		return errors.New("config: approvals.wait_seconds must be from 0 to 60")
 	}
 	if a.PendingTTLSeconds < 0 || a.PendingTTLSeconds > 86400 || a.MaxGrantTTLSeconds < 0 || a.MaxGrantTTLSeconds > 86400 {
-		return nil, errors.New("config: approval TTLs must be from 0 to 86400 seconds")
+		return errors.New("config: approval TTLs must be from 0 to 86400 seconds")
 	}
 	if err := checkWebhooks(a.Webhooks, getenv); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	if len(c.Upstreams) == 0 {
-		return nil, errors.New("config: at least one upstream is required")
+		return errors.New("config: at least one upstream is required")
 	}
 	seen := map[string]bool{}
 	for i := range c.Upstreams {
 		u := &c.Upstreams[i]
 		if err := u.validate(getenv); err != nil {
-			return nil, fmt.Errorf("config: upstream %q: %w", u.Name, err)
+			return fmt.Errorf("config: upstream %q: %w", u.Name, err)
 		}
 		if seen[u.Name] {
-			return nil, fmt.Errorf("config: upstream %q is configured twice", u.Name)
+			return fmt.Errorf("config: upstream %q is configured twice", u.Name)
 		}
 		seen[u.Name] = true
 	}
-	return &c, nil
+	return nil
 }
 
 func (u *UpstreamConfig) validate(getenv func(string) string) error {
