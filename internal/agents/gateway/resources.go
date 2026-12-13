@@ -89,9 +89,17 @@ func (g *Gateway) loadResources(ctx context.Context, u *upstream, wait bool) ([]
 		}
 		return nil, nil, lastErr
 	}
+	bt, ok, _ := u.br.allow()
+	if !ok {
+		if set != nil {
+			return list, set, nil
+		}
+		return nil, nil, errBreakerOpen{u.cfg.Name}
+	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
 	defs, err := u.client.ListResources(cctx)
+	u.br.done(bt, resultOf(ctx, err))
 	if err != nil {
 		g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", u.cfg.Name, "op", "resources/list"), "Failed upstream requests.")
 		g.log.Error("listing upstream resources failed", "upstream", u.cfg.Name, "error", err.Error())
@@ -298,9 +306,16 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 		return nil, e
 	}
 	defer u.sem.Release()
+	bt, ok, retry := u.br.allow()
+	if !ok {
+		g.quota.Refund(id.AgentID)
+		finish("upstream_open", nil)
+		return nil, breakerOpenErr(upName, retry)
+	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
 	res, err := u.client.ReadResource(cctx, uri)
+	u.br.done(bt, resultOf(ctx, err))
 	if err != nil {
 		var re *mcp.RPCError
 		if errors.As(err, &re) && re.Err.Code == mcp.CodeResourceNotFound {

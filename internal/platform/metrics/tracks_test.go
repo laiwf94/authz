@@ -126,6 +126,14 @@ func registerTracks(r *Registry) {
 		"List change announcements from upstreams, counting stdio restarts and notification streams opened again.").Add(3)
 	r.Counter("toolgate_list_refreshes_total", fmt.Sprintf(`upstream=%q,list=%q`, "git", "tools"),
 		"Upstream lists fetched again in the background after a list change.").Inc()
+	r.Counter("toolgate_upstream_breaker_transitions_total", fmt.Sprintf(`upstream=%q,state=%q`, "files", "open"),
+		"Changes of state of the upstreams' circuit breakers, by the state entered.").Add(2)
+	r.Collect([]GaugeFamily{
+		{Name: "toolgate_upstream_breaker_state", Help: "Each upstream's circuit breaker: 0 closed, 1 half-open (a probe is let through), 2 open (requests refused)."},
+	}, func(emit func(name, labels string, v float64)) {
+		emit("toolgate_upstream_breaker_state", `upstream="files"`, 2)
+		emit("toolgate_upstream_breaker_state", `upstream="git"`, 0)
+	})
 	r.Counter("toolgate_policy_reloads_total", `result="rejected"`, "Policy reload attempts.")
 	r.Counter("toolgate_policy_reloads_total", `result="applied"`, "Policy reload attempts.").Inc()
 }

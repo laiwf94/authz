@@ -141,6 +141,7 @@ type upstream struct {
 	cfg    UpstreamConfig
 	client *mcp.Client
 	sem    *ratelimit.Semaphore
+	br     *breaker // its circuit breaker (breaker.go)
 
 	// Requests using the upstream, and the channel closed when none is
 	// left after Apply replaced or removed it (upstreams.go).
@@ -258,6 +259,7 @@ func New(opt Options) (*Gateway, error) {
 		return nil, err
 	}
 	g.collectRuleLimits()
+	g.collectBreakers()
 	opt.Policy.SetOnReload(g.policyReloaded)
 	return g, nil
 }
@@ -460,12 +462,20 @@ func (g *Gateway) loadTools(ctx context.Context, u *upstream, wait bool) (map[st
 		}
 		return nil, lastErr
 	}
+	bt, ok, _ := u.br.allow()
+	if !ok {
+		if tools != nil {
+			return tools, nil
+		}
+		return nil, errBreakerOpen{u.cfg.Name}
+	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
 	cctx, sp := trace.Start(cctx, "mcp.list_tools")
 	sp.SetString("mcp.upstream", u.cfg.Name)
 	listStart := time.Now()
 	defs, err := u.client.ListTools(cctx)
+	u.br.done(bt, resultOf(ctx, err))
 	g.stages.listTools.Since(listStart, err != nil)
 	if err != nil {
 		sp.Fail(err.Error())
@@ -844,9 +854,18 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		return nil, e
 	}
 	defer u.sem.Release()
+	// The breaker is asked before the approval is used, so a call it
+	// refuses keeps its grant for the retry.
+	bt, ok, retry := u.br.allow()
+	if !ok {
+		refund()
+		finish("upstream_open", nil)
+		return nil, breakerOpenErr(upName, retry)
+	}
 	// Use the approval only now, when nothing but the upstream itself can stop
 	// the call. Another identical call may have used it in the meantime.
 	if approvalID != "" && !g.approvals.Consume(approvalID) {
+		u.br.done(bt, resultNeutral)
 		refund()
 		finish("approval_pending", nil)
 		return nil, rpcErr(http.StatusOK, mcp.CodeApprovalPending, map[string]any{"approval_id": approvalID, "status": "used"},
@@ -858,6 +877,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	usp.SetString("mcp.upstream", upName)
 	upstreamStart := time.Now()
 	res, err := u.client.CallTool(cctx, toolName, args, headers)
+	u.br.done(bt, resultOf(ctx, err))
 	g.stages.upstream.Since(upstreamStart, err != nil)
 	if err != nil {
 		usp.Fail(err.Error())

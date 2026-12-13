@@ -89,6 +89,9 @@ toolgate_tool_calls_total{upstream="files",tool="read",outcome="allowed"} 11
 # HELP toolgate_tools_quarantined_total Tool definitions quarantined after a change.
 # TYPE toolgate_tools_quarantined_total counter
 toolgate_tools_quarantined_total 1
+# HELP toolgate_upstream_breaker_transitions_total Changes of state of the upstreams' circuit breakers, by the state entered.
+# TYPE toolgate_upstream_breaker_transitions_total counter
+toolgate_upstream_breaker_transitions_total{upstream="files",state="open"} 2
 # HELP toolgate_upstream_errors_total Failed upstream requests.
 # TYPE toolgate_upstream_errors_total counter
 toolgate_upstream_errors_total{upstream="docs",op="resources/read"} 1
@@ -181,6 +184,10 @@ toolgate_sessions_open 2
 # HELP toolgate_tools_quarantined Tools whose definition changed and awaits review.
 # TYPE toolgate_tools_quarantined gauge
 toolgate_tools_quarantined 0
+# HELP toolgate_upstream_breaker_state Each upstream's circuit breaker: 0 closed, 1 half-open (a probe is let through), 2 open (requests refused).
+# TYPE toolgate_upstream_breaker_state gauge
+toolgate_upstream_breaker_state{upstream="files"} 2
+toolgate_upstream_breaker_state{upstream="git"} 0
 # HELP wicket_sessions Sessions held in memory.
 # TYPE wicket_sessions gauge
 wicket_sessions 7

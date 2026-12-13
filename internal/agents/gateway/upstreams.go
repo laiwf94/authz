@@ -45,7 +45,7 @@ func (g *Gateway) newUpstream(uc UpstreamConfig) *upstream {
 	default:
 		h.Set("Authorization", "Bearer "+uc.credential)
 	}
-	u := &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency)}
+	u := &upstream{cfg: uc, sem: ratelimit.NewSemaphore(uc.MaxConcurrency), br: g.newUpstreamBreaker(uc.Name, uc.Breaker)}
 	cc := mcp.ClientConfig{URL: uc.URL, Header: h, MaxResponseBytes: uc.MaxResponseBytes,
 		Info:          mcp.Implementation{Name: "toolgate", Version: Version},
 		HTTP:          &http.Client{Transport: trace.Transport(g.opt.Transport), CheckRedirect: mcp.NoRedirects},

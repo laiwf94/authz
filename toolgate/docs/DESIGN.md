@@ -612,6 +612,58 @@ that needs the upstream to be trusted, or sandboxed, in the first place.
 
 If a new pin cannot be saved, the tool is not trusted (fail closed).
 
+## Circuit breakers
+
+Each upstream has a breaker (`internal/agents/gateway/breaker.go`) that
+reads the gateway's clock. It has three states:
+
+- **Closed.** Requests go through. Failures in a row are counted, and any
+  success resets the count. At `breaker.failure_threshold` (default 5) it
+  opens for `breaker.open_seconds` (default 30).
+- **Open.** Tool calls, resource reads and prompt gets are refused at once
+  with 503 `-31013` and a `Retry-After` of the time left, audited and
+  counted with the outcome `upstream_open`. They hold no concurrency slot
+  past the refusal and never reach the upstream. A list refresh is skipped
+  and the last good list is used, as after a failed refresh; an upstream
+  that was never listed lists nothing.
+- **Half-open.** Once the open time is over, the next request is the probe:
+  a call, a read, a get or a list refresh, whichever comes first. Others are
+  refused with `Retry-After: 1` while it is out. A probe that succeeds
+  closes the breaker. One that fails opens it again for twice the last open
+  time, up to `breaker.max_open_seconds` (default 300). One that says
+  nothing (its agent went away, or an identical call used the approval
+  first) frees the probe for the next request. A probe whose result never
+  arrives is given up after 3 minutes, longer than any upstream timeout.
+
+A failure is the upstream not answering: a timeout, a refused or cut
+connection, an HTTP error status without a JSON-RPC answer, a JSON-RPC
+error sent with 502, 503 or 504 (a proxy in front of the upstream saying
+it is unavailable), a broken answer, or an exited stdio process. An answer
+is a success even when it is a JSON-RPC error, a tool error, too large or a
+request for input, since the upstream is working. A request whose agent
+went away counts as neither.
+
+Every result carries the generation the breaker was in when the request
+was let through, and a result from an earlier generation is ignored. The
+failures of calls that were already in flight when the breaker opened do
+not extend it, and a slow success from before does not close it.
+
+In a tool call, the breaker is asked after the concurrency slot and before
+the approval grant is used, so a call it refuses keeps its grant for the
+retry. A config reload that changes anything about an upstream, its
+breaker settings included, replaces the upstream with a new, closed
+breaker. One that changes nothing keeps the breaker and its state.
+
+The admin listener's `GET /readyz` answers 200 with each upstream's
+breaker: state, failures, `retry_after_seconds` while open, the current
+`open_seconds`, how many times it has `opened` and the `last_failure`. An
+open breaker does not make the gateway unready. Every replica shares the
+upstream, so taking them all out of the load balancer would turn one
+upstream's outage into an outage of every tool. Only draining answers 503.
+`toolgate_upstream_breaker_state` (0 closed, 1 half-open, 2 open) and
+`toolgate_upstream_breaker_transitions_total{state}` export it, and the
+MCP dashboard and the `AuthzMCPUpstreamCircuitOpen` alert use them.
+
 ## Audit log
 
 Each line is one record:
@@ -859,7 +911,7 @@ pass the same checks a gateway applies to any server.
 | Gateway killed during a two-person approval | Partial approvals survive and the same approver still cannot approve twice; the second approval completes the request, the grant runs once, a denial after one approval stands, and a grant that lapsed while the gateway was down is gone. `TestMCPTwoPersonApprovalSurvivesSIGKILL` kills `authz mcp serve` after each approval, after the use, while it is down past the grant's TTL, and while both approvers approve at once as identical calls race for the grant |
 | Pin store cannot be written | New tools not trusted; quarantines still enforced in memory, and written with the next change |
 | Approval log cannot be written | New requests refused (503 `-31004`), decisions fail, a grant that cannot be marked used does not run |
-| Upstream down | Its last good tool, resource and prompt lists are still used (pins still checked); a never-reached upstream lists nothing; calls, reads and gets get 502 `-31007` |
+| Upstream down | Its last good tool, resource and prompt lists are still used (pins still checked); a never-reached upstream lists nothing; calls, reads and gets get 502 `-31007` until its breaker opens, then 503 `-31013` with `Retry-After` at once ("Circuit breakers") |
 | Upstream without resources or prompts | Its "method not found" is an empty list, not an error |
 | Upstream changes a prompt | Quarantined like a tool: hidden and refused with `-31006` until its new hash is approved; with a notification stream open, at its announcement rather than at the next list (`TestMCPResourcesPromptsAndStdioEndToEnd`) |
 | Upstream slow | Call cancelled at `timeout_ms`, 504 `-31008` |

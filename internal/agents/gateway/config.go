@@ -79,9 +79,44 @@ type UpstreamConfig struct {
 	MaxResponseBytes int64  `json:"max_response_bytes"`
 	MaxConcurrency   int    `json:"max_concurrency"`
 	ToolsTTLSeconds  int    `json:"tools_ttl_seconds"`
+	// Breaker is the upstream's circuit breaker (breaker.go).
+	Breaker BreakerConfig `json:"breaker"`
 
 	credential string
 	env        []string // NAME=value for each EnvAllow variable that is set
+}
+
+// BreakerConfig configures an upstream's circuit breaker: it opens after
+// FailureThreshold failures in a row (default 5, 1 to 1000), refuses
+// requests for OpenSeconds (default 30, 1 to 3600), then lets one probe
+// through; each failed probe doubles the time open, up to MaxOpenSeconds
+// (default 300, from OpenSeconds to 3600).
+type BreakerConfig struct {
+	FailureThreshold int `json:"failure_threshold"`
+	OpenSeconds      int `json:"open_seconds"`
+	MaxOpenSeconds   int `json:"max_open_seconds"`
+}
+
+func (b *BreakerConfig) validate() error {
+	if b.FailureThreshold == 0 {
+		b.FailureThreshold = 5
+	}
+	if b.FailureThreshold < 1 || b.FailureThreshold > 1000 {
+		return errors.New("breaker.failure_threshold must be from 1 to 1000")
+	}
+	if b.OpenSeconds == 0 {
+		b.OpenSeconds = 30
+	}
+	if b.OpenSeconds < 1 || b.OpenSeconds > 3600 {
+		return errors.New("breaker.open_seconds must be from 1 to 3600")
+	}
+	if b.MaxOpenSeconds == 0 {
+		b.MaxOpenSeconds = max(300, b.OpenSeconds)
+	}
+	if b.MaxOpenSeconds < b.OpenSeconds || b.MaxOpenSeconds > 3600 {
+		return errors.New("breaker.max_open_seconds must be from open_seconds to 3600")
+	}
+	return nil
 }
 
 // Limits of stdio upstreams.
@@ -329,6 +364,9 @@ func (u *UpstreamConfig) validate(getenv func(string) string) error {
 	}
 	if u.ToolsTTLSeconds < 1 || u.ToolsTTLSeconds > 3600 {
 		return errors.New("tools_ttl_seconds must be from 1 to 3600")
+	}
+	if err := u.Breaker.validate(); err != nil {
+		return err
 	}
 	if u.CredentialHeader != "" && u.CredentialEnv == "" {
 		return errors.New("credential_header needs credential_env")

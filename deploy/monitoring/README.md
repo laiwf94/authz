@@ -8,7 +8,7 @@ metrics every part exposes on `/metrics` (with `authz run`, any part's
 |---|---|
 | `dashboards/signin.json` | Sign-in and forward-auth: logins by result and reason, sessions, decisions, the time each forward-auth stage takes, checks, step-ups, server errors |
 | `dashboards/checks.json` | Checks: rate, latency, cache hit ratio, dispatches per check, in-process engine stages, API routes and errors, audit |
-| `dashboards/mcp.json` | MCP gateway: calls by outcome, busiest tools, the time each stage of a call takes, stage errors, upstreams, quarantined definitions, approvals, limits, audit and span export |
+| `dashboards/mcp.json` | MCP gateway: calls by outcome, busiest tools, the time each stage of a call takes, stage errors, upstreams and their circuit breakers, quarantined definitions, approvals, limits, audit and span export |
 | `alerts.yml` | Prometheus alerting rules: groups `authz-signin`, `authz-checks`, `authz-mcp` and `authz-platform` |
 
 **Grafana.** Import each dashboard (Dashboards, New, Import) and pick the

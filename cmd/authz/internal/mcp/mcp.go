@@ -568,7 +568,8 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	lim := httpserver.Limits{WriteTimeout: 6 * time.Minute, MaxHeaderBytes: 32 << 10}
 	g, err := h.Binder()(cfg.http,
 		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: gw.Handler(), Limits: lim},
-		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandler(cfg.adminToken), Limits: lim, ReadyPath: "/readyz"})
+		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandler(cfg.adminToken), Limits: lim,
+			ReadyPath: "/readyz", Ready: gw.ReadyHandler()})
 	if err != nil {
 		return err
 	}

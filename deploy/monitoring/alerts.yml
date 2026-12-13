@@ -107,6 +107,15 @@ groups:
         annotations:
           summary: Upstream {{ $labels.upstream }} fails more than once every ten seconds.
           description: Calls to its tools answer with upstream errors.
+      - alert: AuthzMCPUpstreamCircuitOpen
+        expr: |
+          max by (upstream) (toolgate_upstream_breaker_state) == 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Upstream {{ $labels.upstream }}'s circuit breaker has been open for 5 minutes.
+          description: Its calls, reads and prompt gets are refused with 503 -31013 while probes keep failing; the admin /readyz shows when the next probe goes through.
       - alert: AuthzMCPUpstreamSlow
         expr: |
           histogram_quantile(0.99, sum by (le) (rate(authz_stage_duration_seconds_bucket{stage="mcp.upstream"}[5m]))) > 5

@@ -417,6 +417,29 @@ changes", has the details; `authz mcpfake` sends the announcement on each
 rugpull and restore with `MCPFAKE_LIST_CHANGED=1` (and `MCPFAKE_LEGACY=1`
 makes it a handshake-era server, so the gateway keeps a stream open to it).
 
+Each upstream has a circuit breaker. After `failure_threshold` failures in a
+row (default 5) it opens: for `open_seconds` (default 30) every call, read
+and prompt get to that upstream is refused at once with 503 `-31013` and a
+`Retry-After`, without waiting on a timeout, and its lists stay as last
+fetched. Then one request goes through as a probe. If it succeeds the
+breaker closes; if it fails it opens again for twice as long, up to
+`max_open_seconds` (default 300). A failure is the upstream not answering
+(a timeout, a cut connection, an HTTP error, an exited stdio process); an
+answer, even a JSON-RPC or tool error, is a success. A call that needs an
+approval is refused before its grant is used, so the retry still has it.
+
+```json
+"upstreams": [{"name": "files", "url": "http://files:9000/mcp",
+               "breaker": {"failure_threshold": 5, "open_seconds": 30, "max_open_seconds": 300}}]
+```
+
+The admin listener's `GET /readyz` shows every breaker:
+`{"status":"ready","upstreams":{"files":{"state":"open","failures":5,"retry_after_seconds":21,"open_seconds":30,"opened":1,"last_failure":"..."}}}`.
+An open breaker does not make the gateway unready, since every replica
+shares the upstream; `toolgate_upstream_breaker_state` and
+`toolgate_upstream_breaker_transitions_total` count it, and the
+`AuthzMCPUpstreamCircuitOpen` alert fires after five minutes open.
+
 `authz mcpfake` can play every kind of upstream the gateway handles:
 `MCPFAKE_RESOURCES=1` serves the sandbox's files as `file:///` resources,
 `MCPFAKE_PROMPTS=1` serves two prompts (the rugpull changes one of them),
@@ -739,7 +762,8 @@ rate limited (429), `-31003` daily quota (429), `-31004` approval pending,
 (502), `-31008` upstream timeout (504), `-31009` upstream busy (429), `-31010`
 audit log unavailable (503), `-31011` result refused by a rule's deny
 patterns (200, as a policy denial), `-31012` relationship check unavailable
-(503). Protocol errors use the specification's codes:
+(503), `-31013` upstream paused by its circuit breaker (503, with
+`Retry-After`). Protocol errors use the specification's codes:
 `-32020` header mismatch, `-32022` unsupported version, `-32602` invalid params
 or unknown tool. Clients in a 2025 session get every JSON-RPC error with
 HTTP 200, as those revisions expect, and still get `Retry-After`.

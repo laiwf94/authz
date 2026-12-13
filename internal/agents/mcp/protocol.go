@@ -109,6 +109,7 @@ const (
 	CodeAuditUnavailable = -31010
 	CodeResultRefused    = -31011 // a result rule's deny pattern matched the result
 	CodeCheckUnavailable = -31012 // a relationship check could not be made
+	CodeUpstreamOpen     = -31013 // the upstream's circuit breaker is open
 )
 
 // Implementation identifies a client or server (clientInfo / serverInfo).

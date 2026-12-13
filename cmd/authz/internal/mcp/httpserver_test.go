@@ -37,7 +37,7 @@ func TestRunTLSAndDrain(t *testing.T) {
 	if code, _ := get(gw + "/healthz"); code != 200 {
 		t.Fatalf("agent listener over TLS: %d", code)
 	}
-	if code, body := get(admin + "/readyz"); code != 200 || body != `{"status":"ready"}`+"\n" {
+	if code, body := get(admin + "/readyz"); code != 200 || body != `{"status":"ready","upstreams":{"fake":{"state":"closed","failures":0,"opened":0}}}`+"\n" {
 		t.Fatalf("admin readyz: %d %q", code, body)
 	}
 	if code, _ := get(admin + "/admin/audit/head"); code != 200 {

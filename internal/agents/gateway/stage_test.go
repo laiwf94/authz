@@ -123,7 +123,7 @@ func TestToolCallStagesApprovalAndFailure(t *testing.T) {
 	// A list that fails is an error of its own stage.
 	listFails.Store(true)
 	before := stageCounts(e.gw)
-	_, err := e.gw.toolsOf(context.Background(), &upstream{cfg: e.gw.upstreams().get("bad").cfg, client: e.gw.upstreams().get("bad").client})
+	_, err := e.gw.toolsOf(context.Background(), &upstream{cfg: e.gw.upstreams().get("bad").cfg, client: e.gw.upstreams().get("bad").client, br: e.gw.upstreams().get("bad").br})
 	if err == nil {
 		t.Fatal("a failing tools/list succeeded")
 	}

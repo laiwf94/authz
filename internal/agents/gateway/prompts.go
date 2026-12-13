@@ -95,9 +95,17 @@ func (g *Gateway) loadPrompts(ctx context.Context, u *upstream, wait bool) (map[
 		}
 		return nil, lastErr
 	}
+	bt, ok, _ := u.br.allow()
+	if !ok {
+		if list != nil {
+			return list, nil
+		}
+		return nil, errBreakerOpen{u.cfg.Name}
+	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
 	defs, err := u.client.ListPrompts(cctx)
+	u.br.done(bt, resultOf(ctx, err))
 	if err != nil {
 		g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", u.cfg.Name, "op", "prompts/list"), "Failed upstream requests.")
 		g.log.Error("listing upstream prompts failed", "upstream", u.cfg.Name, "error", err.Error())
@@ -310,9 +318,16 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 		return nil, e
 	}
 	defer u.sem.Release()
+	bt, ok, retry := u.br.allow()
+	if !ok {
+		g.quota.Refund(id.AgentID)
+		finish("upstream_open", nil)
+		return nil, breakerOpenErr(upName, retry)
+	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
 	defer cancel()
 	res, err := u.client.GetPrompt(cctx, promptName, args)
+	u.br.done(bt, resultOf(ctx, err))
 	if err != nil {
 		return nil, g.upstreamFailure(upName, "prompts/get", d.RuleID, err, d.Output, finish)
 	}

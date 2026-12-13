@@ -553,6 +553,40 @@
           "legendFormat": "dropped {{reason}}"
         }
       ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Upstream circuit breakers",
+      "description": "Each upstream's breaker (0 closed, 1 half-open, 2 open) and requests it refused.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 51
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (upstream) (toolgate_upstream_breaker_state)",
+          "legendFormat": "{{upstream}} state"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (upstream) (increase(toolgate_tool_calls_total{outcome=\"upstream_open\"}[$__rate_interval]))",
+          "legendFormat": "{{upstream}} calls refused"
+        }
+      ]
     }
   ]
 }

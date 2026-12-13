@@ -51,6 +51,8 @@ toolgate_stdio_exits_total counter upstream
 toolgate_tool_calls_total counter outcome tool upstream
 toolgate_tools_quarantined gauge
 toolgate_tools_quarantined_total counter
+toolgate_upstream_breaker_state gauge upstream
+toolgate_upstream_breaker_transitions_total counter state upstream
 toolgate_upstream_errors_total counter op upstream
 wicket_audit_failures_total counter
 wicket_audit_records_total counter event
