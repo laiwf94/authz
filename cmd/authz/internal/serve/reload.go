@@ -56,7 +56,7 @@ func grantdVars(getenv func(string) string) []string {
 	for _, k := range []string{"GRANTD_ADDR", "GRANTD_DATA_DIR", "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_CACHE_SIZE",
 		"GRANTD_RETENTION", "GRANTD_LOG_LEVEL", "GRANTD_AUDIT_LOG", "GRANTD_AUDIT_CHECKS",
 		"GRANTD_AUDIT_ROTATE_BYTES", "GRANTD_AUDIT_ROTATE_AGE", "GRANTD_KEY_RATE", "GRANTD_KEY_BURST",
-		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP"} {
+		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP", "GRANTD_STORAGE"} {
 		if getenv(k) != "" && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
@@ -142,6 +142,9 @@ func restartOnly(a, b config) []string {
 	}
 	if a.dataDir != b.dataDir {
 		out = append(out, "data_dir")
+	}
+	if a.storage != b.storage {
+		out = append(out, "storage")
 	}
 	if !slices.EqualFunc(append([][]byte{a.tokenKey}, a.oldTokens...), append([][]byte{b.tokenKey}, b.oldTokens...),
 		func(x, y []byte) bool { return string(x) == string(y) }) {

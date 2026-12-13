@@ -160,6 +160,26 @@ link the roadmap issue they come from.
   A/A run moved at most 1.8%. A 44% to 70% slower check failed all five
   check timings at p 0.00047. The bench workflow's `demo` job runs it when
   the gate, its thresholds or the check engine change.
+- **Relationships on disk** ([#89](https://github.com/laiwf94/authz/issues/89)).
+  `GRANTD_STORAGE=disk` (`$.serve.storage`) makes `authz serve` keep
+  relationships, schema and history in a disk store in `GRANTD_DATA_DIR`
+  (`internal/platform/diskstore`). The store holds sorted segments with
+  block indexes and bloom filters, levelled compaction and a crash-safe
+  manifest. Reads happen in place, so the data can outgrow memory, and a
+  restart opens the store without replaying it. Every commit is fsynced
+  before it is acknowledged, and `GRANTD_RETENTION` applies across
+  restarts. `log`, the write-ahead log, stays the default. Each kind
+  refuses a directory the other wrote, both when starting and in
+  `authz check`. At 100M relationships (3.1 GiB on disk, 4 vCPUs) the
+  server listens 0.35 s after it starts, holds 533 MiB resident and
+  answers checks over HTTP at p50 13 ms and p99 107 ms. `authzdisk serve`
+  checks a loaded store end to end across a write and a restart. The
+  bench workflow runs it, and `authzgate limits` holds 10M check latency,
+  RSS, size and open time to limits.
+- The authorization store, the agents gateway's approvals and pins, and
+  sign-in sessions sit on one storage interface (`storage.MVCC`), with a
+  conformance suite run against the memory and disk stores. The disk store
+  passes crash tests cut at every byte of a flush and a compaction.
 - Known difference, [#257](https://github.com/laiwf94/authz/issues/257): on
   a cycle that carries a caveat, a subject lookup can name more missing
   parameters than a check for the same subject. The permissionship agrees.

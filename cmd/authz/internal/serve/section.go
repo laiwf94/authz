@@ -36,6 +36,10 @@ type Settings struct {
 	Addr string `json:"addr"`
 	// DataDir is GRANTD_DATA_DIR; empty keeps data in memory only.
 	DataDir string `json:"data_dir"`
+	// Storage is GRANTD_STORAGE: how data_dir holds the data, "log" (a
+	// write-ahead log replayed into memory) or "disk" (a disk store read
+	// in place). "disk" needs data_dir.
+	Storage string `json:"storage"`
 	// APIKeys is GRANTD_API_KEYS: comma-separated bearer keys.
 	APIKeys pcfg.Secret `json:"api_keys"`
 	// TokenKey is GRANTD_TOKEN_KEY: 64 hex characters, or a comma-separated
@@ -110,6 +114,7 @@ func Section() pcfg.Section {
 
 func defaultSettings(s *Settings) {
 	s.Addr = ":8080"
+	s.Storage = StorageLog
 	s.CacheSize = 100_000
 	s.Retention = store.DefaultRetention
 	s.LogLevel = "info"
@@ -122,10 +127,18 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 	if _, _, err := net.SplitHostPort(s.Addr); err != nil {
 		c.Errorf(c.Field("addr"), "%v", err)
 	}
+	switch {
+	case s.Storage != StorageLog && s.Storage != StorageDisk:
+		c.Errorf(c.Field("storage"), "must be %q or %q, not %q", StorageLog, StorageDisk, s.Storage)
+	case s.Storage == StorageDisk && s.DataDir == "":
+		c.Errorf(c.Field("storage"), "%q needs data_dir", StorageDisk)
+	}
 	if s.DataDir != "" {
 		if fi, err := os.Stat(s.DataDir); err == nil && !fi.IsDir() {
 			c.Errorf(c.Field("data_dir"), "%s exists and is not a directory", s.DataDir)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.Errorf(c.Field("data_dir"), "%v", err)
+		} else if err := checkLayout(s.DataDir, s.Storage); err != nil {
 			c.Errorf(c.Field("data_dir"), "%v", err)
 		}
 	}
@@ -220,7 +233,7 @@ func (s *Settings) tlsFiles() *httpserver.TLSFiles {
 // settingsConfig is the configuration a checked section starts the server
 // with, the same one loadConfig builds from the GRANTD_ variables.
 func settingsConfig(s *Settings) (config, error) {
-	c := config{addr: s.Addr, dataDir: s.DataDir, auditLog: s.AuditLog, auditChk: s.AuditChecks, cacheSize: s.CacheSize,
+	c := config{addr: s.Addr, dataDir: s.DataDir, storage: s.Storage, auditLog: s.AuditLog, auditChk: s.AuditChecks, cacheSize: s.CacheSize,
 		retention: store.Revision(s.Retention), apiKeys: splitList(s.APIKeys.Value()),
 		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge)}
 	if len(c.apiKeys) == 0 {

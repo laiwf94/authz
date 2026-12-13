@@ -134,6 +134,13 @@ $ go run ./cmd/authz serve                     # in memory; add GRANTD_DATA_DIR 
 $ ./examples/demo.sh                           # writes a schema and data, then runs checks
 ```
 
+With `GRANTD_DATA_DIR` alone, the data is a write-ahead log replayed into
+memory at start. `GRANTD_STORAGE=disk` keeps it instead in a disk store of
+sorted segments that is read in place, so the relationships can outgrow
+memory and a restart does not replay them: a 100-million-relationship store
+is listed below under "On disk". Each kind refuses a directory the other
+wrote.
+
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
 the address in `AUTHZ_URL` (default `http://localhost:8080`):
 
@@ -721,6 +728,16 @@ chain of folders, each folder holding 20 unrelated viewers:
 
 Cached results never go stale: the cache key includes the snapshot revision, and a
 snapshot never changes.
+
+### On disk
+
+With `GRANTD_STORAGE=disk`, on a 4-vCPU container, `authz serve` over a
+store of 100 million relationships (3.1 GiB on disk) starts listening in
+0.35 s, holds 533 MiB resident and answers checks over HTTP at p50 13 ms
+and p99 107 ms. Each check reads the member lists of the largest groups in
+full. A write survives SIGTERM and a restart. `authzdisk serve` measures
+this ([docs/DESIGN.md](docs/DESIGN.md#serving-from-disk-grantd_storagedisk)),
+and CI runs it at 10 million on every push.
 
 ## Benchmarks
 

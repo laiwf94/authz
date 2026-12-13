@@ -367,7 +367,7 @@ func Measure(ctx context.Context, dir string, opts MeasureOptions) (Result, erro
 	defer st.Close()
 	res.OpenSeconds = round(time.Since(start).Seconds(), 3)
 	if got := uint64(st.Head()); got != man.Revision {
-		return Result{}, fmt.Errorf("the store opened at revision %d, the load ended at %d", got, man.Revision)
+		return Result{}, fmt.Errorf("the store opened at revision %d, the manifest records %d", got, man.Revision)
 	}
 	tokens, err := token.NewIssuer(make([]byte, 32))
 	if err != nil {

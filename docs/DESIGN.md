@@ -258,6 +258,47 @@ container, reading one object's 10 subjects out of 100,000 relationships
 takes 2.6 µs from the index, 4.3 µs from a `memstore` and 4.3 µs from a
 compacted `diskstore`.
 
+### Serving from disk (GRANTD_STORAGE=disk)
+
+`authz serve` opens the store over a `diskstore` in `GRANTD_DATA_DIR` when
+`GRANTD_STORAGE` (or `$.serve.storage`) is `disk`; `log`, the default, keeps
+the write-ahead log and the in-memory index. The disk store fsyncs every
+commit before the write is acknowledged, as the log does, and
+`GRANTD_RETENTION` bounds the history it keeps across restarts. A restart
+does not replay the relationships: Open reads the manifest, the segments'
+indexes and the log of the memtable that was not yet flushed, then one
+commit time per retained revision. The server logs `store on disk` with the
+revision, segments, bytes and the time it took to open.
+
+A directory holds one kind. Opened as the other kind it would look empty
+and take writes into a second, separate copy, so `authz serve` and
+`authz check` refuse a `disk` directory that holds `grantd.wal`
+(`store.HasLog`) and a `log` directory that holds a disk store's lock,
+manifest, segments or logs (`diskstore.Holds`). The disk store's lock also
+refuses a second server on the same directory. `storage` applies on
+restart, like `data_dir`.
+
+**End to end at 100M** (`authzdisk serve`, bench/disk/serve.go). After
+`authzdisk load` writes a dataset, `serve` starts the authz binary with
+`GRANTD_STORAGE=disk` over it in a process of its own and fails unless the
+store opens at the load's revision and every sampled check (owners edit,
+banned users cannot view) is answered rightly over HTTP, fully consistent.
+It then times drawn checks over HTTP, reads the server's VmRSS and VmHWM,
+writes a relationship the dataset lacks, reads it back with the write's
+token, stops the server with SIGTERM (exit 0 required), starts it again and
+requires the next revision, the write and every sampled answer. The bench
+workflow's disk job runs it on the 10m store the limits step loaded, and at
+100m when dispatched with `disk_100m`. On the 4-vCPU dev container, at
+100m (99,999,998 relationships, 3.1 GiB on disk, loaded in 318 s) the
+server listened 0.35 s after it started, at revision 100,001, and answered
+all 1,000 sampled checks rightly. 20,000 drawn checks over HTTP from 4
+clients ran at 166/s with p50 13.1 ms, p99 107 ms and p99.9 147 ms (the
+engine alone gave 11.3 ms and 102 ms: HTTP adds little next to reading the
+largest groups' member lists). The server held 533 MiB resident (peak
+857 MiB). After the write and SIGTERM it listened again in 0.34 s at
+revision 100,002 with 1,001 answers right. The log storage would replay
+all 100M relationships into memory instead.
+
 ### Approvals and pins on a storage.MVCC
 
 The agents track's approvals and pins can live in the same kind of store:
@@ -2226,7 +2267,7 @@ Each subcommand defines its section next to the code that runs it
 puts the three together for `authz check -config`.
 
 - *serve* holds the `GRANTD_*` settings by their `AUTHZ_SERVE_*` names:
-  `addr`, `data_dir`, `api_keys` and `token_key` (secrets), `cache_size`,
+  `addr`, `data_dir`, `storage`, `api_keys` and `token_key` (secrets), `cache_size`,
   `retention`, `log_level`, `audit_log`, `key_rate` (a number, so the
   platform reads `float64` members), `key_burst`, and the `GRANTD_TLS_*`
   and `GRANTD_DRAIN_*` settings as `tls_cert`, `tls_key`, `tls_client_ca`,

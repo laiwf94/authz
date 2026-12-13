@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -115,5 +116,56 @@ func TestLoadAndMeasure(t *testing.T) {
 		if code, _, errs := runDisk(t, args...); code != 1 {
 			t.Errorf("%q: exit %d\n%s", args, code, errs)
 		}
+	}
+}
+
+func TestServeMode(t *testing.T) {
+	if code, _, errs := runDisk(t, "serve", "-dir", t.TempDir()); code != 2 || !strings.Contains(errs, "-authz for serve") {
+		t.Fatalf("serve without -authz: exit %d\n%s", code, errs)
+	}
+	dir := filepath.Join(t.TempDir(), "d")
+	if code, _, errs := runDisk(t, "load", "-dir", dir, "-size", "2k"); code != 0 {
+		t.Fatalf("load: exit %d\n%s", code, errs)
+	}
+	fake := filepath.Join(t.TempDir(), "authz")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho no store >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := runDisk(t, "serve", "-dir", dir, "-authz", fake, "-checks", "10")
+	if code != 1 || !strings.Contains(errs, "authzdisk serve: authz serve exited before listening: exit status 1: no store") {
+		t.Fatalf("a server that fails: exit %d\n%s", code, errs)
+	}
+}
+
+// serve through the real binary prints its summary and writes its result.
+func TestServeModeEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds authz")
+	}
+	bin := filepath.Join(t.TempDir(), "authz")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/authz")
+	build.Dir = filepath.Join("..", "..", "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	dir := filepath.Join(t.TempDir(), "d")
+	if code, _, errs := runDisk(t, "load", "-dir", dir, "-size", "5k"); code != 0 {
+		t.Fatalf("load: exit %d\n%s", code, errs)
+	}
+	result := filepath.Join(t.TempDir(), "serve.json")
+	code, out, errs := runDisk(t, "serve", "-dir", dir, "-authz", bin, "-checks", "300", "-warmup", "30", "-workers", "2", "-o", result)
+	if code != 0 || !strings.Contains(errs, "authz serve on disk (5k, ") || !strings.Contains(errs, "restarted in") {
+		t.Fatalf("serve: exit %d\n%s", code, errs)
+	}
+	var r disk.ServeResult
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(result)
+	if err != nil || string(b) != out {
+		t.Fatalf("result file %q, %v", b, err)
+	}
+	if r.Checks != 300 || r.Workers != 2 || r.Restart.Revision != r.Revision+1 || r.Verified == 0 {
+		t.Fatalf("result %+v", r)
 	}
 }

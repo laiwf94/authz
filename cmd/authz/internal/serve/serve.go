@@ -4,6 +4,9 @@
 //
 //	GRANTD_ADDR        listen address (default ":8080")
 //	GRANTD_DATA_DIR    directory for the write-ahead log; empty keeps data in memory only
+//	GRANTD_STORAGE     how GRANTD_DATA_DIR holds the data: "log" (the default), a write-ahead
+//	                   log replayed into memory at start, or "disk", a disk store of sorted
+//	                   segments read in place, for more relationships than fit in memory
 //	GRANTD_API_KEYS    comma-separated bearer keys, each at least 16 characters (required)
 //	GRANTD_TOKEN_KEY   64 hex characters used to sign consistency tokens; required with GRANTD_DATA_DIR.
 //	                   A comma-separated list rotates: the first key signs, the rest still verify
@@ -58,6 +61,7 @@ import (
 	"github.com/laiwf94/authz/internal/authz/token"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
+	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/httpserver"
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/logging"
@@ -82,6 +86,10 @@ Without a file, configuration comes from the environment, as grantd's did:
 
   GRANTD_ADDR        listen address (default ":8080")
   GRANTD_DATA_DIR    directory for the write-ahead log; empty keeps data in memory only
+  GRANTD_STORAGE     how GRANTD_DATA_DIR holds the data: "log" (the default), a write-ahead
+                     log replayed into memory at start, or "disk", a disk store of sorted
+                     segments read in place, for more relationships than fit in memory.
+                     Each refuses a directory the other wrote
   GRANTD_API_KEYS    comma-separated bearer keys, each at least 16 characters (required)
   GRANTD_TOKEN_KEY   64 hex characters used to sign consistency tokens; required with GRANTD_DATA_DIR.
                      A comma-separated list rotates: the first key signs, the rest still verify
@@ -175,6 +183,8 @@ func Check(getenv func(string) string) []error {
 			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %s exists and is not a directory", cfg.dataDir))
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %v", err))
+		} else if err := checkLayout(cfg.dataDir, cfg.storage); err != nil {
+			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %v", err))
 		}
 	}
 	if cfg.http.TLS != nil {
@@ -188,6 +198,7 @@ func Check(getenv func(string) string) []error {
 type config struct {
 	addr        string
 	dataDir     string
+	storage     string // GRANTD_STORAGE: StorageLog or StorageDisk
 	apiKeys     []string
 	tokenKey    []byte      // signs consistency tokens
 	oldTokens   [][]byte    // the rest of GRANTD_TOKEN_KEY: verify only
@@ -204,11 +215,20 @@ type config struct {
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
-	c := config{addr: ":8080", cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy}
+	c := config{addr: ":8080", storage: StorageLog, cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy}
 	if v := getenv("GRANTD_ADDR"); v != "" {
 		c.addr = v
 	}
 	c.dataDir = getenv("GRANTD_DATA_DIR")
+	if v := getenv("GRANTD_STORAGE"); v != "" {
+		if v != StorageLog && v != StorageDisk {
+			return c, fmt.Errorf("GRANTD_STORAGE must be %q or %q, not %q", StorageLog, StorageDisk, v)
+		}
+		c.storage = v
+	}
+	if c.storage == StorageDisk && c.dataDir == "" {
+		return c, errors.New("GRANTD_STORAGE=disk needs GRANTD_DATA_DIR")
+	}
 	c.auditLog = getenv("GRANTD_AUDIT_LOG")
 	if v := getenv("GRANTD_AUDIT_CHECKS"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -365,6 +385,76 @@ func ringTokens(ctx context.Context, h part.Host, cfg config, log *slog.Logger) 
 	return tokens, stopped, nil
 }
 
+// The values of GRANTD_STORAGE and $.serve.storage.
+const (
+	// StorageLog keeps the data in a write-ahead log in the data
+	// directory, replayed into the in-memory index at start: every
+	// relationship is held in memory.
+	StorageLog = "log"
+	// StorageDisk keeps the data in a disk store (internal/platform/diskstore)
+	// in the data directory: sorted segments with block indexes and bloom
+	// filters, read in place, so the relationships may exceed memory.
+	StorageDisk = "disk"
+)
+
+// checkLayout refuses a data directory that holds the other storage's
+// files: opened as the wrong kind it would look empty, and writes to it
+// would start a second, separate copy of the data.
+func checkLayout(dir, storage string) error {
+	hasLog, err := store.HasLog(dir)
+	if err != nil {
+		return err
+	}
+	hasDisk, err := diskstore.Holds(dir)
+	if err != nil {
+		return err
+	}
+	switch {
+	case storage == StorageDisk && hasLog:
+		return fmt.Errorf("%s holds a write-ahead log, not a disk store; it needs storage %q, or a new directory for %q", dir, StorageLog, StorageDisk)
+	case storage != StorageDisk && hasDisk:
+		return fmt.Errorf("%s holds a disk store, not a write-ahead log; it needs storage %q", dir, StorageDisk)
+	}
+	return nil
+}
+
+// openStore opens the store cfg describes. With StorageDisk the disk
+// store fsyncs every commit before it returns, as the write-ahead log
+// does. The function returned closes both.
+func openStore(cfg config, log *slog.Logger) (*store.Store, func(), error) {
+	if cfg.dataDir != "" {
+		if err := checkLayout(cfg.dataDir, cfg.storage); err != nil {
+			return nil, nil, err
+		}
+	}
+	if cfg.storage != StorageDisk {
+		st, err := store.Open(store.Options{Dir: cfg.dataDir, Retention: cfg.retention})
+		if err != nil {
+			return nil, nil, err
+		}
+		return st, func() { st.Close() }, nil
+	}
+	start := time.Now()
+	ds, err := diskstore.Open(cfg.dataDir, diskstore.Options{})
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(store.Options{Storage: ds, Retention: cfg.retention})
+	if err != nil {
+		ds.Close()
+		return nil, nil, err
+	}
+	stats := ds.Stats()
+	log.Info("store on disk", "data_dir", cfg.dataDir, "revision", uint64(st.Head()), "segments", stats.Segments,
+		"segment_bytes", stats.SegmentBytes, "log_files", stats.LogFiles, "open_seconds", time.Since(start).Seconds())
+	return st, func() {
+		st.Close()
+		if err := ds.Close(); err != nil {
+			log.Error("closing the disk store failed", "data_dir", cfg.dataDir, "error", err.Error())
+		}
+	}, nil
+}
+
 // ConfigEnv names the platform configuration file when -config is not
 // given.
 const ConfigEnv = "AUTHZ_CONFIG"
@@ -442,11 +532,11 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			return err
 		}
 	}
-	st, err := store.Open(store.Options{Dir: cfg.dataDir, Retention: cfg.retention})
+	st, closeStore, err := openStore(cfg, log)
 	if err != nil {
 		return fmt.Errorf("opening store: %w", err)
 	}
-	defer st.Close()
+	defer closeStore()
 	// A malformed signing key stops the subcommand even without a log of
 	// its own to sign: the key is the platform's.
 	signing, err := part.AuditSigningFromEnv(getenv)

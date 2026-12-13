@@ -368,6 +368,33 @@ func (s *Store) walOptions() wal.Options[record] {
 func segName(seq uint64) string { return fmt.Sprintf("%020d.seg", seq) }
 func logName(seq uint64) string { return fmt.Sprintf("%020d.log", seq) }
 
+// Holds reports whether dir holds a disk store's files: its lock, its
+// manifest, a segment or a log file. A directory that does not exist
+// holds none.
+func Holds(dir string) (bool, error) {
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if name == "LOCK" || name == manifestName {
+			return true, nil
+		}
+		base, ext, ok := strings.Cut(name, ".")
+		if !ok || len(base) != 20 || (ext != "seg" && ext != "log") {
+			continue
+		}
+		if _, err := strconv.ParseUint(base, 10, 64); err == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Open opens the store in dir, creating the directory when it is missing.
 func Open(dir string, opts Options) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {

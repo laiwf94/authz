@@ -4,6 +4,7 @@
 //	authzdisk load    -dir DIR -size SIZE [-seed N] [-batch N]
 //	authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
 //	authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
+//	authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
 //
 // load writes the seeded dataset of SIZE (1m, 10m, 100m or a count) into a
 // new disk store under DIR and closes it. measure opens it again in this
@@ -11,7 +12,11 @@
 // process's memory, then prints and writes the result as JSON. run loads
 // DIR unless it already holds a store of SIZE, then runs measure in a
 // child process, so the memory measured is a process that only opened the
-// store and served checks, not one that loaded it.
+// store and served checks, not one that loaded it. serve checks the
+// loaded store end to end through the authz binary BIN: "authz serve"
+// with GRANTD_STORAGE=disk opens it, answers the sampled checks and timed
+// drawn checks over HTTP, takes a write, and is stopped with SIGTERM and
+// started again, which must keep the write (bench/disk.Serve).
 //
 // The exit status is 0 on success, 1 when a measurement fails (a wrong
 // answer, a store that does not open) and 2 for bad flags.
@@ -44,6 +49,7 @@ const usage = `usage:
   authzdisk load    -dir DIR -size SIZE [-seed N] [-batch N]
   authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
   authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
+  authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
 `
 
 // self is the program run for run's child; a variable for tests.
@@ -77,12 +83,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fs.Uint64Var(&mo.Seed, "check-seed", 1, "seed of the drawn checks")
 		out = fs.String("o", "", "also write the result to `FILE`")
 	}
+	var so disk.ServeOptions
+	if mode == "serve" {
+		fs.StringVar(&so.Binary, "authz", "", "the authz `binary` to run serve from (required)")
+		fs.IntVar(&so.Checks, "checks", 20_000, "timed checks over HTTP")
+		fs.IntVar(&so.Warmup, "warmup", 2_000, "untimed checks first")
+		fs.IntVar(&so.Workers, "workers", 0, "concurrent clients (default GOMAXPROCS)")
+		fs.Float64Var(&so.Zipf, "zipf", 1.1, "Zipf exponent for documents and users, above 1; 0 draws uniformly")
+		fs.Uint64Var(&so.Seed, "check-seed", 1, "seed of the drawn checks")
+		out = fs.String("o", "", "also write the result to `FILE`")
+		so.Log = stderr
+	}
 	var cpuprofile *string
 	if mode == "measure" {
 		cpuprofile = fs.String("cpuprofile", "", "write a CPU profile of the checks to `FILE`")
 	}
 	switch mode {
-	case "load", "measure", "run":
+	case "load", "measure", "run", "serve":
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -90,8 +107,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") {
-		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, and -size for load and run; no arguments\n", mode)
+	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") || (mode == "serve" && so.Binary == "") {
+		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, -size for load and run, -authz for serve; no arguments\n", mode)
 		return 2
 	}
 	fail := func(err error) int {
@@ -129,6 +146,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return fail(err)
 		}
 		return emit(stdout, stderr, r, *out, true)
+	case "serve":
+		r, err := disk.Serve(ctx, *dir, so)
+		if err != nil {
+			return fail(err)
+		}
+		b, _ := json.MarshalIndent(r, "", "  ")
+		b = append(b, '\n')
+		if *out != "" {
+			if err := os.WriteFile(*out, b, 0o644); err != nil {
+				return fail(err)
+			}
+		}
+		printServe(stderr, r)
+		stdout.Write(b)
+		return 0
 	}
 
 	// run
@@ -194,6 +226,15 @@ func printSummary(w io.Writer, r disk.Result) {
 		"%d checks on %d workers, %.0f/s, p50 %.1f us, p99 %.1f us, p99.9 %.1f us; RSS %s, peak %s, Go heap %s\n",
 		r.Size, r.Relationships, mib(r.DiskBytes), r.OpenSeconds, r.Verified, r.Checks, r.Workers, r.PerSecond,
 		r.Latency.P50/1e3, r.Latency.P99/1e3, r.Latency.P999/1e3, mib(r.Memory.RSS), mib(r.Memory.PeakRSS), mib(int64(r.Memory.HeapInuse)))
+}
+
+func printServe(w io.Writer, r disk.ServeResult) {
+	fmt.Fprintf(w, "authz serve on disk (%s, %d relationships, %s): listening in %.3f s at revision %d, %d sampled answers right; "+
+		"%d checks over HTTP on %d clients, %.0f/s, p50 %.1f us, p99 %.1f us, p99.9 %.1f us; server RSS %s, peak %s; "+
+		"wrote %s, restarted in %.3f s at revision %d with %d answers right\n",
+		r.Size, r.Relationships, mib(r.DiskBytes), r.ReadySeconds, r.Revision, r.Verified, r.Checks, r.Workers, r.PerSecond,
+		r.Latency.P50/1e3, r.Latency.P99/1e3, r.Latency.P999/1e3, mib(r.Server.RSS), mib(r.Server.PeakRSS),
+		r.Restart.Relationship, r.Restart.ReadySeconds, r.Restart.Revision, r.Restart.Verified)
 }
 
 func mib(n int64) string { return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20)) }

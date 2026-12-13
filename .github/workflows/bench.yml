@@ -22,7 +22,9 @@
 # fresh process and fails if check latency, resident memory, size on disk
 # or the time to open exceed the disk metrics' limits in thresholds.json.
 # Run by hand with `disk_100m` set, it does the same at 100m (about 3 GB
-# on disk) instead of gating.
+# on disk) instead of gating. Then `authzdisk serve` runs the authz binary
+# over that store with GRANTD_STORAGE=disk and checks it over HTTP across
+# a write and a restart.
 name: bench
 
 on:
@@ -162,9 +164,22 @@ jobs:
         run: |
           df -h "$RUNNER_TEMP"
           go run ./bench/cmd/authzgate limits -size "$SIZE" -work "$RUNNER_TEMP/disk" -o "$RUNNER_TEMP/disk.json"
+      # The same store served by the authz binary end to end (#89):
+      # `authz serve` with GRANTD_STORAGE=disk opens it, answers every
+      # sampled check and timed checks over HTTP, takes a write, and is
+      # stopped with SIGTERM and started again, which must keep the write.
+      - name: Serve from disk
+        env:
+          SIZE: ${{ (github.event_name == 'workflow_dispatch' && inputs.disk_100m) && '100m' || '10m' }}
+        run: |
+          go build -o "$RUNNER_TEMP/authz" ./cmd/authz
+          go run ./bench/cmd/authzdisk serve -dir "$RUNNER_TEMP/disk/disk-$SIZE" -authz "$RUNNER_TEMP/authz" \
+            -o "$RUNNER_TEMP/disk-serve.json" > /dev/null
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bench-disk
-          path: ${{ runner.temp }}/disk.json
+          path: |
+            ${{ runner.temp }}/disk.json
+            ${{ runner.temp }}/disk-serve.json
           if-no-files-found: ignore

@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -63,6 +65,22 @@ type caveatedRel struct {
 type expiringRel struct {
 	Relationship Relationship `json:"relationship"`
 	ExpiresAt    int64        `json:"expires_at"`
+}
+
+// HasLog reports whether dir holds the write-ahead log that Open without
+// Options.Storage keeps there, or the temporary file a checkpoint leaves
+// while it replaces it. A directory that does not exist holds none.
+func HasLog(dir string) (bool, error) {
+	for _, name := range []string{walName, walName + ".tmp"} {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		switch {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 var walOptions = wal.Options[walRecord]{Sync: wal.SyncAlways, MaxRecord: maxRecordSize}
