@@ -318,21 +318,21 @@ type Store struct {
 	log     *wal.Stream[record]
 	nextSeq atomic.Uint64
 
-	mu         sync.RWMutex
-	cur        *version
-	head       storage.Revision
-	minRev     storage.Revision
-	closed     bool
-	changed    chan struct{} // closed and replaced on every commit
-	flushed    chan struct{} // closed and replaced when a flush or compaction ends
-	flushErr   error         // the last flush's error, until one succeeds
+	mu       sync.RWMutex
+	cur      *version
+	head     storage.Revision
+	minRev   storage.Revision
+	closed   bool
+	changed  chan struct{} // closed and replaced on every commit
+	flushed  chan struct{} // closed and replaced when a flush or compaction ends
+	flushErr error         // the last flush's error, until one succeeds
 	// Flush attempts started, and the number of the one flushErr came
 	// from, so Flush reports only a failure that began after it was
 	// called.
 	flushAttempts, flushErrAttempt uint64
-	compactErr error         // the last compaction's error, until one succeeds
-	logSeqs    []uint64      // the log files on disk, oldest first
-	cstats     compactionStats
+	compactErr                     error    // the last compaction's error, until one succeeds
+	logSeqs                        []uint64 // the log files on disk, oldest first
+	cstats                         compactionStats
 
 	// manMu orders manifest writes and the changes to the version's
 	// segments that go with them; it guards man and strays.
