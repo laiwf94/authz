@@ -154,3 +154,64 @@ func TestDetectRunner(t *testing.T) {
 		t.Fatalf("commit = %q", c)
 	}
 }
+
+// TestLimits builds this module's authzdisk and holds a small dataset on
+// disk to limits, one generous and one no store can meet.
+func TestLimits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds authzdisk and loads a dataset")
+	}
+	file := filepath.Join(t.TempDir(), "t.json")
+	write := func(p99 float64) {
+		body := fmt.Sprintf(`{
+  "settings": {"baseline_runs": 5, "compare_rounds": 5, "band_k": 3, "alpha": 0.01, "benchtime": "1x", "serve": {},
+    "disk": {"3k": {"checks": 300, "warmup": 30, "workers": 2, "zipf": 1.1, "cache": 100}}},
+  "metrics": [
+    {"name": "work ns/op", "source": "go", "package": "p", "bench": "BenchmarkWork", "stat": "ns/op", "floor": 3},
+    {"name": "disk-3k/check p99", "source": "disk", "size": "3k", "stat": "p99", "limit": %g},
+    {"name": "disk-3k/peak rss", "source": "disk", "size": "3k", "stat": "peak_rss", "limit": 4294967296},
+    {"name": "disk-3k/disk", "source": "disk", "size": "3k", "stat": "disk_bytes", "limit": 104857600},
+    {"name": "disk-3k/open", "source": "disk", "size": "3k", "stat": "open", "limit": 10000000000}
+  ]
+}`, p99)
+		if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1e9)
+	work := t.TempDir()
+	report := filepath.Join(t.TempDir(), "limits.json")
+	code, out := runGate(t, "limits", "-thresholds", file, "-dir", "../../..", "-size", "3k", "-work", work, "-o", report)
+	if code != 0 || !strings.Contains(out, "PASS: 4 limits") || !strings.Contains(out, "3k on disk") || !strings.Contains(out, "MiB") {
+		t.Fatalf("limits: exit %d\n%s", code, out)
+	}
+	var rep Report
+	b, _ := os.ReadFile(report)
+	if err := json.Unmarshal(b, &rep); err != nil || !rep.Pass || rep.Mode != "limits" || rep.Disk == nil || rep.Disk.Values["p99"] <= 0 || len(rep.Results) != 4 {
+		t.Fatalf("report %s: %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "disk-3k", "authzdisk.json")); err != nil {
+		t.Fatalf("-work does not hold the store: %v", err)
+	}
+
+	write(1)
+	code, out = runGate(t, "limits", "-thresholds", file, "-dir", "../../..", "-size", "3k")
+	if code != 1 || !strings.Contains(out, "OVER_LIMIT disk-3k/check p99") || !strings.Contains(out, "FAIL: 1 of 4 limits") {
+		t.Fatalf("limits, impossible p99: exit %d\n%s", code, out)
+	}
+
+	for _, args := range [][]string{
+		{"limits", "-thresholds", file},
+		{"limits", "-thresholds", file, "-size", "1m"},
+		{"limits", "-thresholds", file, "-size", "3k", "-dir", t.TempDir()},
+		{"limits", "-thresholds", file, "-size", "3k", "-work", filepath.Join(file, "x")},
+		{"limits", "-thresholds", file, "-size", "3k", "-o", filepath.Join(t.TempDir(), "none", "r.json")},
+	} {
+		if code, out := runGate(t, args...); code != 2 {
+			t.Errorf("%q: exit %d\n%s", args, code, out)
+		}
+	}
+	if value(3<<20, "rss") != "3.0 MiB" || value(1.5e9, "open") != "1.500 s" {
+		t.Fatal("value")
+	}
+}

@@ -92,6 +92,8 @@ func fake(name string, args []string) int {
 			return 1
 		}
 		return 0
+	case "authzdisk":
+		return fakeDisk(args)
 	}
 	fmt.Fprintln(os.Stderr, "fake: unknown program", name)
 	return 2

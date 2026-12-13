@@ -1,0 +1,199 @@
+// Command authzdisk measures the authorization store on disk at scale
+// (bench/disk, #89).
+//
+//	authzdisk load    -dir DIR -size SIZE [-seed N] [-batch N]
+//	authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
+//	authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
+//
+// load writes the seeded dataset of SIZE (1m, 10m, 100m or a count) into a
+// new disk store under DIR and closes it. measure opens it again in this
+// process, checks the sampled answers, times the checks and reads the
+// process's memory, then prints and writes the result as JSON. run loads
+// DIR unless it already holds a store of SIZE, then runs measure in a
+// child process, so the memory measured is a process that only opened the
+// store and served checks, not one that loaded it.
+//
+// The exit status is 0 on success, 1 when a measurement fails (a wrong
+// answer, a store that does not open) and 2 for bad flags.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime/pprof"
+	"strconv"
+	"syscall"
+
+	"github.com/laiwf94/authz/bench/disk"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+const usage = `usage:
+  authzdisk load    -dir DIR -size SIZE [-seed N] [-batch N]
+  authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
+  authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
+`
+
+// self is the program run for run's child; a variable for tests.
+var self = os.Args[0]
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	mode := args[0]
+	fs := flag.NewFlagSet("authzdisk "+mode, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "the directory of the loaded store (required)")
+	var size *string
+	var seed *uint64
+	var batch *int
+	if mode == "load" || mode == "run" {
+		size = fs.String("size", "", "the dataset: 1m, 10m, 100m or a relationship count (required)")
+		seed = fs.Uint64("seed", 1, "the dataset seed")
+		batch = fs.Int("batch", 0, "updates per write (default 1000, the most a write takes)")
+	}
+	var mo disk.MeasureOptions
+	var out *string
+	if mode == "measure" || mode == "run" {
+		fs.IntVar(&mo.Checks, "checks", 200_000, "timed checks")
+		fs.IntVar(&mo.Warmup, "warmup", 20_000, "untimed checks first")
+		fs.IntVar(&mo.Workers, "workers", 0, "concurrent checkers (default GOMAXPROCS)")
+		fs.Float64Var(&mo.Zipf, "zipf", 1.1, "Zipf exponent for documents and users, above 1; 0 draws uniformly")
+		fs.IntVar(&mo.CacheSize, "cache", 100_000, "check cache entries, as GRANTD_CACHE_SIZE")
+		fs.Uint64Var(&mo.Seed, "check-seed", 1, "seed of the drawn checks")
+		out = fs.String("o", "", "also write the result to `FILE`")
+	}
+	var cpuprofile *string
+	if mode == "measure" {
+		cpuprofile = fs.String("cpuprofile", "", "write a CPU profile of the checks to `FILE`")
+	}
+	switch mode {
+	case "load", "measure", "run":
+	default:
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") {
+		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, and -size for load and run; no arguments\n", mode)
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "authzdisk %s: %v\n", mode, err)
+		return 1
+	}
+	loadOpts := func() disk.LoadOptions {
+		return disk.LoadOptions{Size: *size, Seed: *seed, Batch: *batch, Progress: func(w, t int64) {
+			fmt.Fprintf(stderr, "loaded %d of %d relationships (%.0f%%)\n", w, t, 100*float64(w)/float64(t))
+		}}
+	}
+
+	switch mode {
+	case "load":
+		m, err := disk.Load(ctx, *dir, loadOpts())
+		if err != nil {
+			return fail(err)
+		}
+		printLoad(stdout, m)
+		return 0
+	case "measure":
+		if *cpuprofile != "" {
+			f, err := os.Create(*cpuprofile)
+			if err != nil {
+				return fail(err)
+			}
+			defer f.Close()
+			if err := pprof.StartCPUProfile(f); err != nil {
+				return fail(err)
+			}
+			defer pprof.StopCPUProfile()
+		}
+		r, err := disk.Measure(ctx, *dir, mo)
+		if err != nil {
+			return fail(err)
+		}
+		return emit(stdout, stderr, r, *out, true)
+	}
+
+	// run
+	m, err := disk.ReadManifest(*dir)
+	switch {
+	case err == nil:
+		if m.Size != *size || m.Graph.Seed != *seed {
+			return fail(fmt.Errorf("%s holds the %s dataset with seed %d, not %s with seed %d", *dir, m.Size, m.Graph.Seed, *size, *seed))
+		}
+		fmt.Fprintf(stderr, "%s already holds the %s dataset: measuring it\n", *dir, m.Size)
+	case errors.Is(err, os.ErrNotExist):
+		if m, err = disk.Load(ctx, *dir, loadOpts()); err != nil {
+			return fail(err)
+		}
+		printLoad(stderr, m)
+	default:
+		return fail(err)
+	}
+	child := exec.CommandContext(ctx, self, "measure", "-dir", *dir,
+		"-checks", strconv.Itoa(mo.Checks), "-warmup", strconv.Itoa(mo.Warmup), "-workers", strconv.Itoa(mo.Workers),
+		"-zipf", strconv.FormatFloat(mo.Zipf, 'g', -1, 64), "-cache", strconv.Itoa(mo.CacheSize),
+		"-check-seed", strconv.FormatUint(mo.Seed, 10))
+	child.Stderr = stderr
+	b, err := child.Output()
+	if err != nil {
+		return fail(fmt.Errorf("measure: %v", err))
+	}
+	var r disk.Result
+	if err := json.Unmarshal(b, &r); err != nil {
+		return fail(fmt.Errorf("measure printed %q: %v", b, err))
+	}
+	// The child printed the summary.
+	return emit(stdout, stderr, r, *out, false)
+}
+
+func printLoad(w io.Writer, m disk.Manifest) {
+	fmt.Fprintf(w, "loaded %d relationships (%s) in %.1f s, %.0f per second, peak RSS %s; %d segments, %s on disk\n",
+		m.Relationships, m.Size, m.Load.Seconds, m.Load.PerSecond, mib(m.Load.PeakRSS), m.Store.Segments, mib(m.Store.SegmentBytes))
+}
+
+func emit(stdout, stderr io.Writer, r disk.Result, out string, summary bool) int {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	b = append(b, '\n')
+	if out != "" {
+		if err := os.WriteFile(out, b, 0o644); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	if summary {
+		printSummary(stderr, r)
+	}
+	stdout.Write(b)
+	return 0
+}
+
+func printSummary(w io.Writer, r disk.Result) {
+	fmt.Fprintf(w, "%s on disk (%d relationships, %s): opened in %.3f s, %d sampled answers right; "+
+		"%d checks on %d workers, %.0f/s, p50 %.1f us, p99 %.1f us, p99.9 %.1f us; RSS %s, peak %s, Go heap %s\n",
+		r.Size, r.Relationships, mib(r.DiskBytes), r.OpenSeconds, r.Verified, r.Checks, r.Workers, r.PerSecond,
+		r.Latency.P50/1e3, r.Latency.P99/1e3, r.Latency.P999/1e3, mib(r.Memory.RSS), mib(r.Memory.PeakRSS), mib(int64(r.Memory.HeapInuse)))
+}
+
+func mib(n int64) string { return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20)) }

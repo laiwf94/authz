@@ -154,6 +154,9 @@ func (t *tree) run(ctx context.Context) (map[string]float64, error) {
 			serve = true
 			continue
 		}
+		if m.Source != "go" {
+			continue
+		}
 		if _, ok := pkgs[m.Package]; !ok {
 			order = append(order, m.Package)
 		}

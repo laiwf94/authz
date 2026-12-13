@@ -3,6 +3,7 @@
 //	authzgate baseline [-thresholds FILE] [-dir DIR] [-runs N] [-label L] [-o FILE]
 //	authzgate compare  [-thresholds FILE] -base DIR [-head DIR] [-rounds N] [-o REPORT]
 //	authzgate check    [-thresholds FILE] [-dir DIR] [-rounds N] [-any-runner] [-o REPORT]
+//	authzgate limits   [-thresholds FILE] [-dir DIR] -size SIZE [-work DIR] [-o REPORT]
 //
 // baseline measures the tree at -dir -runs times (the file's
 // baseline_runs, 20) and writes the thresholds file with every metric's
@@ -17,7 +18,13 @@
 // taken on one runner class, so check refuses another class unless
 // -any-runner is given.
 //
-// Both print a table and write a JSON report with every run to -o. The
+// limits loads the dataset of -size (a key of settings.disk, such as 10m)
+// into a disk store, measures it once in a fresh process with authzdisk
+// built from -dir, and holds every disk metric of that size to its limit.
+// The store is written under -work (default a temporary directory,
+// removed afterwards); at 100m it takes about 3 GB.
+//
+// All print a table and write a JSON report with every run to -o. The
 // exit status is 0 when no metric fails, 1 when one does, 2 on a usage or
 // setup error.
 package main
@@ -54,6 +61,7 @@ const usage = `usage:
   authzgate baseline [-thresholds FILE] [-dir DIR] [-runs N] [-label L] [-o FILE]
   authzgate compare  [-thresholds FILE] -base DIR [-head DIR] [-rounds N] [-o REPORT]
   authzgate check    [-thresholds FILE] [-dir DIR] [-rounds N] [-any-runner] [-o REPORT]
+  authzgate limits   [-thresholds FILE] [-dir DIR] -size SIZE [-work DIR] [-o REPORT]
 `
 
 // What the tests replace.
@@ -72,6 +80,8 @@ type Report struct {
 	Settings gate.Settings `json:"settings"`
 	Results  []gate.Result `json:"results"`
 	Pass     bool          `json:"pass"`
+	// Disk is the authzdisk run of limits.
+	Disk *gate.DiskRun `json:"disk,omitempty"`
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -84,7 +94,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	thresholds := fs.String("thresholds", "bench/thresholds.json", "the thresholds `FILE`")
 	out := fs.String("o", "", "write the result to `FILE`")
-	var dir, base, head, label *string
+	var dir, base, head, label, size, workDir *string
 	var runs, rounds *int
 	anyRunner := new(bool)
 	switch mode {
@@ -100,6 +110,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		dir = fs.String("dir", ".", "the source tree to measure")
 		rounds = fs.Int("rounds", 0, "runs (default: the file's compare_rounds)")
 		anyRunner = fs.Bool("any-runner", false, "compare even on another runner class than the baseline's")
+	case "limits":
+		dir = fs.String("dir", ".", "the source tree to measure")
+		size = fs.String("size", "", "the dataset size, a key of settings.disk (required)")
+		workDir = fs.String("work", "", "where to write the store (default a temporary directory, removed afterwards)")
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -131,6 +145,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return setupErr(errors.New("-base is required"))
 	}
 	runner := detectRunner()
+	if mode == "limits" {
+		if *size == "" {
+			return setupErr(errors.New("-size is required"))
+		}
+		return limits(ctx, f, *size, *dir, *workDir, *out, runner, stdout, stderr)
+	}
 	if mode == "check" {
 		if f.Recorded == nil {
 			return setupErr(errors.New("the thresholds file has no baseline: run authzgate baseline"))
@@ -225,6 +245,75 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// limits runs authzgate limits: one authzdisk run held to the disk
+// metrics' limits.
+func limits(ctx context.Context, f *gate.File, size, dir, workDir, out string, runner gate.Runner, stdout, stderr io.Writer) int {
+	setupErr := func(err error) int {
+		fmt.Fprintf(stderr, "authzgate limits: %v\n", err)
+		return 2
+	}
+	work := workDir
+	if work == "" {
+		w, err := os.MkdirTemp("", "authzgate-disk-")
+		if err != nil {
+			return setupErr(err)
+		}
+		defer os.RemoveAll(w)
+		work = w
+	} else if err := os.MkdirAll(work, 0o755); err != nil {
+		return setupErr(err)
+	}
+	run, results, err := gate.Limits(ctx, f, size, dir, gate.Options{Work: work, Log: stderr})
+	if err != nil {
+		return setupErr(err)
+	}
+	rep := Report{Mode: "limits", Runner: runner, Head: dir, Settings: f.Settings, Results: results, Pass: true, Disk: &run}
+	for _, r := range results {
+		if r.Failed() {
+			rep.Pass = false
+		}
+	}
+	printLimits(stdout, rep, size)
+	if out != "" {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		if err := os.WriteFile(out, append(b, '\n'), 0o644); err != nil {
+			return setupErr(err)
+		}
+	}
+	if !rep.Pass {
+		return 1
+	}
+	return 0
+}
+
+func printLimits(w io.Writer, rep Report, size string) {
+	fmt.Fprintf(w, "limits on %s: %s on disk, tree %s\n", rep.Runner, size, rep.Head)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "metric\tvalue\tlimit\tverdict\t")
+	failed := 0
+	for _, r := range rep.Results {
+		v := "-"
+		if len(r.Head) > 0 {
+			v = value(r.HeadMedian, r.Stat)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t\n", r.Name, v, value(*r.Limit, r.Stat), r.Verdict)
+		if r.Failed() {
+			failed++
+		}
+	}
+	tw.Flush()
+	for _, r := range rep.Results {
+		if r.Detail != "" && r.Verdict != gate.Pass {
+			fmt.Fprintf(w, "%s %s: %s\n", strings.ToUpper(string(r.Verdict)), r.Name, r.Detail)
+		}
+	}
+	if failed > 0 {
+		fmt.Fprintf(w, "FAIL: %d of %d limits\n", failed, len(rep.Results))
+	} else {
+		fmt.Fprintf(w, "PASS: %d limits\n", len(rep.Results))
+	}
+}
+
 func needsServe(f *gate.File) bool {
 	for _, m := range f.Metrics {
 		if m.Source == "serve" {
@@ -302,10 +391,15 @@ func printResults(w io.Writer, rep Report) {
 	}
 }
 
-// value prints a metric in its unit: serve quantiles are nanoseconds,
-// shown as milliseconds.
+// value prints a metric in its unit: serve and disk quantiles are
+// nanoseconds, shown as milliseconds, and the disk source's memory and
+// size are bytes, shown in MiB.
 func value(x float64, stat string) string {
 	switch stat {
+	case "rss", "peak_rss", "disk_bytes":
+		return fmt.Sprintf("%.1f MiB", x/(1<<20))
+	case "open":
+		return fmt.Sprintf("%.3f s", x/1e9)
 	case "ns/op":
 		return fmt.Sprintf("%.1f ns", x)
 	case "B/op":

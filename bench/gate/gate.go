@@ -33,6 +33,13 @@
 // alternate (base, head, head, base, ...), so drift in the machine falls
 // on both. A metric may also carry an absolute limit, held against the
 // head alone: the median for times, every run for allocations and bytes.
+//
+// Metrics of source "disk" are limits only. They measure the store on
+// disk at a dataset size (10m, 100m) with bench/cmd/authzdisk: check
+// latency, resident memory and size on disk after a restart. A load at
+// that scale takes too long to repeat for every round of a comparison, so
+// Limits runs it once on one tree and holds each number to its limit;
+// Compare, Measure and Evaluate leave these metrics out.
 package gate
 
 import (
@@ -69,6 +76,20 @@ type Settings struct {
 	BenchTime string `json:"benchtime"`
 	// Serve configures the serve source's run.
 	Serve ServeSettings `json:"serve"`
+	// Disk configures the disk source's run at each dataset size.
+	Disk map[string]DiskSettings `json:"disk,omitempty"`
+}
+
+// DiskSettings is the authzdisk run for metrics of source "disk" at one
+// dataset size: the dataset loaded into a disk store, which a new process
+// opens and asks Checks checks of (after Warmup) on Workers goroutines,
+// documents and users drawn Zipf, with serve's check cache.
+type DiskSettings struct {
+	Checks  int     `json:"checks"`
+	Warmup  int     `json:"warmup"`
+	Workers int     `json:"workers"`
+	Zipf    float64 `json:"zipf,omitempty"`
+	Cache   int     `json:"cache"`
 }
 
 // ServeSettings is the authzbench run for metrics of source "serve": a
@@ -122,7 +143,7 @@ type Metric struct {
 	// Name is unique in the file and says what is measured, for example
 	// "check/engine ns/op".
 	Name string `json:"name"`
-	// Source is "go" or "serve".
+	// Source is "go", "serve" or "disk".
 	Source string `json:"source"`
 	// Package is a Go source's package directory, relative to the tree
 	// ("internal/authz/engine").
@@ -132,11 +153,14 @@ type Metric struct {
 	Bench string `json:"bench,omitempty"`
 	// Op is a serve source's operation ("check").
 	Op string `json:"op,omitempty"`
+	// Size is a disk source's dataset size, a key of settings.disk.
+	Size string `json:"size,omitempty"`
 	// Stat is "ns/op", "B/op" or "allocs/op" for Go, "p50" or "p99" for
-	// serve (nanoseconds, corrected for coordinated omission).
+	// serve (nanoseconds, corrected for coordinated omission), and for
+	// disk one of DiskStats.
 	Stat string `json:"stat"`
 	// Floor is the smallest relative band (0.05 is 5%).
-	Floor float64 `json:"floor"`
+	Floor float64 `json:"floor,omitempty"`
 	// Slack is added to the threshold in the metric's own unit.
 	Slack float64 `json:"slack,omitempty"`
 	// Limit, when set, is an absolute bound on the head.
@@ -157,6 +181,16 @@ type Baseline struct {
 	// RobustCV for the runs it actually compares.
 	Band float64 `json:"band"`
 }
+
+// DiskStats are the stats a disk metric can hold to a limit: check
+// latency quantiles in nanoseconds, the time to open the store in
+// nanoseconds, the serving process's resident memory (VmRSS after the
+// checks, VmHWM over its life) and the store's size on disk in bytes.
+var DiskStats = []string{"p50", "p90", "p99", "p999", "open", "rss", "peak_rss", "disk_bytes"}
+
+// Gated reports whether a metric takes part in baselines and comparisons:
+// every source but disk, whose metrics are limits only.
+func (m *Metric) Gated() bool { return m.Source != "disk" }
 
 // Load reads and validates a thresholds file.
 func Load(path string) (*File, error) {
@@ -209,6 +243,9 @@ func (f *File) Validate() error {
 			return fmt.Errorf("metric %q appears twice", m.Name)
 		}
 		seen[m.Name] = true
+		if m.Source != "disk" && m.Size != "" {
+			return fmt.Errorf("metric %q: only a disk metric has a size", m.Name)
+		}
 		switch m.Source {
 		case "go":
 			if m.Package == "" || !strings.HasPrefix(m.Bench, "Benchmark") || m.Op != "" {
@@ -225,13 +262,29 @@ func (f *File) Validate() error {
 			if !slices.Contains([]string{"p50", "p90", "p99", "p999", "mean"}, m.Stat) {
 				return fmt.Errorf("metric %q: serve stat must be p50, p90, p99, p999 or mean", m.Name)
 			}
+		case "disk":
+			if m.Package != "" || m.Bench != "" || m.Op != "" {
+				return fmt.Errorf("metric %q: a disk metric has a size, and no package, bench or op", m.Name)
+			}
+			if _, ok := f.Settings.Disk[m.Size]; !ok {
+				return fmt.Errorf("metric %q: size %q has no settings.disk entry", m.Name, m.Size)
+			}
+			if !slices.Contains(DiskStats, m.Stat) {
+				return fmt.Errorf("metric %q: disk stat must be one of %s", m.Name, strings.Join(DiskStats, ", "))
+			}
+			if m.Limit == nil || *m.Limit <= 0 {
+				return fmt.Errorf("metric %q: a disk metric is a limit only and needs a positive limit", m.Name)
+			}
+			if m.Floor != 0 || m.Slack != 0 || m.Baseline != nil {
+				return fmt.Errorf("metric %q: a disk metric is not compared, so it has no floor, slack or baseline", m.Name)
+			}
 		default:
 			return fmt.Errorf("metric %q: unknown source %q", m.Name, m.Source)
 		}
 		if m.Floor < 0 || m.Slack < 0 || (m.Limit != nil && *m.Limit < 0) {
 			return fmt.Errorf("metric %q: floor, slack and limit cannot be negative", m.Name)
 		}
-		if m.Floor == 0 && m.Slack == 0 {
+		if m.Gated() && m.Floor == 0 && m.Slack == 0 {
 			return fmt.Errorf("metric %q: needs a floor or a slack, or any measurable change fails", m.Name)
 		}
 		if b := m.Baseline; b != nil && len(b.Samples) == 0 {
@@ -242,6 +295,11 @@ func (f *File) Validate() error {
 		v := f.Settings.Serve
 		if v.Size == "" || v.Mix == "" || v.Rate <= 0 || v.Workers <= 0 || v.Duration == "" {
 			return errors.New("serve metrics need settings.serve size, mix, rate, workers and duration")
+		}
+	}
+	for size, d := range f.Settings.Disk {
+		if size == "" || d.Checks <= 0 || d.Warmup < 0 || d.Workers < 0 || d.Cache < 0 || (d.Zipf != 0 && d.Zipf <= 1) {
+			return fmt.Errorf("settings.disk %q: needs a size, positive checks, no negative warmup, workers or cache, and zipf above 1 or none", size)
 		}
 	}
 	return nil
@@ -264,6 +322,9 @@ type Samples map[string][]float64
 // gated number.
 func (f *File) SetBaseline(s Samples, rec Recorded) error {
 	for _, m := range f.Metrics {
+		if !m.Gated() {
+			continue
+		}
 		xs := s[m.Name]
 		if len(xs) == 0 {
 			return fmt.Errorf("metric %q: no runs", m.Name)
@@ -413,11 +474,39 @@ func (r Result) Failed() bool {
 	return r.Verdict == Regression || r.Verdict == OverLimit || r.Verdict == Missing
 }
 
-// Evaluate compares the head's runs of every metric with the base's.
+// Evaluate compares the head's runs of every gated metric with the base's.
 func (f *File) Evaluate(base, head Samples) []Result {
 	var out []Result
 	for _, m := range f.Metrics {
-		out = append(out, f.evaluate(m, base[m.Name], head[m.Name]))
+		if m.Gated() {
+			out = append(out, f.evaluate(m, base[m.Name], head[m.Name]))
+		}
+	}
+	return out
+}
+
+// EvaluateLimits holds one run's values of the disk metrics of size to
+// their limits.
+func (f *File) EvaluateLimits(size string, got map[string]float64) []Result {
+	var out []Result
+	for _, m := range f.Metrics {
+		if m.Source != "disk" || m.Size != size {
+			continue
+		}
+		r := Result{Name: m.Name, Stat: m.Stat, Limit: m.Limit, P: 1, Verdict: Pass}
+		v, ok := got[m.Stat]
+		switch {
+		case !ok:
+			r.Verdict = Missing
+			r.Detail = "the run did not report " + m.Stat
+		case v > *m.Limit:
+			r.Head, r.HeadMedian = []float64{v}, v
+			r.Verdict = OverLimit
+			r.Detail = fmt.Sprintf("%s %s over the limit of %s", num(v), m.Stat, num(*m.Limit))
+		default:
+			r.Head, r.HeadMedian = []float64{v}, v
+		}
+		out = append(out, r)
 	}
 	return out
 }

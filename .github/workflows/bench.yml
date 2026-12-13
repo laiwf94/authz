@@ -16,6 +16,13 @@
 # tree with itself, which must pass, and with a copy whose check engine is
 # deliberately slowed, which must fail. It runs when the gate, its
 # thresholds, the check engine or this workflow change.
+#
+# The disk job holds the store on disk at scale to absolute limits (#89):
+# `authzgate limits` loads the 10m dataset into a disk store, opens it in a
+# fresh process and fails if check latency, resident memory, size on disk
+# or the time to open exceed the disk metrics' limits in thresholds.json.
+# Run by hand with `disk_100m` set, it does the same at 100m (about 3 GB
+# on disk) instead of gating.
 name: bench
 
 on:
@@ -28,13 +35,17 @@ on:
         description: record a new baseline (20 runs) instead of gating
         type: boolean
         default: false
+      disk_100m:
+        description: hold the 100m dataset on disk to its limits instead of gating
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   gate:
-    if: github.event_name != 'workflow_dispatch' || !inputs.baseline
+    if: github.event_name != 'workflow_dispatch' || (!inputs.baseline && !inputs.disk_100m)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -99,7 +110,7 @@ jobs:
           path: ${{ runner.temp }}/thresholds.json
 
   demo:
-    if: github.event_name != 'workflow_dispatch' || !inputs.baseline
+    if: github.event_name != 'workflow_dispatch' || (!inputs.baseline && !inputs.disk_100m)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -134,4 +145,26 @@ jobs:
         with:
           name: gate-demo
           path: ${{ runner.temp }}/demo
+          if-no-files-found: ignore
+
+  disk:
+    if: github.event_name != 'workflow_dispatch' || !inputs.baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Disk limits
+        env:
+          SIZE: ${{ (github.event_name == 'workflow_dispatch' && inputs.disk_100m) && '100m' || '10m' }}
+        run: |
+          df -h "$RUNNER_TEMP"
+          go run ./bench/cmd/authzgate limits -size "$SIZE" -work "$RUNNER_TEMP/disk" -o "$RUNNER_TEMP/disk.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-disk
+          path: ${{ runner.temp }}/disk.json
           if-no-files-found: ignore

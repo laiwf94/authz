@@ -14,6 +14,22 @@
       "warmup": "2s",
       "duration": "8s",
       "zipf": "1.1"
+    },
+    "disk": {
+      "100m": {
+        "checks": 20000,
+        "warmup": 2000,
+        "workers": 4,
+        "zipf": 1.1,
+        "cache": 100000
+      },
+      "10m": {
+        "checks": 50000,
+        "warmup": 5000,
+        "workers": 4,
+        "zipf": 1.1,
+        "cache": 100000
+      }
     }
   },
   "recorded": {
@@ -1126,6 +1142,90 @@
         "robust_cv": 0.0943,
         "band": 0.25
       }
+    },
+    {
+      "name": "disk-10m/check p50",
+      "source": "disk",
+      "size": "10m",
+      "stat": "p50",
+      "limit": 5000000
+    },
+    {
+      "name": "disk-10m/check p99",
+      "source": "disk",
+      "size": "10m",
+      "stat": "p99",
+      "limit": 60000000
+    },
+    {
+      "name": "disk-10m/rss",
+      "source": "disk",
+      "size": "10m",
+      "stat": "rss",
+      "limit": 268435456
+    },
+    {
+      "name": "disk-10m/peak rss",
+      "source": "disk",
+      "size": "10m",
+      "stat": "peak_rss",
+      "limit": 402653184
+    },
+    {
+      "name": "disk-10m/disk bytes",
+      "source": "disk",
+      "size": "10m",
+      "stat": "disk_bytes",
+      "limit": 469762048
+    },
+    {
+      "name": "disk-10m/open",
+      "source": "disk",
+      "size": "10m",
+      "stat": "open",
+      "limit": 2000000000
+    },
+    {
+      "name": "disk-100m/check p50",
+      "source": "disk",
+      "size": "100m",
+      "stat": "p50",
+      "limit": 40000000
+    },
+    {
+      "name": "disk-100m/check p99",
+      "source": "disk",
+      "size": "100m",
+      "stat": "p99",
+      "limit": 300000000
+    },
+    {
+      "name": "disk-100m/rss",
+      "source": "disk",
+      "size": "100m",
+      "stat": "rss",
+      "limit": 1073741824
+    },
+    {
+      "name": "disk-100m/peak rss",
+      "source": "disk",
+      "size": "100m",
+      "stat": "peak_rss",
+      "limit": 1610612736
+    },
+    {
+      "name": "disk-100m/disk bytes",
+      "source": "disk",
+      "size": "100m",
+      "stat": "disk_bytes",
+      "limit": 4294967296
+    },
+    {
+      "name": "disk-100m/open",
+      "source": "disk",
+      "size": "100m",
+      "stat": "open",
+      "limit": 10000000000
     }
   ]
 }

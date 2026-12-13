@@ -16,7 +16,8 @@ report.
 | `load` | The open-loop scheduler and its coordinated-omission correction |
 | `hdr` | High dynamic range latency histogram (standard library only) |
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
-| `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression |
+| `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression, and holds the store on disk at scale to absolute limits |
+| `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89) |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
@@ -326,7 +327,8 @@ it); one the base does not have yet is reported as new. A large
 significant improvement is reported as `improved`, a hint to record a new
 baseline so the gain is held.
 
-**Absolute limits** hold whatever the base does: `BenchmarkDecide` at most
+**Absolute limits** hold whatever the base does (the store on disk at
+scale has its own, in "On disk at scale" below): `BenchmarkDecide` at most
 2,000 ns/op (the median) and no allocation in any run, the roadmap's bar
 for a gateway decision (#82). ci.yml's "Benchmark limits" step holds the
 same limit as a cheap floor on every job.
@@ -374,6 +376,84 @@ The committed baseline is the bench workflow's 20 runs on
 `github-ubuntu-latest` (AMD EPYC 9V45, 4 vCPUs) of 5 December 2026. The
 largest robust CV was 9.4% (`serve/bulk_check` p99), and every band is
 at its floor.
+
+## On disk at scale
+
+`authzdisk` measures the authorization store on the disk store
+(`store.Options.Storage` over `internal/platform/diskstore`) at the
+dataset sizes, which is how relationships can outgrow memory (#89).
+
+```
+go build -o authzdisk ./bench/cmd/authzdisk
+./authzdisk run -dir /data/d10m -size 10m -o result.json     # load, then measure in a child process
+./authzdisk load -dir /data/d100m -size 100m                 # load only
+./authzdisk measure -dir /data/d100m -checks 20000 -workers 4 -cpuprofile cpu.out
+```
+
+**Load** streams the seeded graph into `store.Write` in batches of 1,000
+touches (the most a write takes), one revision each, with the log fsynced
+in the background (`wal.SyncInterval`) as a bulk import would, then
+flushes the memtable and closes the store. While it streams it samples,
+from the generated relationships themselves, checks whose answers the
+dataset fixes: the owner of every n-th document can edit it (edit has no
+exclusion) and every user the first 500 banning documents ban cannot view
+them. They go in `authzdisk.json` beside the store with the counts and the
+last revision.
+
+**Measure** is a fresh process: `run` starts it as a child, so the memory
+it reports is a process that opened the store and served checks, not one
+that loaded it. It opens the store with the disk store's defaults (every
+commit fsynced) and fails unless the store opens at the load's last
+revision and every sampled check gives the dataset's answer. Then it runs
+`-warmup` and `-checks` checks of `doc view` through the engine, as `authz
+serve`'s handlers do (serve's check cache of 100,000, `minimize_latency`),
+on `-workers` goroutines, documents and users drawn Zipf 1.1 as
+`authzbench -zipf` does, each check timed on its own into an HDR
+histogram. It reports the latency quantiles, checks per second, the time
+to open, the bytes on disk, the levels, and `VmRSS` (after the checks) and
+`VmHWM` (the whole process) from `/proc/self/status`, with the Go heap.
+
+**Figures** on the dev container (4 vCPUs, Intel Xeon @ 2.30GHz, 15 GB,
+go1.27.5), seed 1, 4 workers:
+
+| Dataset | Load | On disk | Open | Checks/s | p50 | p90 | p99 | p99.9 | RSS | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `10m` (50,000 checks) | 28 s, 353k/s | 305 MiB | 0.035 s | 1,050 | 1.4 ms | 11.7 ms | 21.7 ms | 43.9 ms | 118 MiB | 154 MiB |
+| `100m` (20,000 checks) | 315 s, 318k/s | 3.1 GiB | 0.33 s | 176 | 11.3 ms | 63.9 ms | 102 ms | 143 ms | 561 MiB | 870 MiB |
+
+At 100m the store holds 154 segments over four levels (3, 12, 122 and 17)
+and opens in a third of a second: only the segments' indexes and bloom
+filters are read, and data blocks are read with `pread` when a check needs
+them, so the page cache, not the process, holds the hot data. The
+resident set is mostly the Go heap a check leaves behind, not the store:
+the dataset's largest groups have about 6% of the users (140,000 members
+at 100m), and a check that reaches one reads its whole member list, so
+check latency grows with the graph, not with the store's depth (a CPU
+profile at 1m spends 70% of the time in `check.(*state).direct` and the
+allocations and garbage collection of those reads). Materialized
+membership and compiled plans (weeks 11 and 12) take that cost out; these
+figures and the limits below are the starting point they are measured
+against. The loading process peaked at 475 MiB (10m) and 838 MiB (100m),
+mostly memtables waiting to be flushed.
+
+**The limits.** `bench/thresholds.json` holds disk metrics (source
+`disk`): check p50 and p99, `rss`, `peak_rss`, `disk_bytes` and `open` at
+10m and at 100m, each an absolute limit about three times the figure
+above (2.5 times for the 10m resident set), and `settings.disk` has the
+run for each size. A load at that scale is too slow to repeat for every
+round of a comparison, so these metrics take no part in baselines or
+comparisons; instead
+
+```
+go run ./bench/cmd/authzgate limits -size 10m [-work DIR] [-o report.json]
+```
+
+builds `authzdisk` from the tree, loads the dataset under `-work` (a
+temporary directory by default), measures it once and fails (exit 1) if a
+number is over its limit or was not measured (no `/proc`, say). The bench
+workflow's `disk` job runs it at 10m on every push and pull request, in
+about two minutes; dispatched by hand with `disk_100m`, it runs at 100m
+instead (about 3.3 GB on disk, a quarter of an hour).
 
 ## The report
 
