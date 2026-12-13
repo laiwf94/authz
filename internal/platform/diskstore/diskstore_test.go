@@ -896,6 +896,68 @@ func TestSegmentWriteFailure(t *testing.T) {
 	}
 }
 
+// Flush reports a failure only from an attempt that started after it was
+// called. flushed is also closed when a compaction ends; that wake-up must
+// not make Flush return the previous attempt's error while the retry it
+// asked for is still running.
+func TestFlushIgnoresEarlierFailure(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	orig, origRetry := createFile, flushRetry
+	flushRetry = time.Hour
+	createFile = func(path string) (*os.File, error) {
+		f, err := orig(path)
+		if err != nil {
+			return f, err
+		}
+		if fail.Load() {
+			f.Close()
+			return os.Open(path) // read-only: every write fails
+		}
+		entered <- struct{}{}
+		<-release // the retry waits here
+		return f, nil
+	}
+	dir := t.TempDir()
+	s := mustOpen(t, dir, Options{DisableAutoCompaction: true})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() {
+		unblock() // a failure must not leave the flusher waiting, or Close hangs
+		s.Close()
+		createFile, flushRetry = orig, origRetry
+	}()
+	commit(t, s, "a", "1")
+	if err := s.Flush(); err == nil {
+		t.Fatal("Flush to a read-only segment succeeded")
+	}
+	fail.Store(false)
+	done := make(chan error, 1)
+	go func() { done <- s.Flush() }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the retry never started")
+	}
+	// What a compaction's end does, while the retry is running.
+	s.mu.Lock()
+	s.signalLocked()
+	s.mu.Unlock()
+	select {
+	case err := <-done:
+		t.Fatalf("Flush returned %v before its retry finished", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatalf("Flush after the retry: %v", err)
+	}
+	if got := dump(t, s, 1); got != "a=1@1 " {
+		t.Fatalf("after the retry: %q", got)
+	}
+}
+
 // A log file that cannot be read is an error, not damage.
 func TestOpenUnreadableLog(t *testing.T) {
 	for _, last := range []bool{true, false} {

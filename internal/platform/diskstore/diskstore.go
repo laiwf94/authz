@@ -326,6 +326,10 @@ type Store struct {
 	changed    chan struct{} // closed and replaced on every commit
 	flushed    chan struct{} // closed and replaced when a flush or compaction ends
 	flushErr   error         // the last flush's error, until one succeeds
+	// Flush attempts started, and the number of the one flushErr came
+	// from, so Flush reports only a failure that began after it was
+	// called.
+	flushAttempts, flushErrAttempt uint64
 	compactErr error         // the last compaction's error, until one succeeds
 	logSeqs    []uint64      // the log files on disk, oldest first
 	cstats     compactionStats
@@ -826,7 +830,7 @@ func (s *Store) rotate() (bool, error) {
 func (s *Store) Flush() error {
 	s.writeMu.Lock()
 	s.mu.RLock()
-	closed := s.closed
+	closed, started := s.closed, s.flushAttempts
 	s.mu.RUnlock()
 	if closed {
 		s.writeMu.Unlock()
@@ -840,16 +844,22 @@ func (s *Store) Flush() error {
 	if !rotated {
 		s.kick() // retry now if the flusher is backing off
 	}
-	for waited := false; ; waited = true {
+	for {
+		// flushed is also closed when a compaction ends, so waking up does
+		// not mean an attempt ran: an error is reported only when the
+		// attempt it came from started after the call. One already running
+		// when Flush was called may fail; the retry the kick asks for is
+		// the one that counts.
 		s.mu.RLock()
 		closed, waiting, ferr, ch := s.closed, len(s.cur.mems)-1, s.flushErr, s.flushed
+		recent := s.flushErrAttempt > started
 		s.mu.RUnlock()
 		switch {
 		case closed:
 			return storage.ErrClosed
 		case waiting == 0:
 			return nil
-		case ferr != nil && waited:
+		case ferr != nil && recent:
 			return ferr
 		}
 		<-ch
@@ -882,10 +892,14 @@ func (s *Store) flushLoop() {
 			if closed || len(mems) < 2 {
 				break
 			}
+			s.mu.Lock()
+			s.flushAttempts++
+			attempt := s.flushAttempts
+			s.mu.Unlock()
 			if err := s.flushOne(mems[len(mems)-1]); err != nil {
 				s.mu.Lock()
 				if !s.closed {
-					s.flushErr = err
+					s.flushErr, s.flushErrAttempt = err, attempt
 					close(s.flushed)
 					s.flushed = make(chan struct{})
 				}
