@@ -21,6 +21,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // logOnly lists the package's tests that cannot run on storage, and why.
@@ -95,34 +96,53 @@ func TestLogOnlyTestsExist(t *testing.T) {
 	}
 }
 
-func storageOpts(m storage.MVCC, c *clock) Options {
-	return Options{Storage: m, IdleTimeout: time.Hour, AbsoluteTimeout: 8 * time.Hour, Now: c.now}
+// tenantsOn returns a tenant store over m scoping the sessions key space,
+// with the default tenant in it.
+func tenantsOn(t *testing.T, m storage.MVCC) *tenant.Store {
+	t.Helper()
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.EnsureTenant(tenant.Default); err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
+func storageOpts(t *testing.T, m storage.MVCC, c *clock) Options {
+	return Options{Storage: tenantsOn(t, m), Scope: tenant.In(tenant.Default), IdleTimeout: time.Hour, AbsoluteTimeout: 8 * time.Hour, Now: c.now}
 }
 
 func openOn(t *testing.T, m storage.MVCC, c *clock) *Store {
 	t.Helper()
-	s, err := Open(storageOpts(m, c))
+	s, err := Open(storageOpts(t, m, c))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-// stored returns the create records in m's sessions key space by id.
+// stored returns the create records of the default tenant's sessions in m
+// by id.
 func stored(t *testing.T, m storage.MVCC) map[string]record {
 	t.Helper()
-	r, err := m.Snapshot(m.Head())
-	if err != nil {
-		t.Fatal(err)
-	}
+	return storedIn(t, tenantsOn(t, m), tenant.In(tenant.Default))
+}
+
+// storedIn returns the create records of scope's sessions in ts by id.
+func storedIn(t *testing.T, ts *tenant.Store, scope tenant.Scope) map[string]record {
+	t.Helper()
 	out := map[string]record{}
-	err = r.Scan(storage.SpaceSessions.Range(), func(it storage.Item) bool {
-		rec, err := decodeSession(it.Key, it.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out[rec.Session.ID] = rec
-		return true
+	err := ts.View(scope, func(tx *tenant.Tx) error {
+		return tx.Scan(storage.SpaceSessions, nil, func(parts []string, value []byte) bool {
+			rec, err := decodeSession(parts, value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[rec.Session.ID] = rec
+			return true
+		})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -417,7 +437,7 @@ func TestStorageOpenDeleteFailure(t *testing.T) {
 func TestStorageEviction(t *testing.T) {
 	m := memstore.New()
 	c := &clock{t: time.Unix(1_000_000, 0)}
-	opts := storageOpts(m, c)
+	opts := storageOpts(t, m, c)
 	opts.MaxPerSubject = 2
 	s, err := Open(opts)
 	if err != nil {
@@ -451,30 +471,33 @@ func TestStorageDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := strings.Repeat("b", 32)
-	bad := map[string]struct{ key, value []byte }{
-		"not json":       {sessionKey(id), []byte("nope")},
-		"unknown field":  {sessionKey(id), bytes.Replace(gv, []byte(`{`), []byte(`{"extra":1,`), 1)},
-		"trailing data":  {sessionKey(id), append(bytes.Clone(gv), " {}"...)},
-		"not a create":   {sessionKey(id), []byte(`{"op":"revoke","id":"` + id + `"}`)},
-		"short id":       {sessionKey("abc"), bytes.Replace(gv, []byte(id), []byte("abc"), 1)},
-		"bad sid":        {sessionKey(id), bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","sid":"a b"`), 1)},
-		"bad ip":         {sessionKey(id), bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","ip":"::ffff:1.2.3.4"`), 1)},
-		"bad acr":        {sessionKey(id), bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","acr":"a\u0001"`), 1)},
-		"bad claims":     {sessionKey(id), bytes.Replace(gv, []byte(`"provider"`), []byte(`"claims":{"":["x"]},"provider"`), 1)},
-		"wrong key":      {sessionKey(other), gv},
-		"key of another": {storage.SpaceSessions.Key("session", id, "more"), gv},
-		"too large":      {sessionKey(id), append(bytes.Clone(gv), bytes.Repeat([]byte(" "), maxRecordBytes)...)},
+	row := sessionParts(id)
+	bad := map[string]struct {
+		parts []string
+		value []byte
+	}{
+		"not json":       {row, []byte("nope")},
+		"unknown field":  {row, bytes.Replace(gv, []byte(`{`), []byte(`{"extra":1,`), 1)},
+		"trailing data":  {row, append(bytes.Clone(gv), " {}"...)},
+		"not a create":   {row, []byte(`{"op":"revoke","id":"` + id + `"}`)},
+		"short id":       {sessionParts("abc"), bytes.Replace(gv, []byte(id), []byte("abc"), 1)},
+		"bad sid":        {row, bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","sid":"a b"`), 1)},
+		"bad ip":         {row, bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","ip":"::ffff:1.2.3.4"`), 1)},
+		"bad acr":        {row, bytes.Replace(gv, []byte(`{"op":"create"`), []byte(`{"op":"create","acr":"a\u0001"`), 1)},
+		"bad claims":     {row, bytes.Replace(gv, []byte(`"provider"`), []byte(`"claims":{"":["x"]},"provider"`), 1)},
+		"wrong key":      {sessionParts(other), gv},
+		"key of another": {[]string{"session", id, "more"}, gv},
+		"other kind":     {[]string{"sessions", id}, gv},
+		"too large":      {row, append(bytes.Clone(gv), bytes.Repeat([]byte(" "), maxRecordBytes)...)},
 	}
 	for name, kv := range bad {
 		t.Run(name, func(t *testing.T) {
 			m := memstore.New()
-			if _, err := m.Commit(new(storage.Batch).Put(kv.key, kv.value)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := Open(storageOpts(m, c)); err == nil || !strings.Contains(err.Error(), "damaged") {
+			putRow(t, tenantsOn(t, m), tenant.In(tenant.Default), kv.parts, kv.value)
+			if _, err := Open(storageOpts(t, m, c)); err == nil || !strings.Contains(err.Error(), "damaged") {
 				t.Fatalf("open: %v", err)
 			}
-			defer func() { testStorage = nil }()
+			defer func(prev func(string) (storage.MVCC, error)) { testStorage = prev }(testStorage)
 			testStorage = func(string) (storage.MVCC, error) { return m, nil }
 			if _, err := Open(Options{Now: c.now}); err == nil {
 				t.Fatal("accepted")
@@ -485,15 +508,25 @@ func TestStorageDamage(t *testing.T) {
 		})
 	}
 	m := memstore.New()
-	if _, err := m.Commit(new(storage.Batch).Put(sessionKey(id), gv)); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := Open(storageOpts(m, c)); err != nil || s.Len() != 1 {
+	putRow(t, tenantsOn(t, m), tenant.In(tenant.Default), row, gv)
+	if s, err := Open(storageOpts(t, m, c)); err != nil || s.Len() != 1 {
 		t.Fatalf("the undamaged session: %v", err)
 	}
+	opts := storageOpts(t, m, c)
 	m.Close()
-	if _, err := Open(storageOpts(m, c)); !errors.Is(err, ErrUnavailable) {
+	if _, err := Open(opts); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("open on a closed store: %v", err)
+	}
+}
+
+// putRow writes value at the row parts of scope's sessions, as damage or
+// another writer would.
+func putRow(t *testing.T, ts *tenant.Store, scope tenant.Scope, parts []string, value []byte) {
+	t.Helper()
+	if _, err := ts.Update(scope, func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpaceSessions, value, parts...)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -502,7 +535,7 @@ func TestStorageDamage(t *testing.T) {
 func TestStorageOptionsAndLimits(t *testing.T) {
 	m := memstore.New()
 	c := &clock{t: time.Unix(1_000_000, 0)}
-	if _, err := Open(Options{Storage: m, Path: filepath.Join(t.TempDir(), "s.log")}); !errors.Is(err, ErrStorageAndPath) {
+	if _, err := Open(Options{Storage: tenantsOn(t, m), Scope: tenant.In(tenant.Default), Path: filepath.Join(t.TempDir(), "s.log")}); !errors.Is(err, ErrStorageAndPath) {
 		t.Fatalf("both: %v", err)
 	}
 	s := openOn(t, m, c)
@@ -531,7 +564,7 @@ func TestStorageOptionsAndLimits(t *testing.T) {
 // A store that owns its MVCC closes it once; writes after that fail.
 func TestStorageOwnedClose(t *testing.T) {
 	m := memstore.New()
-	defer func() { testStorage = nil }()
+	defer func(prev func(string) (storage.MVCC, error)) { testStorage = prev }(testStorage)
 	testStorage = func(string) (storage.MVCC, error) { return m, nil }
 	c := &clock{t: time.Unix(1_000_000, 0)}
 	s, err := Open(Options{Now: c.now})
@@ -561,7 +594,7 @@ func TestTestStorageSeam(t *testing.T) {
 	if useTestStorage("") {
 		t.Fatal("an empty kind set a storage")
 	}
-	defer func() { testStorage = nil }()
+	defer func(prev func(string) (storage.MVCC, error)) { testStorage = prev }(testStorage)
 	if !useTestStorage("memstore") {
 		t.Fatal("memstore")
 	}
@@ -599,7 +632,7 @@ func TestStorageModelOnDisk(t *testing.T) {
 	r := mrand.New(mrand.NewPCG(11, 12))
 	c := &clock{t: time.Unix(1_000_000, 0)}
 	sOpts := Options{IdleTimeout: time.Hour, AbsoluteTimeout: 4 * time.Hour, MaxPerSubject: 3, Now: c.now}
-	sOpts.Storage = m
+	sOpts.Storage, sOpts.Scope = tenantsOn(t, m), tenant.In(tenant.Default)
 	s, err := Open(sOpts)
 	if err != nil {
 		t.Fatal(err)
@@ -648,7 +681,7 @@ func TestStorageModelOnDisk(t *testing.T) {
 			if m, err = diskstore.Open(dir, opts); err != nil {
 				t.Fatal(err)
 			}
-			sOpts.Storage = m
+			sOpts.Storage = tenantsOn(t, m)
 		}
 		if s, err = Open(sOpts); err != nil {
 			t.Fatal(err)
@@ -696,7 +729,7 @@ func TestStorageConcurrentOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &clock{t: time.Unix(1_000_000, 0)}
-	sOpts := Options{Storage: m, IdleTimeout: time.Hour, AbsoluteTimeout: 4 * time.Hour,
+	sOpts := Options{Storage: tenantsOn(t, m), Scope: tenant.In(tenant.Default), IdleTimeout: time.Hour, AbsoluteTimeout: 4 * time.Hour,
 		MaxPerSubject: 1 << 20, MaxSessions: 1 << 20, Now: c.now}
 	s, err := Open(sOpts)
 	if err != nil {
@@ -748,7 +781,7 @@ func TestStorageConcurrentOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	sOpts.Storage = m
+	sOpts.Storage = tenantsOn(t, m)
 	s2, err := Open(sOpts)
 	if err != nil {
 		t.Fatal(err)

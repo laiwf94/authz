@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/policy"
-	"github.com/laiwf94/authz/internal/platform/storage"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Defaults and limits.
@@ -225,10 +225,15 @@ var ErrTooLarge = errors.New("session: sealed refresh token too large")
 type Options struct {
 	// Path of the append-only log; empty keeps sessions in memory only.
 	Path string
-	// Storage, when set, keeps the sessions in its sessions key space
-	// instead of a log; Path must then be empty. The store must be the
-	// only writer of that key space, and Close does not close Storage.
-	Storage         storage.MVCC
+	// Storage, when set, keeps the sessions in the sessions key space of
+	// Scope in it instead of a log; Path must then be empty. Storage must
+	// scope storage.SpaceSessions and Scope must exist and be enabled. The
+	// store must be the only writer of the scope's sessions, and Close
+	// does not close Storage.
+	Storage *tenant.Store
+	// Scope is the tenant or organization whose sessions the store keeps
+	// in Storage.
+	Scope           tenant.Scope
 	IdleTimeout     time.Duration
 	AbsoluteTimeout time.Duration
 	MaxSessions     int
@@ -248,8 +253,9 @@ type Store struct {
 	bySID map[string]map[string]bool
 	log   *logFile // nil when in memory only or on storage
 
-	kv    storage.MVCC // nil unless on storage
-	ownKV bool         // kv was opened for this store, which closes it
+	kv    *tenant.Store // nil unless on storage
+	scope tenant.Scope  // the scope of kv the sessions are kept in
+	ownKV bool          // kv's MVCC was opened for this store, which closes it
 	// dead holds the sessions dropped from memory (revoked or expired)
 	// whose keys may still be in kv; the next commit deletes them.
 	dead map[string]struct{}
@@ -278,18 +284,21 @@ func Open(opts Options) (*Store, error) {
 	}
 	s := &Store{opts: opts, byID: map[string]*Session{}, bySubject: map[string]map[string]bool{},
 		bySID: map[string]map[string]bool{}}
-	kv, own := opts.Storage, false
+	kv, scope, own := opts.Storage, opts.Scope, false
 	if kv == nil && testStorage != nil {
 		m, err := testStorage(opts.Path)
 		if err != nil {
 			return nil, err
 		}
-		kv, own = m, true
+		if kv, err = ownedTenants(m); err != nil {
+			return nil, err
+		}
+		scope, own = tenant.In(tenant.Default), true
 	}
 	if kv != nil {
-		if err := s.openStorage(kv, own); err != nil {
+		if err := s.openStorage(kv, scope, own); err != nil {
 			if own {
-				kv.Close()
+				kv.MVCC().Close()
 			}
 			return nil, err
 		}
@@ -336,7 +345,7 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 	if s.ownKV {
 		s.ownKV = false
-		return s.kv.Close()
+		return s.kv.MVCC().Close()
 	}
 	if s.log == nil {
 		return nil
@@ -522,9 +531,14 @@ func (s *Store) Lookup(secret string) (*Session, error) {
 	sess.LastSeen = now
 	if now.Sub(sess.persistedSeen) >= touchInterval {
 		// A lost touch only makes a session expire earlier, so touches are
-		// not fsynced and a failed touch does not fail the request.
-		if err := s.append(false, record{Op: opTouch, ID: id, Time: now}); err == nil {
+		// not fsynced and a failed touch does not fail the request, unless
+		// it failed because the session's tenant or organization is
+		// disabled: then the session stops working until it is enabled.
+		err := s.append(false, record{Op: opTouch, ID: id, Time: now})
+		if err == nil {
 			sess.persistedSeen = now
+		} else if errors.Is(err, tenant.ErrDisabled) {
+			return nil, err
 		}
 	}
 	cp := sess.copy()

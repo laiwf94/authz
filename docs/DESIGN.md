@@ -309,13 +309,18 @@ and compacts underneath.
 ### Sign-in sessions on a storage.MVCC
 
 The authn track's sessions can live there too: `session.Options.Storage`
-keeps them in the sessions key space of a `storage.MVCC` instead of the
-session log (`Path` must then be empty). The store still holds every live
-session in memory, with its indexes by subject and by the provider's
-`sid`; the MVCC is what a restart reads back. The layout is part of the
-on-disk format:
+(a `tenant.Store` that scopes the sessions key space) and
+`session.Options.Scope` keep them in the sessions of one tenant or
+organization of a `storage.MVCC` instead of the session log (`Path` must
+then be empty). The store still holds every live session of its scope in
+memory, with its indexes by subject and by the provider's `sid`; the MVCC
+is what a restart reads back. Every read and write goes through a
+`tenant.Tx` (see "Tenants and organizations"), so the key is the space
+byte, the scope's tenant and organization and then the row's parts, and a
+store never reads or changes another scope's sessions. The layout is part
+of the on-disk format:
 
-| Key space | Tuple | Value |
+| Key space | Row parts (after the scope) | Value |
 | --- | --- | --- |
 | sessions | `session`, session ID | the session as JSON, exactly the `create` record a compaction of the session log writes for it, without the log's checksum framing |
 
@@ -325,7 +330,12 @@ one commit that puts or deletes the keys it touches: a login puts its
 session and deletes the sessions it evicts; a touch (at most one a minute
 per session, as with the log) and a confirmation by the identity provider
 put the session again with its new last-seen time, refresh token or
-confirmation time; a revocation deletes it. Sessions that expire or are
+confirmation time; a revocation deletes it. Each commit is one
+`tenant.Store.Update`, which also checks that the scope is still enabled:
+once a tenant or organization is disabled its store refuses to open, no
+login succeeds, a revocation still ends the session at once, and each
+session stops working at its next stored touch (at most a minute later),
+until the scope is enabled again. Sessions that expire or are
 revoked leave memory at once and their keys are deleted by the next
 commit, or by `Sweep`; a failed commit writes nothing and keeps those
 deletes for the next one, so a revocation that could not be stored still
@@ -335,7 +345,10 @@ for this process. Opening drops sessions that expired while the store was
 closed and deletes their keys without failing to open if that delete
 fails, and refuses a value that does not decode strictly, fails the log's
 record checks, is larger than a log record may be or does not match its
-key. The store does not compact or close the MVCC.
+row. The store does not compact or close the MVCC. Sessions stored before
+tenancy, one unscoped (`session`, ID) key each, are moved into the
+`default` tenant by the first `tenant.New` over the MVCC (see "Rows
+written before tenancy").
 
 The package's existing tests run again, unchanged, in a child process
 (`TestOnStorage`) whose `Open` keeps sessions in a `memstore`, one per path
@@ -344,7 +357,12 @@ or inject faults into the log are listed with the reason. The storage
 tests restart on a `diskstore` shared with another key space and compare
 every field a session carries, fail commits on demand, damage values and
 keys, and run random and concurrent logins, uses, confirmations and
-revocations over a disk store that flushes and compacts underneath.
+revocations over a disk store that flushes and compacts underneath. The
+tenancy tests keep two tenants and an organization over one disk store
+with the same users signed in to each, and check that no store sees,
+accepts, revokes or sweeps another's sessions across a restart; disable a
+tenant and an organization; and open 50 sessions stored in the old
+unscoped layout with every field they carry.
 
 ### Commit times and expiring relationships
 
@@ -3154,12 +3172,12 @@ creates a tenant only if it is missing, the way a single-tenant
 configuration makes sure of `default`.
 
 The agents approvals and pins (#89) were the first rows moved onto
-`tenant.Tx`. The authz store keeps its relationships and schema unscoped
-for now: it reads at past revisions and serves a change feed, which a
-`Tx` (always at the head) does not offer yet. The authn sessions kept in
-a `storage.MVCC` (#89, "Sign-in sessions on a storage.MVCC") are still unscoped as
-well; moving them and the authz rows onto `tenant.Tx`, adopted into the
-`default` tenant, is the task after this one in #91. The user directory
+`tenant.Tx`, and the authn sessions kept in a `storage.MVCC` ("Sign-in
+sessions on a storage.MVCC") followed (#91). The authz store keeps its
+relationships and schema unscoped for now: it reads at past revisions and
+serves a change feed, which a `Tx` (always at the head) does not offer
+yet, and its relationships need adoption in batches rather than one
+commit; that is the task after this one in #91. The user directory
 (week 8) is built on `tenant.Tx` from the start.
 
 ## One clock (internal/platform/clock)
