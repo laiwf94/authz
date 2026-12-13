@@ -18,20 +18,46 @@ import (
 //
 // The two layouts cannot be told apart by looking at a key, since a part
 // of an unscoped row may be a valid tenant ID. So every space a Store
-// scopes carries a marker in SpaceMeta, ("tenancy", space name) -> "1",
-// written once, by the first New over the MVCC: if the marker is missing,
-// every row in the space is unscoped and New moves it into the Default
-// tenant, creating that tenant when it moved a row, in the same commit as
-// the marker. After that New only reads the marker. A space that is
-// adopted holds nothing but scoped rows, so the move never runs twice and
-// never touches a row a Tx wrote.
+// scopes carries a marker in SpaceMeta, ("tenancy", space name), written
+// by the first New over the MVCC: if the marker is missing, every row in
+// the space is unscoped and New moves it into the Default tenant, creating
+// that tenant when the space holds a row. After that New only reads the
+// marker. A space that is adopted holds nothing but scoped rows, so the
+// move never runs twice and never touches a row a Tx wrote. Every commit
+// that moves a row creates the Default tenant if it is missing.
 //
-// The move is one commit, so it either happens completely or not at all;
-// it is meant for the spaces of a node's own state (approvals, pins and
-// the like), whose rows fit in one batch.
+// A space can hold more rows than one commit should (an authorization
+// store's relationships), so the move goes in batches of
+// Options.AdoptBatch rows, in key order, and the marker records how far it
+// has got:
+//
+//	"1"              the space is scoped
+//	"0" <last key>   the move is under way; the unscoped rows after
+//	                 <last key> have still to move
+//
+// Moved rows all start with the Default tenant's prefix D, which sorts
+// among the unscoped keys, so the rows to move are told from the moved
+// ones by range: the first commit moves every unscoped row under D (rows
+// whose first parts are "default" and "", which no track writes, but
+// which are not ruled out), and from then on every key under D is a moved
+// row and every key outside D after the recorded one is still to move.
+// Each commit moves a batch, records its last key and is conditioned on
+// the marker it read, so a New that stops part way (a crash, a failed
+// write) leaves a consistent space that the next New carries on with, and
+// two New calls at once share the work without moving a row twice. Before
+// the first commit New reads the whole space once and refuses, moving
+// nothing, if a row would be too long once scoped. The Stores that New
+// returns see the space only once the marker says it is scoped.
 
 // markerValue is the marker's value: version 1 of the scoped layout.
 var markerValue = []byte("1")
+
+// markerMoving starts the marker of a space whose move is under way.
+const markerMoving = '0'
+
+// DefaultAdoptBatch is how many rows one adoption commit moves, unless
+// Options.AdoptBatch says otherwise.
+const DefaultAdoptBatch = 10000
 
 func markerKey(sp storage.Space) []byte {
 	return storage.SpaceMeta.Key("tenancy", sp.String())
@@ -39,40 +65,71 @@ func markerKey(sp storage.Space) []byte {
 
 // Adopted returns how many unscoped rows New moved into the Default tenant
 // for space sp: zero when the space was already scoped or held nothing.
+// When another New moved part of the space at the same time, or an earlier
+// New stopped part way, it counts only the rows this New moved.
 func (s *Store) Adopted(sp storage.Space) int { return s.adopted[sp] }
 
 // adopt scopes space sp if it is not scoped yet; see above.
 func (s *Store) adopt(sp storage.Space) error {
 	mk := markerKey(sp)
-	for attempt := 0; ; attempt++ {
+	dst := append([]byte{byte(sp)}, scopePrefix(In(Default))...)
+	conflicts := 0
+	for {
 		r, err := s.head()
 		if err != nil {
 			return err
 		}
-		if _, ok, err := r.Get(mk); err != nil || ok {
+		it, ok, err := r.Get(mk)
+		if err != nil {
 			return err
 		}
 		var b storage.Batch
-		conds := []storage.Condition{{Key: mk, Kind: storage.MustNotExist}}
-		dst := append([]byte{byte(sp)}, scopePrefix(In(Default))...)
+		var cond storage.Condition
+		var conds []storage.Condition
 		n := 0
-		var kerr error
-		err = r.Scan(sp.Range(), func(it storage.Item) bool {
-			k := append(bytes.Clone(dst), it.Key[1:]...)
-			if kerr = storage.ValidateKey(k); kerr != nil {
-				kerr = fmt.Errorf("tenant: moving row %q of space %s into the %s tenant: %w", it.Key, sp, Default, kerr)
-				return false
+		var rest storage.Range // where the batch's rows outside dst start
+		switch {
+		case ok && bytes.Equal(it.Value, markerValue):
+			return nil
+		case ok && len(it.Value) > 1 && it.Value[0] == markerMoving:
+			cond = storage.Condition{Key: mk, Kind: storage.ModRevisionIs, Revision: it.ModRevision}
+			rest = storage.Range{Start: append(bytes.Clone(it.Value[1:]), 0), End: storage.PrefixEnd([]byte{byte(sp)})}
+		case ok:
+			return fmt.Errorf("%w: tenancy marker %q of space %s", ErrInvalid, it.Value, sp)
+		default:
+			cond = storage.Condition{Key: mk, Kind: storage.MustNotExist}
+			if err := checkLengths(r, sp, dst); err != nil {
+				return err
 			}
-			b.Put(k, it.Value)
-			b.Delete(it.Key)
-			n++
-			return true
-		})
-		if err == nil {
-			err = kerr
+			// Every unscoped row under dst moves in the first commit.
+			if err := r.Scan(storage.Prefix(dst), func(it storage.Item) bool {
+				move(&b, dst, it)
+				n++
+				return true
+			}); err != nil {
+				return err
+			}
+			rest = sp.Range()
 		}
-		if err != nil {
-			return err
+
+		var last []byte
+		more := false
+		for _, rg := range outside(rest, dst) {
+			if more {
+				break
+			}
+			if err := r.Scan(rg, func(it storage.Item) bool {
+				if n >= s.adoptBatch {
+					more = true
+					return false
+				}
+				move(&b, dst, it)
+				last = it.Key
+				n++
+				return true
+			}); err != nil {
+				return err
+			}
 		}
 		if n > 0 {
 			if _, ok, err := r.Get(tenantKey(Default)); err != nil {
@@ -86,18 +143,70 @@ func (s *Store) adopt(sp storage.Space) error {
 				conds = append(conds, storage.Condition{Key: tenantKey(Default), Kind: storage.MustNotExist})
 			}
 		}
-		b.Put(mk, markerValue)
-		_, err = s.m.Commit(&b, conds...)
-		if err == nil {
-			s.adopted[sp] = n
-			return nil
+		switch {
+		case !more:
+			b.Put(mk, markerValue)
+		case last != nil:
+			b.Put(mk, append([]byte{markerMoving}, last...))
+		default:
+			// The first commit's rows under dst filled the batch.
+			b.Put(mk, append([]byte{markerMoving}, byte(sp)))
 		}
-		if !errors.Is(err, storage.ErrConflict) || attempt >= s.retries {
+		_, err = s.m.Commit(&b, append(conds, cond)...)
+		if err == nil {
+			s.adopted[sp] += n
+			conflicts = 0
+			continue
+		}
+		if !errors.Is(err, storage.ErrConflict) || conflicts >= s.retries {
 			return err
 		}
-		// Another New adopted the space, or created the default
-		// tenant, in between: read again.
+		// Another New moved a batch, or the whole space, in between:
+		// read again.
+		conflicts++
 	}
+}
+
+// move adds to b the move of unscoped row it into the Default tenant,
+// whose keys start with dst.
+func move(b *storage.Batch, dst []byte, it storage.Item) {
+	b.Put(append(bytes.Clone(dst), it.Key[1:]...), it.Value)
+	b.Delete(it.Key)
+}
+
+// checkLengths fails if a row of space sp would exceed the key size once
+// moved under dst.
+func checkLengths(r storage.Reader, sp storage.Space, dst []byte) error {
+	var kerr error
+	err := r.Scan(sp.Range(), func(it storage.Item) bool {
+		if k := len(dst) + len(it.Key) - 1; k > storage.MaxKeySize {
+			kerr = fmt.Errorf("tenant: moving row %.40q of space %s into the %s tenant: %w: key of %d bytes exceeds %d", it.Key, sp, Default, storage.ErrInvalid, k, storage.MaxKeySize)
+			return false
+		}
+		return true
+	})
+	if err == nil {
+		err = kerr
+	}
+	return err
+}
+
+// outside splits rg, which has a Start, into the ranges of it that are not
+// under prefix p, in key order.
+func outside(rg storage.Range, p []byte) []storage.Range {
+	pe := storage.PrefixEnd(p)
+	var out []storage.Range
+	if bytes.Compare(rg.Start, p) < 0 {
+		out = append(out, storage.Range{Start: rg.Start, End: p})
+	}
+	start := rg.Start
+	if bytes.Compare(start, pe) < 0 {
+		start = pe
+	}
+	if rg.End == nil || bytes.Compare(start, rg.End) < 0 {
+		out = append(out, storage.Range{Start: start, End: rg.End})
+	}
+	return out
 }
 
 // EnsureTenant returns tenant id, creating it when it does not exist: the

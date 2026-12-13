@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -301,4 +302,237 @@ func TestEnsureTenant(t *testing.T) {
 	if _, err := hs.EnsureTenant("other"); !errors.Is(err, storage.ErrClosed) {
 		t.Errorf("EnsureTenant on a closed store = %v", err)
 	}
+}
+
+// marker returns the tenancy marker of space sp.
+func marker(t *testing.T, m storage.MVCC, sp storage.Space) (string, bool) {
+	t.Helper()
+	r, err := m.Snapshot(m.Head())
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, ok, err := r.Get(storage.SpaceMeta.Key("tenancy", sp.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(it.Value), ok
+}
+
+func sorted(s []string) []string { slices.Sort(s); return s }
+
+// legacyRows writes n unscoped approval rows, and some under the default
+// tenant's prefix, in commits of 500, and returns what the default tenant
+// must hold afterwards.
+func legacyRows(t *testing.T, m storage.MVCC, n, underDefault int) []string {
+	t.Helper()
+	var want []string
+	var b storage.Batch
+	flush := func() {
+		if b.Len() > 0 {
+			if _, err := m.Commit(&b); err != nil {
+				t.Fatal(err)
+			}
+			b.Reset()
+		}
+	}
+	for i := range n {
+		k := fmt.Sprintf("apr_%05d", i)
+		b.Put(storage.SpaceApprovals.Key("request", k), []byte("v"+k))
+		want = append(want, "request/"+k+"=v"+k)
+		if b.Len() == 500 {
+			flush()
+		}
+	}
+	for i := range underDefault {
+		k := fmt.Sprint(i)
+		b.Put(storage.SpaceApprovals.Key(tenant.Default, "", k), []byte("d"+k))
+		want = append(want, "default//"+k+"=d"+k)
+	}
+	flush()
+	slices.Sort(want)
+	return want
+}
+
+// A space larger than a batch moves in several commits, each recorded in
+// the marker, with every row moved exactly once, rows under the default
+// tenant's prefix included.
+func TestAdoptBatches(t *testing.T) {
+	for _, c := range []struct{ rows, underDefault, batch int }{
+		{1000, 0, 7}, {1000, 5, 100}, {10, 25, 3}, {0, 4, 4}, {9, 0, 3}, {1, 0, 1},
+	} {
+		t.Run(fmt.Sprintf("%d+%d/%d", c.rows, c.underDefault, c.batch), func(t *testing.T) {
+			m := memstore.New()
+			want := legacyRows(t, m, c.rows, c.underDefault)
+			var markers []string
+			h := &hooked{MVCC: m}
+			h.fail = func(b *storage.Batch) error {
+				for _, mu := range b.Mutations() {
+					if bytes.Equal(mu.Key, storage.SpaceMeta.Key("tenancy", "approvals")) {
+						markers = append(markers, string(mu.Value))
+					}
+				}
+				return nil
+			}
+			s, err := tenant.New(h, tenant.Options{Spaces: spaces, AdoptBatch: c.batch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.Adopted(storage.SpaceApprovals); got != len(want) {
+				t.Errorf("Adopted = %d, want %d", got, len(want))
+			}
+			if got := sorted(scoped(t, s, tenant.In(tenant.Default), storage.SpaceApprovals)); !slices.Equal(got, want) {
+				t.Errorf("default tenant holds %q, want %q", got, want)
+			}
+			// The rows under the prefix move in the first commit; after
+			// that each commit moves a batch.
+			commits := 1
+			if first := max(0, c.batch-c.underDefault); c.rows > first {
+				commits += (c.rows - first + c.batch - 1) / c.batch
+			}
+			if len(markers) != commits || markers[len(markers)-1] != "1" {
+				t.Errorf("markers %q, want %d commits ending in \"1\"", markers, commits)
+			}
+			for _, mk := range markers[:len(markers)-1] {
+				if mk[0] != '0' {
+					t.Errorf("marker %q of a move under way", mk)
+				}
+			}
+			r, _ := m.Snapshot(m.Head())
+			n := 0
+			r.Scan(storage.SpaceApprovals.Range(), func(it storage.Item) bool {
+				if !bytes.HasPrefix(it.Key, storage.SpaceApprovals.Key(tenant.Default, "")) {
+					t.Errorf("key %q is not in the default tenant", it.Key)
+				}
+				n++
+				return true
+			})
+			if n != len(want) {
+				t.Errorf("%d keys in the space, want %d", n, len(want))
+			}
+		})
+	}
+}
+
+// A New that stops part way through a move (a failed write) leaves the
+// rows it moved recorded, and the next New carries on from there.
+func TestAdoptResumes(t *testing.T) {
+	for stop := 1; stop <= 6; stop++ {
+		m := memstore.New()
+		want := legacyRows(t, m, 50, 3)
+		commits := 0
+		boom := errors.New("disk full")
+		h := &hooked{MVCC: m, fail: func(b *storage.Batch) error {
+			if !bytes.HasPrefix(b.Mutations()[0].Key, []byte{byte(storage.SpaceApprovals)}) {
+				return nil // another space's marker
+			}
+			commits++
+			if commits == stop {
+				return boom
+			}
+			return nil
+		}}
+		if _, err := tenant.New(h, tenant.Options{Spaces: spaces, AdoptBatch: 10}); err != boom {
+			t.Fatalf("stop %d: New = %v", stop, err)
+		}
+		mk, ok := marker(t, m, storage.SpaceApprovals)
+		if (stop == 1) == ok || (ok && mk[0] != '0') {
+			t.Fatalf("stop %d: marker %q %v", stop, mk, ok)
+		}
+		s, err := tenant.New(m, tenant.Options{Spaces: spaces, AdoptBatch: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved := 3 + 10*(stop-1) - 3*min(1, stop-1) // the first commit moves the 3 under the prefix and 7 more
+		if stop == 1 {
+			moved = 0
+		}
+		if got := s.Adopted(storage.SpaceApprovals); got != len(want)-moved {
+			t.Errorf("stop %d: second New moved %d, want %d", stop, got, len(want)-moved)
+		}
+		if got := sorted(scoped(t, s, tenant.In(tenant.Default), storage.SpaceApprovals)); !slices.Equal(got, want) {
+			t.Errorf("stop %d: default tenant = %q", stop, got)
+		}
+		if mk, _ := marker(t, m, storage.SpaceApprovals); mk != "1" {
+			t.Errorf("stop %d: marker %q", stop, mk)
+		}
+	}
+}
+
+// Many New calls with small batches share a large move without moving a
+// row twice; a damaged marker stops New; and a row too long once scoped
+// stops it before the first batch, wherever the row is.
+func TestAdoptBatchesShared(t *testing.T) {
+	m := memstore.New()
+	want := legacyRows(t, m, 700, 2)
+	var wg sync.WaitGroup
+	total := make(chan int, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := tenant.New(m, tenant.Options{Spaces: spaces, Retries: 1000, AdoptBatch: 13})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			total <- s.Adopted(storage.SpaceApprovals)
+		}()
+	}
+	wg.Wait()
+	close(total)
+	sum := 0
+	for n := range total {
+		sum += n
+	}
+	if sum != len(want) {
+		t.Errorf("rows moved %d times in all, want %d", sum, len(want))
+	}
+	if got := sorted(scoped(t, newStore(t, m), tenant.In(tenant.Default), storage.SpaceApprovals)); !slices.Equal(got, want) {
+		t.Errorf("default tenant holds %d rows", len(got))
+	}
+
+	for _, v := range []string{"", "0", "2", "x1"} {
+		m := memstore.New()
+		legacyRows(t, m, 3, 0)
+		if _, err := m.Commit(new(storage.Batch).Put(storage.SpaceMeta.Key("tenancy", "approvals"), []byte(v))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tenant.New(m, tenant.Options{Spaces: spaces}); !errors.Is(err, tenant.ErrInvalid) {
+			t.Errorf("New with marker %q = %v", v, err)
+		}
+	}
+
+	m = memstore.New()
+	legacyRows(t, m, 30, 0)
+	legacy(t, m, storage.SpaceApprovals, map[string][]string{"long": {"z" + strings.Repeat("k", storage.MaxKeySize-5)}})
+	head := m.Head()
+	if _, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceApprovals}, AdoptBatch: 2}); !errors.Is(err, storage.ErrInvalid) {
+		t.Fatalf("New = %v", err)
+	}
+	if m.Head() != head {
+		t.Error("a move that cannot finish wrote")
+	}
+}
+
+// BenchmarkAdopt moves 100,000 unscoped rows into the default tenant in
+// batches of DefaultAdoptBatch; it reports the time per row.
+func BenchmarkAdopt(b *testing.B) {
+	const rows = 100000
+	for b.Loop() {
+		b.StopTimer()
+		m := memstore.New()
+		var batch storage.Batch
+		for i := range rows {
+			batch.Put(storage.SpaceRelationships.Key("doc", fmt.Sprintf("d%06d", i), "viewer", "user", fmt.Sprint(i%977), ""), nil)
+		}
+		if _, err := m.Commit(&batch); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		s, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceRelationships}})
+		if err != nil || s.Adopted(storage.SpaceRelationships) != rows {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/row")
 }

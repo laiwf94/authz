@@ -22,18 +22,24 @@ type Options struct {
 	// wall clock.
 	Clock clock.Clock
 	// Retries is how many times Update runs again after a conflict: zero
-	// is DefaultRetries, negative is never.
+	// is DefaultRetries, negative is never. Adoption by New retries a
+	// conflicting commit as many times in a row.
 	Retries int
+	// AdoptBatch is how many rows written before tenancy one commit of New
+	// moves into the Default tenant (see Adopted): zero or less is
+	// DefaultAdoptBatch.
+	AdoptBatch int
 }
 
 // Store is the tenant registry and the source of scoped transactions over
 // one storage.MVCC. It is safe for concurrent use.
 type Store struct {
-	m       storage.MVCC
-	spaces  [256]bool
-	clk     clock.Clock
-	retries int
-	adopted map[storage.Space]int
+	m          storage.MVCC
+	spaces     [256]bool
+	clk        clock.Clock
+	retries    int
+	adoptBatch int
+	adopted    map[storage.Space]int
 }
 
 // New returns a Store over m. The first New over an MVCC moves the rows
@@ -52,6 +58,10 @@ func New(m storage.MVCC, o Options) (*Store, error) {
 			return nil, fmt.Errorf("%w: space %s cannot be scoped by tenant", ErrInvalid, sp)
 		}
 		s.spaces[sp] = true
+	}
+	s.adoptBatch = o.AdoptBatch
+	if s.adoptBatch <= 0 {
+		s.adoptBatch = DefaultAdoptBatch
 	}
 	switch {
 	case s.retries == 0:

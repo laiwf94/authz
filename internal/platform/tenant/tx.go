@@ -67,19 +67,26 @@ func (tx *Tx) rowKey(sp storage.Space, parts []string) ([]byte, error) {
 // row's revision is checked again when the transaction commits: if another
 // commit changed it in between, the function runs again.
 func (tx *Tx) Get(sp storage.Space, parts ...string) ([]byte, bool, error) {
+	v, _, ok, err := tx.GetRevision(sp, parts...)
+	return v, ok, err
+}
+
+// GetRevision is Get that also returns the revision that last wrote the
+// row: zero for a row the transaction itself wrote.
+func (tx *Tx) GetRevision(sp storage.Space, parts ...string) ([]byte, storage.Revision, bool, error) {
 	k, err := tx.rowKey(sp, parts)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if p, ok := tx.pending[string(k)]; ok {
 		if p.del {
-			return nil, false, nil
+			return nil, 0, false, nil
 		}
-		return p.value, true, nil
+		return p.value, 0, true, nil
 	}
 	it, ok, err := tx.r.Get(k)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	if tx.writable {
 		if _, seen := tx.reads[string(k)]; !seen {
@@ -91,9 +98,9 @@ func (tx *Tx) Get(sp storage.Space, parts ...string) ([]byte, bool, error) {
 		}
 	}
 	if !ok {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
-	return it.Value, true, nil
+	return it.Value, it.ModRevision, true, nil
 }
 
 // Scan calls fn, in key order, with the parts after prefix and the value
@@ -103,6 +110,14 @@ func (tx *Tx) Get(sp storage.Space, parts ...string) ([]byte, bool, error) {
 // again at commit, so a read-modify-write that must not lose a concurrent
 // change reads the rows it depends on with Get.
 func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, value []byte) bool) error {
+	return tx.ScanRevision(sp, prefix, func(parts []string, value []byte, _ storage.Revision) bool {
+		return fn(parts, value)
+	})
+}
+
+// ScanRevision is Scan that also passes the revision that last wrote each
+// row: zero for a row the transaction itself wrote.
+func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []string, value []byte, rev storage.Revision) bool) error {
 	if tx.done {
 		return ErrFinished
 	}
@@ -129,7 +144,7 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 	var parts []string
 	var derr error
 	stopped := false
-	emit := func(key, value []byte) bool {
+	emit := func(key, value []byte, rev storage.Revision) bool {
 		if !bytes.HasPrefix(key, start) {
 			derr = fmt.Errorf("%w: key %q outside the scanned scope", ErrInvalid, key)
 			return false
@@ -143,7 +158,7 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 			}
 			parts = append(parts, p)
 		}
-		if !fn(parts[len(prefix):], value) {
+		if !fn(parts[len(prefix):], value, rev) {
 			stopped = true
 			return false
 		}
@@ -154,7 +169,7 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 		for i < len(mine) && mine[i] < string(it.Key) {
 			p := tx.pending[mine[i]]
 			i++
-			if !p.del && !emit([]byte(mine[i-1]), p.value) {
+			if !p.del && !emit([]byte(mine[i-1]), p.value, 0) {
 				return false
 			}
 		}
@@ -164,9 +179,9 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 			if p.del {
 				return true
 			}
-			return emit(it.Key, p.value)
+			return emit(it.Key, p.value, 0)
 		}
-		return emit(it.Key, it.Value)
+		return emit(it.Key, it.Value, it.ModRevision)
 	})
 	if err != nil {
 		return err
@@ -175,7 +190,7 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 		return derr
 	}
 	for ; !stopped && i < len(mine); i++ {
-		if p := tx.pending[mine[i]]; !p.del && !emit([]byte(mine[i]), p.value) {
+		if p := tx.pending[mine[i]]; !p.del && !emit([]byte(mine[i]), p.value, 0) {
 			break
 		}
 	}
@@ -227,6 +242,11 @@ func (s *Store) open(scope Scope, writable bool) (*Tx, []storage.Condition, erro
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.openOn(r, scope, writable)
+}
+
+// openOn is open on reader r, which must be at the head.
+func (s *Store) openOn(r storage.Reader, scope Scope, writable bool) (*Tx, []storage.Condition, error) {
 	t, trev, err := readTenant(r, scope.Tenant)
 	if err != nil {
 		return nil, nil, err
@@ -258,6 +278,34 @@ func (s *Store) View(scope Scope, fn func(*Tx) error) error {
 	tx, _, err := s.open(scope, false)
 	if err != nil {
 		return err
+	}
+	defer func() { tx.done = true }()
+	return fn(tx)
+}
+
+// ViewAt runs fn in a read-only transaction on scope that reads revision
+// rev, which must be from the MVCC's MinRevision to its head: the scope's
+// rows as they were after rev. The scope must exist and be enabled now,
+// at the head, whether or not it existed at rev; a scope that did not
+// holds no rows there. A rev that is compacted or not yet committed is
+// the MVCC's error, wrapping storage.ErrCompacted or
+// storage.ErrFutureRevision.
+func (s *Store) ViewAt(scope Scope, rev storage.Revision, fn func(*Tx) error) error {
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	head, err := s.head()
+	if err != nil {
+		return err
+	}
+	tx, _, err := s.openOn(head, scope, false)
+	if err != nil {
+		return err
+	}
+	if rev != head.Revision() {
+		if tx.r, err = s.m.Snapshot(rev); err != nil {
+			return err
+		}
 	}
 	defer func() { tx.done = true }()
 	return fn(tx)

@@ -3176,33 +3176,82 @@ Update with one Put 2.7 us, most of it decoding the tenant's record on
 every transaction; the week's 10,000-tenant benchmark holds tenant routing
 under 1 us.
 
+### Reading the past and the change feed
+
+`ViewAt(scope, rev, fn)` is a read-only `Tx` at revision `rev` instead of
+the head: the scope's rows as they were after `rev`, which must be from
+the MVCC's `MinRevision` to its head (otherwise the MVCC's
+`ErrCompacted` or `ErrFutureRevision`). The scope must exist and be
+enabled now, at the head, so disabling a tenant also refuses reads of its
+past; a scope that did not exist at `rev` simply holds no rows there.
+`GetRevision` and `ScanRevision` are `Get` and `Scan` that also return
+the revision that last wrote each row (zero for a row the transaction
+itself wrote), which a store with versioned rows needs.
+
+`Store.Changes(scope, space, after, limit)` is the change feed of one
+scope's rows in one space: the batches committed after `after`, up to the
+head when it is called, that wrote at least one of them, oldest first,
+each as the rows' parts after the scope with their new values or a
+delete. Batches that wrote none (other scopes', other spaces', the
+registry's) are passed over, so the revisions returned have gaps, and
+the feed filters by the scope's key prefix, so it cannot return another
+scope's rows. It stops before the first batch that would start once
+`limit` rows are collected, never splitting a batch, and returns `next`,
+the revision to carry on after (the head once the feed is read to the
+end). `TestViewAt` makes 400 random multi-row commits over 12 look-alike
+scopes, interleaved with registry changes and commits to an unscoped
+space, on a `memstore` and a `diskstore`, and checks every scope's rows
+and their revisions at every seventh revision against a replay of the
+model; `TestChanges` reads every scope's feed in pages of 1, 2, 5 and
+1,000 rows and unlimited and compares it with the model's writes.
+
 ### Rows written before tenancy
 
 A space a track filled before it used tenant transactions holds unscoped
 rows, `<space> parts...`. Those cannot be told from scoped rows by their
 keys (an unscoped row's first part can be a valid tenant ID), so every
 space a `tenant.Store` scopes carries a marker, `SpaceMeta` (`tenancy`,
-space name) -> `1`. The first `tenant.New` over an MVCC finds the marker
-missing, moves every row of the space into the `default` tenant (creating
-that tenant when it moved anything) and writes the marker, all in one
-commit conditioned on the marker still being absent; a concurrent `New`
-that loses reads again and finds the space adopted. From then on `New`
-only reads the marker, so no row is moved twice and no row a `Tx` wrote is
-ever taken for an old one. `Store.Adopted(space)` says how many rows the
-move took. Because the move is one batch, it suits the spaces of a node's
-own state (approvals, pins); a row that would exceed the key limit once
-prefixed stops `New` and nothing in its space moves. `EnsureTenant`
-creates a tenant only if it is missing, the way a single-tenant
-configuration makes sure of `default`.
+space name). The first `tenant.New` over an MVCC finds the marker
+missing and moves every row of the space into the `default` tenant,
+creating that tenant when the space holds a row. From then on `New` only
+reads the marker, so no row is moved twice and no row a `Tx` wrote is
+ever taken for an old one. `Store.Adopted(space)` says how many rows this
+`New` moved. `EnsureTenant` creates a tenant only if it is missing, the
+way a single-tenant configuration makes sure of `default`.
+
+The move goes in batches of `Options.AdoptBatch` rows (10,000 by
+default), so a space as large as an authorization store's relationships
+can move without one huge commit. The marker records the progress:
+
+| Marker value | Meaning |
+| --- | --- |
+| `1` | the space is scoped |
+| `0` last key | the move is under way; the unscoped rows after the last key moved have still to move |
+
+Moved rows all start with the `default` tenant's prefix D, which sorts
+among the unscoped keys, so rows still to move are told from moved ones
+by range. The first commit moves every unscoped row under D (rows whose
+first parts are `default` and the empty string: no track writes them, but
+nothing rules them out); after that, every key under D is a moved row
+and every key outside D after the recorded one is still to move. Each
+commit moves one batch in key order, records its last key and is
+conditioned on the marker it read, so a `New` that stops part way (a
+crash, a failed write) leaves a consistent space that the next `New`
+carries on with, and `New` calls at once share the work without moving a
+row twice (`TestAdoptResumes`, `TestAdoptBatchesShared`). Before the first
+commit `New` reads the whole space once and refuses, writing nothing, if
+a row would exceed the key limit once prefixed. A `Store` is only
+returned once its spaces are scoped. Moving 100,000 relationships on a
+`memstore` takes 0.16 s on a 4-vCPU container (1.6 us a row,
+`BenchmarkAdopt`).
 
 The agents approvals and pins (#89) were the first rows moved onto
 `tenant.Tx`, and the authn sessions kept in a `storage.MVCC` ("Sign-in
 sessions on a storage.MVCC") followed (#91). The authz store keeps its
-relationships and schema unscoped for now: it reads at past revisions and
-serves a change feed, which a `Tx` (always at the head) does not offer
-yet, and its relationships need adoption in batches rather than one
-commit; that is the task after this one in #91. The user directory
-(week 8) is built on `tenant.Tx` from the start.
+relationships and schema unscoped for now; reads at past revisions, the
+per-scope change feed and adoption in batches are what it needs from
+this package, and moving it onto them is the next task in #91. The user
+directory (week 8) is built on `tenant.Tx` from the start.
 
 ## One clock (internal/platform/clock)
 
