@@ -22,6 +22,12 @@
 // interval, and SyncNever leaves it to explicit Sync calls and Close. Replace
 // atomically swaps the whole file for a snapshot (write a temporary file,
 // fsync, rename, fsync the directory), which is how callers compact.
+//
+// Appends go through a commit queue (group commit): concurrent writers that
+// arrive while one write and fsync is in progress are written together by
+// the next one, with a single write and a single fsync, in the order they
+// were queued. Enqueue and Commit.Wait split an append in two so a caller can
+// number its records under its own lock and wait for the disk outside it.
 package wal
 
 import (
@@ -206,6 +212,10 @@ type Stream[T any] struct {
 	dirty   bool  // appended since the last fsync
 	broken  error // set when appends must stop
 	closed  bool
+	group   []byte // the leader's buffer for a group of several commits
+	stats   Stats
+
+	q *commitQueue
 
 	stop     chan struct{} // closed to end the SyncInterval loop
 	done     chan struct{}
@@ -242,6 +252,7 @@ func Open[T any](path string, opts Options[T], apply func(T) error) (*Stream[T],
 		return nil, err
 	}
 	s.size, s.records = good, n
+	s.q = newCommitQueue(uint64(n), s.writeGroup)
 	if opts.Sync == SyncInterval {
 		iv := opts.Interval
 		if iv <= 0 {
@@ -370,7 +381,8 @@ func Decode[T any](codec Codec[T], line []byte) (T, error) {
 
 // Append writes recs as one write. Under SyncAlways they are on disk when it
 // returns. Nothing is written if any record fails to encode, and a failed
-// write leaves the file as it was.
+// write leaves the file as it was. Concurrent appends share writes and
+// fsyncs through the stream's commit queue (see Enqueue).
 func (s *Stream[T]) Append(recs ...T) error {
 	return s.append(s.opts.Sync == SyncAlways, recs)
 }
@@ -386,17 +398,171 @@ func (s *Stream[T]) AppendSync(recs ...T) error {
 }
 
 func (s *Stream[T]) append(durable bool, recs []T) error {
+	c, err := s.enqueue(durable, recs)
+	if err != nil {
+		return err
+	}
+	return c.Wait()
+}
+
+// Enqueue puts recs on the stream's commit queue as one commit and returns
+// without writing them; Commit.Wait writes them and reports the outcome.
+// Commits reach the file in the order they were enqueued, so a caller that
+// numbers its records (revisions) under its own lock and enqueues them under
+// that same lock gets them on disk in revision order, while it waits for the
+// disk outside the lock. Under SyncAlways the commit is on disk when Wait
+// returns nil. Nothing is queued if any record fails to encode.
+//
+// Group commit: the first waiter to find no write in progress becomes the
+// leader. It takes every queued commit, writes them with one write, issues
+// one fsync if any of them needs it, and wakes all of their waiters; commits
+// queued while it was busy wait for the next leader. A failed write or fsync
+// is truncated away and fails every commit in the group.
+//
+// A commit that nobody waits for is still written by the next leader, or by
+// Sync, Replace or Close, which first drain the queue.
+func (s *Stream[T]) Enqueue(recs ...T) (*Commit, error) {
+	return s.enqueue(s.opts.Sync == SyncAlways, recs)
+}
+
+// EnqueueSync is Enqueue with the commit made durable whatever the stream's
+// policy, as AppendSync is to Append.
+func (s *Stream[T]) EnqueueSync(recs ...T) (*Commit, error) {
+	return s.enqueue(true, recs)
+}
+
+func (s *Stream[T]) enqueue(durable bool, recs []T) (*Commit, error) {
 	if len(recs) == 0 {
-		return nil
+		return &Commit{done: true}, nil
 	}
 	b, err := Encode(s.codec, s.max, recs...)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	return s.q.enqueue(b, len(recs), durable), nil
+}
+
+// Commit is one queued append: the records of one Enqueue call.
+type Commit struct {
+	q       *commitQueue
+	seq     uint64
+	n       int
+	b       []byte
+	durable bool
+	done    bool // guarded by q.mu
+	err     error
+}
+
+// Seq is the queue position of the commit's first record. Positions count
+// records in the order they were enqueued since the stream was opened,
+// starting at the number of records Open replayed; a commit that fails does
+// not give its positions back, so later commits keep their order but the
+// file may hold fewer records than the positions suggest.
+func (c *Commit) Seq() uint64 { return c.seq }
+
+// Len is the number of records in the commit.
+func (c *Commit) Len() int { return c.n }
+
+// Wait blocks until the commit has been written, leading a group itself if
+// no write is in progress, and returns its error: nil when it is in the file
+// (and on disk, when durable). Waiting again returns the same result.
+func (c *Commit) Wait() error {
+	if c.q == nil {
+		return nil
+	}
+	q := c.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for !c.done {
+		if q.leading {
+			q.cond.Wait()
+			continue
+		}
+		// c is not done and nobody is writing, so it is still queued.
+		q.lead()
+	}
+	return c.err
+}
+
+// commitQueue holds commits waiting to be written. It knows nothing of the
+// record type; write is the stream's group append.
+type commitQueue struct {
+	mu      sync.Mutex
+	cond    sync.Cond
+	pending []*Commit
+	leading bool
+	next    uint64
+	write   func(batch []*Commit) error
+}
+
+func newCommitQueue(next uint64, write func([]*Commit) error) *commitQueue {
+	q := &commitQueue{next: next, write: write}
+	q.cond.L = &q.mu
+	return q
+}
+
+func (q *commitQueue) enqueue(b []byte, n int, durable bool) *Commit {
+	q.mu.Lock()
+	c := &Commit{q: q, seq: q.next, n: n, b: b, durable: durable}
+	q.next += uint64(n)
+	q.pending = append(q.pending, c)
+	q.mu.Unlock()
+	return c
+}
+
+// lead writes every queued commit as one group. It is called with mu held
+// and no leader, releases mu for the write and holds it again on return.
+func (q *commitQueue) lead() {
+	batch := q.pending
+	q.pending = nil
+	q.leading = true
+	q.mu.Unlock()
+	err := q.write(batch)
+	q.mu.Lock()
+	for _, c := range batch {
+		c.done, c.err, c.b = true, err, nil
+	}
+	q.leading = false
+	q.cond.Broadcast()
+}
+
+// drain returns once every commit queued before the call has been written.
+func (q *commitQueue) drain() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.leading || len(q.pending) > 0 {
+		if q.leading {
+			q.cond.Wait()
+			continue
+		}
+		q.lead()
+	}
+}
+
+// writeGroup appends a group of commits with one write and at most one
+// fsync. The file and the counters change only if all of it succeeds.
+func (s *Stream[T]) writeGroup(batch []*Commit) error {
+	durable, size, recs := false, 0, 0
+	for _, c := range batch {
+		durable = durable || c.durable
+		size += len(c.b)
+		recs += c.n
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
 		return err
+	}
+	b := batch[0].b
+	if len(batch) > 1 {
+		s.group = s.group[:0]
+		for _, c := range batch {
+			s.group = append(s.group, c.b...)
+		}
+		b = s.group
+		if cap(s.group) > maxGroupBuffer {
+			s.group = nil // don't keep a rare huge group's buffer
+		}
 	}
 	if _, err := s.f.Write(b); err != nil {
 		return s.rollback(err)
@@ -406,12 +572,32 @@ func (s *Stream[T]) append(durable bool, recs []T) error {
 			return s.rollback(err)
 		}
 		s.dirty = false
+		s.stats.Syncs++
 	} else {
 		s.dirty = true
 	}
-	s.size += int64(len(b))
-	s.records += len(recs)
+	s.size += int64(size)
+	s.records += recs
+	s.stats.Groups++
+	s.stats.Commits += uint64(len(batch))
 	return nil
+}
+
+// maxGroupBuffer is the largest group buffer a stream keeps between groups.
+const maxGroupBuffer = 1 << 20
+
+// Stats counts what a stream has written since it was opened.
+type Stats struct {
+	Commits uint64 // appends and commits written
+	Groups  uint64 // writes they were grouped into
+	Syncs   uint64 // fsyncs of the file: by groups, Sync, the interval and Close
+}
+
+// Stats returns the stream's counters.
+func (s *Stream[T]) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
 }
 
 func (s *Stream[T]) usable() error {
@@ -442,6 +628,7 @@ func (s *Stream[T]) rollback(cause error) error {
 // Sync fsyncs records appended since the last fsync. A failure means
 // acknowledged records may be lost, so the stream stops taking appends.
 func (s *Stream[T]) Sync() error {
+	s.q.drain()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
@@ -459,6 +646,7 @@ func (s *Stream[T]) syncLocked() error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, s.broken)
 	}
 	s.dirty = false
+	s.stats.Syncs++
 	return nil
 }
 
@@ -484,11 +672,13 @@ func (s *Stream[T]) syncLoop(iv time.Duration) {
 // either the old file or the new one, never a mix. It is how callers compact
 // a stream into a snapshot of their state, and since that state holds only
 // acknowledged records, it also heals a stream that stopped taking appends.
+// Commits queued before the call are written to the old file first.
 func (s *Stream[T]) Replace(recs []T) error {
 	b, err := Encode(s.codec, s.max, recs...)
 	if err != nil {
 		return err
 	}
+	s.q.drain()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -525,9 +715,10 @@ func (s *Stream[T]) Replace(recs []T) error {
 	return nil
 }
 
-// Close fsyncs unsynced records and closes the file. Closing twice is a
-// no-op.
+// Close writes queued commits, fsyncs unsynced records and closes the file.
+// Closing twice is a no-op; commits queued after Close fail with ErrClosed.
 func (s *Stream[T]) Close() error {
+	s.q.drain()
 	if s.stop != nil {
 		s.stopOnce.Do(func() {
 			close(s.stop)
