@@ -12,8 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/part"
 	"github.com/laiwf94/authz/internal/agents/fakeserver"
 )
 
@@ -284,5 +287,97 @@ func TestMainTelemetryConfigErrors(t *testing.T) {
 		if !strings.Contains(out.String(), "OTEL_EXPORTER_OTLP_PROTOCOL") {
 			t.Errorf("%s: output does not name the variable:\n%s", args, out.String())
 		}
+	}
+}
+
+// TestMainMCPCollectorHangs runs authz mcp serve against a collector that
+// takes every request and never answers. Tool calls stay fast, the spans
+// that do not fit the queue are dropped and counted on the admin
+// /metrics, and SIGTERM still ends the process with exit 0 once the last
+// export has had its few seconds, not the minute of its request timeout.
+func TestMainMCPCollectorHangs(t *testing.T) {
+	release := make(chan struct{})
+	var held atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		held.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(sink.Close)
+	t.Cleanup(func() { close(release) }) // runs first, so Close does not wait on held requests
+	dir := t.TempDir()
+	box := filepath.Join(dir, "box")
+	os.MkdirAll(box, 0o700)
+	os.WriteFile(filepath.Join(box, "a.txt"), []byte("hello"), 0o600)
+	fs, err := fakeserver.New(fakeserver.Config{Sandbox: box})
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(fs)
+	defer up.Close()
+	const agentKey = "tgk_otel_hang_0123456789abcdefghijklmnop"
+	const adminToken = "admin-0123456789abcdefghijklmnopqrstuv"
+	cfg := fmt.Sprintf(`{"tokens":{"issuer":"authz","audience":"otel-test"},
+	  "agents":[{"id":"bot","owner":"alice","scopes":["files:read"],"token_sha256":%q}],
+	  "upstreams":[{"name":"fake","url":"%s/mcp"}]}`, sha256Hex(agentKey), up.URL)
+	pol := `{"version":1,"rules":[{"id":"files","effect":"allow","scopes":["files:read"],"upstreams":["fake"],"tools":["read_file"]}]}`
+	os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o600)
+	os.WriteFile(filepath.Join(dir, "policy.json"), []byte(pol), 0o600)
+	cmd, ch := startChild(t, "authz", "mcp serve", false, "AUTHZ_MCP_ADDR=127.0.0.1:0", "AUTHZ_MCP_ADMIN_ADDR=127.0.0.1:0",
+		"AUTHZ_MCP_ADMIN_TOKEN="+adminToken,
+		"AUTHZ_MCP_CONFIG="+filepath.Join(dir, "config.json"), "AUTHZ_MCP_POLICY="+filepath.Join(dir, "policy.json"),
+		"AUTHZ_MCP_AUDIT_LOG="+filepath.Join(dir, "audit.jsonl"), "AUTHZ_MCP_AUDIT_KEY="+strings.Repeat("ab", 32), "AUTHZ_MCP_POLICY_POLL=0",
+		"OTEL_EXPORTER_OTLP_ENDPOINT="+sink.URL, "OTEL_EXPORTER_OTLP_TIMEOUT=60000", "OTEL_BSP_SCHEDULE_DELAY=10",
+		"OTEL_BSP_MAX_QUEUE_SIZE=16", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE=4", "OTEL_METRIC_EXPORT_INTERVAL=3600000")
+	logs := collect(ch)
+	addr := waitAddr(t, logs)
+	admin := waitAdminAddr(t, logs)
+	waitField(t, logs, "otlp export on", "traces")
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fake.read_file","arguments":{"path":"a.txt"},` +
+		`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+	hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+		"Authorization": "Bearer " + agentKey, "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "fake.read_file"}
+	var slowest time.Duration
+	for range 60 {
+		start := time.Now()
+		send(t, "POST", "http://"+addr+"/mcp", body, "", hdr)
+		slowest = max(slowest, time.Since(start))
+	}
+	if slowest > 2*time.Second {
+		t.Fatalf("the slowest call with the collector hanging took %s", slowest)
+	}
+	if held.Load() != 1 {
+		t.Fatalf("the collector holds %d requests, want the exporter's one", held.Load())
+	}
+	req, _ := http.NewRequest("GET", "http://"+admin+"/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	dropped := ""
+	for _, line := range strings.Split(string(m), "\n") {
+		if v, ok := strings.CutPrefix(line, `authz_telemetry_spans_dropped_total{reason="queue_full"} `); ok {
+			dropped = v
+		}
+	}
+	if dropped == "" || dropped == "0" {
+		t.Fatalf("queue_full drops %q on the admin /metrics", dropped)
+	}
+
+	// The drain waits up to five seconds on a connection the client
+	// dialled and never used; closing them leaves only the exporter's
+	// time to measure.
+	http.DefaultClient.CloseIdleConnections()
+	start := time.Now()
+	stop(t, cmd)
+	if d := time.Since(start); d > part.TelemetryStopTimeout+3*time.Second {
+		t.Fatalf("stopping took %s with the collector hanging", d)
+	} else {
+		t.Logf("slowest call %s; %s spans dropped with the queue full; stopped in %s", slowest, dropped, d)
 	}
 }
