@@ -154,7 +154,11 @@ func Load(ctx context.Context, dir string, opts LoadOptions) (Manifest, error) {
 }
 
 func load(ctx context.Context, ds *diskstore.Store, g datasets.Graph, batch int, progress func(int64, int64)) (Manifest, error) {
-	st, err := store.Open(store.Options{Storage: ds})
+	ts, err := store.NewTenants(ds)
+	if err != nil {
+		return Manifest{}, err
+	}
+	st, err := store.Open(store.Options{Storage: ts})
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -360,7 +364,11 @@ func Measure(ctx context.Context, dir string, opts MeasureOptions) (Result, erro
 		return Result{}, err
 	}
 	defer ds.Close()
-	st, err := store.Open(store.Options{Storage: ds})
+	ts, err := store.NewTenants(ds)
+	if err != nil {
+		return Result{}, err
+	}
+	st, err := store.Open(store.Options{Storage: ts})
 	if err != nil {
 		return Result{}, err
 	}

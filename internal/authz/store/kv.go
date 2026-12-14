@@ -9,40 +9,81 @@ import (
 
 	"github.com/laiwf94/authz/internal/authz/schema"
 	"github.com/laiwf94/authz/internal/platform/storage"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
-// A store opened with Options.Storage keeps its relationships and schema in
-// a storage.MVCC instead of the in-memory index and the JSON log, so they
-// can live on disk (internal/platform/diskstore) and exceed memory. The
-// store's revisions are the MVCC's: every write or schema change is one
-// committed batch, so a snapshot read at a revision is a storage snapshot
-// at the same revision, and history survives restarts as long as the
-// storage keeps it.
+// A store opened with Options.Storage keeps its relationships and schema
+// in tenant transactions on the rows of one scope, a tenant or an
+// organization (internal/platform/tenant), of a storage.MVCC, instead of
+// the in-memory index and the JSON log, so they can live on disk
+// (internal/platform/diskstore), exceed memory, and share one MVCC with
+// other tenants' stores and other tracks' key spaces. Every write or
+// schema change is one tenant.Update, so a snapshot read at a revision is
+// a tenant.ViewAt at the matching MVCC revision, and history survives
+// restarts as long as the MVCC keeps it.
 //
-// Layout, in the authz key spaces (part of the on-disk format):
+// Layout, the scope's rows in the authz key spaces (part of the on-disk
+// format; the tenant store puts the scope's tenant and organization in
+// front of each row's parts):
 //
 //	relationships  (resource type, resource id, relation, subject type, subject id, subject relation) -> version
 //	schemas        ("schema") -> the canonical schema source
 //	schemas        ("time")   -> the commit time of the batch, 8 bytes big-endian Unix nanoseconds
+//	schemas        ("base")   -> the MVCC revision of the store's revision 0, 8 bytes big-endian
 //
-// A relationship's key orders its tuple element by element, so one object
+// A relationship's row orders its tuple element by element, so one object
 // relation (ReadDirect) and one resource type (ObjectIDs, filtered reads)
-// are prefix scans. Every batch writes "time", so the time key read at a
-// revision is that revision's commit time. A version value is empty for a
-// relationship with neither expiry nor caveat; otherwise it is a flags
-// byte, then the expiry (8 bytes, flag 1) and then the caveat's identity,
-// its name, a NUL and its canonical JSON context (flag 2), to the end.
+// are prefix scans. Every batch writes "time", so the time row read at a
+// revision is the commit time of the scope's last batch at or before it.
+// A version value is empty for a relationship with neither expiry nor
+// caveat; otherwise it is a flags byte, then the expiry (8 bytes, flag 1)
+// and then the caveat's identity, its name, a NUL and its canonical JSON
+// context (flag 2), to the end.
 //
 // A relationship that expires keeps its value: visibility at a revision
 // compares the expiry with the revision's commit time, exactly as the
 // in-memory index does, and the value goes when the relationship is
 // touched again or deleted.
 //
-// The Store must be the only writer to its MVCC, which it does not close.
+// Revisions are the MVCC's, shared with its other writers, less the
+// scope's base: store revision r is MVCC revision r+base. A scope whose
+// store first opens with nothing stored takes the MVCC head as its base
+// and records it with its first commit, so a new tenant's store starts at
+// revision 0 as the in-memory index does; a scope that holds rows without
+// a base (relationships stored before tenancy, which tenant.New moved
+// into the Default tenant) has base 0. Commits of other writers leave
+// gaps between the store's revisions: a revision in a gap reads as the
+// one before it, commit time included. Rows adopted from before tenancy
+// are only seen from the revision their adoption finished
+// (tenant.Store.ScopedSince), so the store's history starts there.
+//
+// The store must be the only writer of its scope's rows. It compacts the
+// MVCC to its retention window, which bounds the history every user of the
+// MVCC can read.
+
+// Spaces are the key spaces the tenant store given as Options.Storage
+// must scope.
+var Spaces = []storage.Space{storage.SpaceRelationships, storage.SpaceSchemas}
+
+// NewTenants returns a tenant store over m that scopes Spaces, with the
+// Default tenant made sure of: what a single-tenant deployment passes as
+// Options.Storage. The first one over an MVCC that holds relationships
+// stored before tenancy moves them into the Default tenant.
+func NewTenants(m storage.MVCC) (*tenant.Store, error) {
+	ts, err := tenant.New(m, tenant.Options{Spaces: Spaces})
+	if err == nil {
+		_, err = ts.EnsureTenant(tenant.Default)
+	}
+	if err != nil {
+		return nil, storageErr(err)
+	}
+	return ts, nil
+}
 
 var (
-	schemaKey = storage.SpaceSchemas.Key("schema")
-	timeKey   = storage.SpaceSchemas.Key("time")
+	schemaRow = []string{"schema"}
+	timeRow   = []string{"time"}
+	baseRow   = []string{"base"}
 )
 
 const (
@@ -50,48 +91,21 @@ const (
 	flagCaveat
 )
 
-func relKey(r Relationship) []byte {
-	return storage.SpaceRelationships.Key(r.ResourceType, r.ResourceID, r.Relation, r.SubjectType, r.SubjectID, r.SubjectRelation)
+// relParts is r's row.
+func relParts(r Relationship) []string {
+	return []string{r.ResourceType, r.ResourceID, r.Relation, r.SubjectType, r.SubjectID, r.SubjectRelation}
 }
 
-func decodeRelKey(k []byte) (Relationship, error) {
-	if len(k) == 0 || k[0] != byte(storage.SpaceRelationships) {
-		return Relationship{}, fmt.Errorf("key %q is not a relationship key", k)
+// relFromParts is the relationship of a row: prefix, the parts a scan was
+// given, then the parts after them.
+func relFromParts(prefix, parts []string) (Relationship, error) {
+	if len(prefix)+len(parts) != 6 {
+		return Relationship{}, fmt.Errorf("relationship row %q has %d parts, not 6", append(append([]string{}, prefix...), parts...), len(prefix)+len(parts))
 	}
-	return decodeRelParts(k, prefix{}, 1)
-}
-
-// prefix is the leading parts of every key a scan visits, known from its
-// range, so decoding a key only allocates the parts after them.
-type prefix struct {
-	parts []string
-	n     int // the encoded length, with the space byte
-}
-
-func newPrefix(parts ...string) prefix {
-	return prefix{parts: parts, n: len(storage.SpaceRelationships.Key(parts...))}
-}
-
-func (p prefix) rng() storage.Range { return storage.SpaceRelationships.Range(p.parts...) }
-
-// decodeRelParts decodes key k, whose first p.n bytes encode p.parts.
-func decodeRelParts(k []byte, p prefix, start int) (Relationship, error) {
-	var parts [6]string
-	copy(parts[:], p.parts)
-	b := k[start:]
-	if p.n > 0 {
-		b = k[p.n:]
-	}
-	for i := len(p.parts); i < len(parts); i++ {
-		var err error
-		if parts[i], b, err = storage.ReadString(b); err != nil {
-			return Relationship{}, fmt.Errorf("relationship key %q: %v", k, err)
-		}
-	}
-	if len(b) != 0 {
-		return Relationship{}, fmt.Errorf("relationship key %q has %d bytes after its tuple", k, len(b))
-	}
-	return Relationship{ResourceType: parts[0], ResourceID: parts[1], Relation: parts[2], SubjectType: parts[3], SubjectID: parts[4], SubjectRelation: parts[5]}, nil
+	var p [6]string
+	copy(p[:], prefix)
+	copy(p[len(prefix):], parts)
+	return Relationship{ResourceType: p[0], ResourceID: p[1], Relation: p[2], SubjectType: p[3], SubjectID: p[4], SubjectRelation: p[5]}, nil
 }
 
 func encodeVersion(expires int64, cv *caveatVal) []byte {
@@ -150,226 +164,298 @@ func decodeVersion(b []byte) (version, error) {
 	return v, nil
 }
 
-// storageErr maps an error of the MVCC to the store's errors.
+// storageErr maps an error of the MVCC or the tenant store to the store's
+// errors.
 func storageErr(err error) error {
 	switch {
 	case errors.Is(err, storage.ErrCompacted):
 		return fmt.Errorf("%w: %v", ErrSnapshotExpired, err)
 	case errors.Is(err, storage.ErrFutureRevision):
 		return ErrFutureRevision
+	case errors.Is(err, tenant.ErrDisabled), errors.Is(err, tenant.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return fmt.Errorf("%w: storage: %v", ErrUnavailable, err)
 }
 
 func corrupt(err error) error { return fmt.Errorf("%w: storage holds %v", ErrUnavailable, err) }
 
-// openKV loads the head, the commit times of the retained revisions and
-// the schema from m. History beyond the retention window is compacted
-// first, so the times it reads are bounded by it.
-func (s *Store) openKV(m storage.MVCC) error {
-	s.kv = m
-	head := m.Head()
-	if r := storage.Revision(s.retention); head > r && m.MinRevision() < head-r {
-		if err := m.Compact(head - r); err != nil {
-			return storageErr(err)
+func decodeTime(b []byte, rev storage.Revision) (int64, error) {
+	if len(b) != 8 {
+		return 0, corrupt(fmt.Errorf("a commit time of %d bytes at revision %d", len(b), rev))
+	}
+	return int64(binary.BigEndian.Uint64(b)), nil
+}
+
+// openKV loads the base, the head, the commit times of the retained
+// revisions and the schema of scope in ts. History beyond the retention
+// window is compacted first, so the times it reads are bounded by it.
+func (s *Store) openKV(ts *tenant.Store, scope tenant.Scope) error {
+	for _, sp := range Spaces {
+		if !ts.Scopes(sp) {
+			return invalid("the tenant store of Options.Storage does not scope the %s space", sp)
 		}
 	}
-	minRev := m.MinRevision()
-	s.head, s.minRev = Revision(head), Revision(minRev)
-	s.times = make([]int64, 0, head-minRev+1)
-	var last int64
-	for rev := minRev; rev <= head; rev++ {
-		r, err := m.Snapshot(rev)
+	s.ts, s.scope, s.kv = ts, scope, ts.MVCC()
+	// last is the scope's last commit, which wrote the time row.
+	var last storage.Revision
+	err := ts.View(scope, func(tx *tenant.Tx) error {
+		_, mod, hasTime, err := tx.GetRevision(storage.SpaceSchemas, timeRow...)
 		if err != nil {
-			return storageErr(err)
+			return err
 		}
-		it, ok, err := r.Get(timeKey)
-		if err != nil {
-			return storageErr(err)
-		}
-		if ok {
-			if len(it.Value) != 8 {
-				return corrupt(fmt.Errorf("a commit time of %d bytes at revision %d", len(it.Value), rev))
+		b, ok, err := tx.Get(storage.SpaceSchemas, baseRow...)
+		switch {
+		case err != nil:
+			return err
+		case ok && len(b) != 8:
+			return corrupt(fmt.Errorf("a base revision of %d bytes", len(b)))
+		case ok:
+			s.base, s.based = storage.Revision(binary.BigEndian.Uint64(b)), true
+			if s.base >= mod {
+				// The first commit recorded it, after the base.
+				return corrupt(fmt.Errorf("base revision %d not before the last commit %d", s.base, mod))
 			}
-			last = max(last, int64(binary.BigEndian.Uint64(it.Value)))
+		case hasTime:
+			// Written before the store recorded a base: by a store
+			// that was the MVCC's only writer, revision for revision.
+			s.based = true
+		default:
+			s.base = tx.Revision()
 		}
-		s.times = append(s.times, last)
-	}
-	r, err := m.Snapshot(head)
+		last = max(mod, s.base)
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return err
+		}
 		return storageErr(err)
 	}
-	it, ok, err := r.Get(schemaKey)
-	if err != nil {
-		return storageErr(err)
+	// The head is the scope's last commit, or the oldest revision kept
+	// when the MVCC's history no longer reaches back to it: the
+	// revisions after it, which other writers committed, read the same.
+	s.head = Revision(last - s.base)
+
+	lo := s.kv.MinRevision()
+	for _, sp := range Spaces {
+		since, err := ts.ScopedSince(sp)
+		if err != nil {
+			return storageErr(err)
+		}
+		lo = max(lo, since)
 	}
-	if ok {
-		sc, err := schema.Parse(string(it.Value))
+	if r := s.retention; s.head > r && lo < storage.Revision(s.head-r)+s.base {
+		keep := storage.Revision(s.head-r) + s.base
+		if err := s.kv.Compact(keep); err != nil {
+			return storageErr(err)
+		}
+		lo = max(lo, keep)
+	}
+	if lo > s.base {
+		s.minRev = Revision(lo - s.base)
+	}
+	s.head = max(s.head, s.minRev)
+	s.times = make([]int64, 0, s.head-s.minRev+1)
+	var lastT int64
+	for rev := s.minRev; rev <= s.head; rev++ {
+		err := s.kvView(rev, func(tx *tenant.Tx) error {
+			v, ok, err := tx.Get(storage.SpaceSchemas, timeRow...)
+			if err != nil || !ok {
+				return err
+			}
+			t, err := decodeTime(v, tx.Revision())
+			lastT = max(lastT, t)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		s.times = append(s.times, lastT)
+	}
+	return s.kvView(s.head, func(tx *tenant.Tx) error {
+		v, ok, err := tx.Get(storage.SpaceSchemas, schemaRow...)
+		if err != nil || !ok {
+			return err
+		}
+		sc, err := schema.Parse(string(v))
 		if err != nil {
 			return corrupt(fmt.Errorf("a schema that does not parse: %v", err))
 		}
-		s.schema, s.schemaSrc = sc, string(it.Value)
-	}
-	return nil
-}
-
-// kvCommit writes revision rev, committed at t: the changes, the schema
-// source when src is not nil, and the commit time.
-func (s *Store) kvCommit(rev Revision, t int64, changes []Change, src *string) error {
-	var b storage.Batch
-	for _, c := range changes {
-		if c.Op == OpDelete {
-			b.Delete(relKey(c.Relationship))
-		} else {
-			b.Put(relKey(c.Relationship), encodeVersion(expiryNano(c.ExpiresAt), c.cav))
-		}
-	}
-	if src != nil {
-		b.Put(schemaKey, []byte(*src))
-	}
-	b.Put(timeKey, binary.BigEndian.AppendUint64(nil, uint64(t)))
-	got, err := s.kv.Commit(&b)
-	if err != nil {
-		return storageErr(err)
-	}
-	if Revision(got) != rev {
-		return fmt.Errorf("%w: storage committed revision %d where %d was next: another writer shares it", ErrUnavailable, got, rev)
-	}
-	return nil
-}
-
-func (s *Store) kvReader(rev Revision) (storage.Reader, error) {
-	r, err := s.kv.Snapshot(storage.Revision(rev))
-	if err != nil {
-		return nil, storageErr(err)
-	}
-	return r, nil
-}
-
-// kvLive returns r's version when it exists, unexpired, for a write
-// committed at t.
-func (s *Store) kvLive(r Relationship, t int64) (version, bool, error) {
-	rd, err := s.kvReader(s.head)
-	if err != nil {
-		return version{}, false, err
-	}
-	it, ok, err := rd.Get(relKey(r))
-	if err != nil || !ok {
-		return version{}, false, storageErrOrNil(err)
-	}
-	v, err := decodeVersion(it.Value)
-	if err != nil {
-		return version{}, false, corrupt(fmt.Errorf("%s: %v", r, err))
-	}
-	if v.expires != 0 && t >= v.expires {
-		return version{}, false, nil
-	}
-	v.created = Revision(it.ModRevision)
-	return v, true, nil
-}
-
-func storageErrOrNil(err error) error {
-	if err == nil {
+		s.schema, s.schemaSrc = sc, string(v)
 		return nil
+	})
+}
+
+// kvView runs fn on the scope's rows at store revision rev. An error fn
+// returns that is already the store's (corrupt) comes back as it is; any
+// other is mapped, a malformed row key to corrupt.
+func (s *Store) kvView(rev Revision, fn func(*tenant.Tx) error) error {
+	err := s.ts.ViewAt(s.scope, storage.Revision(rev)+s.base, fn)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrUnavailable):
+		return err
+	case errors.Is(err, storage.ErrInvalid):
+		return corrupt(err)
 	}
 	return storageErr(err)
 }
 
-// kvScan calls fn with every relationship under p visible at rev,
-// committed at t, that keep accepts, until fn returns false.
-func (s *Store) kvScan(rev Revision, t int64, p prefix, keep func(Relationship) bool, fn func(Relationship, version) bool) error {
-	rd, err := s.kvReader(rev)
+// kvCommit commits the changes, the schema source when src is not nil,
+// and commit time t as one tenant transaction, and returns the store
+// revision it committed.
+func (s *Store) kvCommit(t int64, changes []Change, src *string) (Revision, error) {
+	mrev, err := s.ts.Update(s.scope, func(tx *tenant.Tx) error {
+		for _, c := range changes {
+			var err error
+			if c.Op == OpDelete {
+				err = tx.Delete(storage.SpaceRelationships, relParts(c.Relationship)...)
+			} else {
+				err = tx.Put(storage.SpaceRelationships, encodeVersion(expiryNano(c.ExpiresAt), c.cav), relParts(c.Relationship)...)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if src != nil {
+			if err := tx.Put(storage.SpaceSchemas, []byte(*src), schemaRow...); err != nil {
+				return err
+			}
+		}
+		if !s.based {
+			if err := tx.Put(storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, uint64(s.base)), baseRow...); err != nil {
+				return err
+			}
+		}
+		return tx.Put(storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, uint64(t)), timeRow...)
+	})
 	if err != nil {
-		return err
+		return 0, storageErr(err)
 	}
+	if mrev <= storage.Revision(s.head)+s.base {
+		return 0, fmt.Errorf("%w: storage committed revision %d, not after the head %d", ErrUnavailable, mrev, storage.Revision(s.head)+s.base)
+	}
+	s.based = true
+	return Revision(mrev - s.base), nil
+}
+
+// kvLive returns r's version when it exists, unexpired, for a write
+// committed at t.
+func (s *Store) kvLive(r Relationship, t int64) (v version, ok bool, err error) {
+	err = s.kvView(s.head, func(tx *tenant.Tx) error {
+		val, mod, found, err := tx.GetRevision(storage.SpaceRelationships, relParts(r)...)
+		if err != nil || !found {
+			return err
+		}
+		if v, err = decodeVersion(val); err != nil {
+			return corrupt(fmt.Errorf("%s: %v", r, err))
+		}
+		ok = v.expires == 0 || t < v.expires
+		v.created = s.storeRev(mod)
+		return nil
+	})
+	if err != nil || !ok {
+		return version{}, false, err
+	}
+	return v, true, nil
+}
+
+// storeRev is the store revision of MVCC revision mrev, which is at or
+// after the base for every row of the scope but adopted ones (base 0).
+func (s *Store) storeRev(mrev storage.Revision) Revision {
+	if mrev < s.base {
+		return 0
+	}
+	return Revision(mrev - s.base)
+}
+
+// kvScan calls fn with every relationship whose row starts with prefix
+// visible at rev, committed at t, that keep accepts, until fn returns
+// false.
+func (s *Store) kvScan(rev Revision, t int64, prefix []string, keep func(Relationship) bool, fn func(Relationship, version) bool) error {
 	var bad error
-	err = rd.Scan(p.rng(), func(it storage.Item) bool {
-		r, err := decodeRelParts(it.Key, p, 1)
-		if err != nil {
-			bad = err
-			return false
-		}
-		if !keep(r) {
-			return true
-		}
-		v, err := decodeVersion(it.Value)
-		if err != nil {
-			bad = fmt.Errorf("%s: %v", r, err)
-			return false
-		}
-		if v.expires != 0 && t >= v.expires {
-			return true
-		}
-		v.created = Revision(it.ModRevision)
-		return fn(r, v)
+	err := s.kvView(rev, func(tx *tenant.Tx) error {
+		return tx.ScanRevision(storage.SpaceRelationships, prefix, func(parts []string, value []byte, mod storage.Revision) bool {
+			r, err := relFromParts(prefix, parts)
+			if err != nil {
+				bad = err
+				return false
+			}
+			if !keep(r) {
+				return true
+			}
+			v, err := decodeVersion(value)
+			if err != nil {
+				bad = fmt.Errorf("%s: %v", r, err)
+				return false
+			}
+			if v.expires != 0 && t >= v.expires {
+				return true
+			}
+			v.created = s.storeRev(mod)
+			return fn(r, v)
+		})
 	})
 	if bad != nil {
 		return corrupt(bad)
 	}
-	return storageErrOrNil(err)
+	return err
 }
 
 func all(Relationship) bool { return true }
 
-// filterPrefix is the longest key prefix every match of f shares.
-func filterPrefix(f Filter) prefix {
+// filterPrefix is the longest row prefix every match of f shares.
+func filterPrefix(f Filter) []string {
 	switch {
 	case f.ResourceID != "" && f.Relation != "":
-		return newPrefix(f.ResourceType, f.ResourceID, f.Relation)
+		return []string{f.ResourceType, f.ResourceID, f.Relation}
 	case f.ResourceID != "":
-		return newPrefix(f.ResourceType, f.ResourceID)
+		return []string{f.ResourceType, f.ResourceID}
 	}
-	return newPrefix(f.ResourceType)
+	return []string{f.ResourceType}
 }
 
-// kvChanges is Changes over the MVCC's change history. Within a revision
+// kvChanges is Changes over the scope's change feed. Within a revision
 // the changes are in key order.
 func (s *Store) kvChanges(after Revision, limit int) ([]Change, error) {
+	batches, _, err := s.ts.Changes(s.scope, storage.SpaceRelationships, storage.Revision(after)+s.base, limit)
+	if err != nil {
+		return nil, storageErr(err)
+	}
 	var out []Change
-	cur := storage.Revision(after)
-	for cur < storage.Revision(s.head) {
-		batches, err := s.kv.Changes(cur, 64)
-		if err != nil {
-			return nil, storageErr(err)
-		}
-		if len(batches) == 0 {
+	for _, b := range batches {
+		rev := s.storeRev(b.Revision)
+		if rev > s.head {
 			break
 		}
-		for _, b := range batches {
-			if b.Revision > storage.Revision(s.head) || (limit > 0 && len(out) >= limit) {
-				return out, nil
+		for _, row := range b.Rows {
+			r, err := relFromParts(nil, row.Parts)
+			if err != nil {
+				return nil, corrupt(err)
 			}
-			for _, m := range b.Mutations {
-				if len(m.Key) == 0 || m.Key[0] != byte(storage.SpaceRelationships) {
-					continue
-				}
-				r, err := decodeRelKey(m.Key)
+			c := Change{Revision: rev, Op: OpDelete, Relationship: r}
+			if !row.Delete {
+				v, err := decodeVersion(row.Value)
 				if err != nil {
-					return nil, corrupt(err)
+					return nil, corrupt(fmt.Errorf("%s: %v", r, err))
 				}
-				c := Change{Revision: Revision(b.Revision), Op: OpDelete, Relationship: r}
-				if !m.Delete {
-					v, err := decodeVersion(m.Value)
-					if err != nil {
-						return nil, corrupt(fmt.Errorf("%s: %v", r, err))
-					}
-					c.Op, c.ExpiresAt, c.Caveat, c.cav = OpTouch, expiryTime(v.expires), v.caveat.caveat(), v.caveat
-				}
-				out = append(out, c)
+				c.Op, c.ExpiresAt, c.Caveat, c.cav = OpTouch, expiryTime(v.expires), v.caveat.caveat(), v.caveat
 			}
-			cur = b.Revision
+			out = append(out, c)
 		}
 	}
 	return out, nil
 }
 
 // kvObjectIDs lists, in order, the IDs of objects of resourceType with a
-// relationship visible at rev, committed at t. Keys of one object are
+// relationship visible at rev, committed at t. Rows of one object are
 // adjacent and IDs sort as their tuple encoding does, so no set is needed.
 func (s *Store) kvObjectIDs(rev Revision, t int64, resourceType string) ([]string, error) {
 	var ids []string
 	var bad error
-	err := s.kvScan(rev, t, newPrefix(resourceType), func(r Relationship) bool {
+	err := s.kvScan(rev, t, []string{resourceType}, func(r Relationship) bool {
 		return len(ids) == 0 || ids[len(ids)-1] != r.ResourceID
 	}, func(r Relationship, _ version) bool {
 		ids = append(ids, r.ResourceID)
@@ -404,7 +490,7 @@ func (s *Store) eachLiveLocked(t int64, fn func(Stored) bool) error {
 		}
 		return nil
 	}
-	return s.kvScan(s.head, t, newPrefix(), all, func(r Relationship, v version) bool {
+	return s.kvScan(s.head, t, nil, all, func(r Relationship, v version) bool {
 		return fn(Stored{Relationship: r, ExpiresAt: expiryTime(v.expires), Caveat: v.caveat.caveat()})
 	})
 }

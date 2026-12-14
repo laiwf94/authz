@@ -13,10 +13,13 @@ import (
 	"github.com/laiwf94/authz/internal/authz/schema"
 	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/storage"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
-// Revision identifies a consistent snapshot. Every committed write gets the
-// next revision; reads name the revision they want to see.
+// Revision identifies a consistent snapshot. Every committed write gets a
+// later revision than the one before: the next one, or on an MVCC that
+// other writers share the one after theirs (see kv.go); reads name the
+// revision they want to see.
 type Revision uint64
 
 // Limits on a single request.
@@ -216,9 +219,15 @@ type Store struct {
 	// visibility depends on commit times, and log records leave the time
 	// out (see logTimeLocked).
 	expiring int
-	// kv, when set, holds the relationships and the schema instead of
-	// byType, changes and wal (see kv.go); ownKV says Close closes it.
+	// kv, when set, is the MVCC under ts whose scope's rows hold the
+	// relationships and the schema instead of byType, changes and wal
+	// (see kv.go); ownKV says Close closes it. base is the MVCC revision
+	// of the store's revision 0, and based says the scope records it.
 	kv    storage.MVCC
+	ts    *tenant.Store
+	scope tenant.Scope
+	base  storage.Revision
+	based bool
 	ownKV bool
 }
 
@@ -231,15 +240,22 @@ type Options struct {
 	// clock.
 	Clock clock.Clock
 	// Storage, when set, holds the relationships and the schema, with
-	// their history, in its authz key spaces instead of memory and the
-	// log in Dir, which must then be empty. The store must be its only
-	// writer and does not close it. See kv.go for the layout.
-	Storage storage.MVCC
+	// their history, in Scope's rows of its authz key spaces (Spaces;
+	// NewTenants makes such a store) instead of memory and the log in
+	// Dir, which must then be empty. Scope must exist and be enabled.
+	// The store must be the only writer of the scope's rows; other scopes
+	// and other key spaces may share the MVCC. Close does not close it.
+	// See kv.go for the layout.
+	Storage *tenant.Store
+	// Scope is the tenant or organization of Storage whose relationships
+	// the store holds. The zero Scope is the Default tenant.
+	Scope tenant.Scope
 }
 
 // testStorage, when set by a test, gives every Open without Storage one,
-// for Dir or a fresh one when Dir is empty, owned by the store, so the
-// package's tests run on an MVCC as well as on the in-memory index.
+// for Dir or a fresh one when Dir is empty, owned by the store, which keeps
+// its relationships in the Default tenant, so the package's tests run on
+// an MVCC as well as on the in-memory index.
 var testStorage func(dir string) (storage.MVCC, error)
 
 // Open creates a store, recovering state from the write-ahead log in
@@ -260,15 +276,30 @@ func Open(opts Options) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		opts.Storage, opts.Dir, s.ownKV = m, "", true
+		ts, err := NewTenants(m)
+		if err != nil {
+			m.Close()
+			return nil, err
+		}
+		opts.Storage, opts.Dir, s.ownKV = ts, "", true
 	}
 	if opts.Storage != nil {
 		if opts.Dir != "" {
 			return nil, invalid("a store takes a log directory or a storage, not both")
 		}
-		if err := s.openKV(opts.Storage); err != nil {
+		scope := opts.Scope
+		if scope == (tenant.Scope{}) {
+			scope = tenant.In(tenant.Default)
+		}
+		err := scope.Validate()
+		if err != nil {
+			err = invalid("scope: %v", err)
+		} else {
+			err = s.openKV(opts.Storage, scope)
+		}
+		if err != nil {
 			if s.ownKV {
-				opts.Storage.Close()
+				opts.Storage.MVCC().Close()
 			}
 			return nil, err
 		}
@@ -351,10 +382,16 @@ func (s *Store) nextTimeLocked() int64 {
 }
 
 // setTimeLocked records t as rev's commit time, raised to the head's when
-// it is earlier (records from logs without times carry 0).
+// it is earlier (records from logs without times carry 0). Revisions
+// between the head and rev, which other writers of an MVCC committed,
+// keep the head's time.
 func (s *Store) setTimeLocked(rev Revision, t int64) {
-	t = max(t, s.headTimeLocked())
-	for Revision(len(s.times)) <= rev-s.minRev {
+	ht := s.headTimeLocked()
+	t = max(t, ht)
+	for Revision(len(s.times)) < rev-s.minRev {
+		s.times = append(s.times, ht)
+	}
+	if Revision(len(s.times)) == rev-s.minRev {
 		s.times = append(s.times, t)
 	}
 }
@@ -416,19 +453,13 @@ func (s *Store) WriteSchema(src string) (Revision, error) {
 	if first != nil {
 		return 0, fmt.Errorf("%w: existing relationship %s would no longer be valid: %s", ErrPrecondition, first.Relationship, first.Reason)
 	}
-	rev := s.head + 1
-	if s.wal != nil {
-		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, nil), Type: recSchema, Schema: canonical}); err != nil {
-			return 0, err
-		}
-	}
-	if s.kv != nil {
-		if err := s.kvCommit(rev, t, nil, &canonical); err != nil {
-			return 0, err
-		}
+	prev := s.head
+	rev, err := s.persistLocked(t, nil, &canonical)
+	if err != nil {
+		return 0, err
 	}
 	s.applySchema(rev, t, sc, canonical)
-	s.commitLocked(rev)
+	s.commitLocked(prev, rev)
 	return rev, nil
 }
 
@@ -644,22 +675,44 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 	if len(changes) == 0 {
 		return s.head, nil
 	}
+	prev := s.head
+	rev, err := s.persistLocked(t, changes, nil)
+	if err != nil {
+		return 0, err
+	}
+	s.applyChanges(rev, t, changes)
+	s.commitLocked(prev, rev)
+	return rev, nil
+}
+
+// persistLocked makes the next revision, committed at t, durable: the
+// changes, or the schema source src when it is not nil. It returns the
+// revision, which it sets in every change: the head's successor, or on an
+// MVCC the revision the commit got, after any other writers' commits.
+func (s *Store) persistLocked(t int64, changes []Change, src *string) (Revision, error) {
+	if s.kv != nil {
+		rev, err := s.kvCommit(t, changes, src)
+		if err != nil {
+			return 0, err
+		}
+		for i := range changes {
+			changes[i].Revision = rev
+		}
+		return rev, nil
+	}
 	rev := s.head + 1
 	for i := range changes {
 		changes[i].Revision = rev
 	}
 	if s.wal != nil {
-		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}); err != nil {
+		rec := walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}
+		if src != nil {
+			rec = walRecord{Rev: rev, Time: s.logTimeLocked(t, nil), Type: recSchema, Schema: *src}
+		}
+		if err := s.wal.append(rec); err != nil {
 			return 0, err
 		}
 	}
-	if s.kv != nil {
-		if err := s.kvCommit(rev, t, changes, nil); err != nil {
-			return 0, err
-		}
-	}
-	s.applyChanges(rev, t, changes)
-	s.commitLocked(rev)
 	return rev, nil
 }
 
@@ -758,23 +811,17 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 	if partial {
 		matched = matched[:limit]
 	}
-	rev := s.head + 1
 	changes := make([]Change, len(matched))
 	for i, r := range matched {
-		changes[i] = Change{Revision: rev, Op: OpDelete, Relationship: r}
+		changes[i] = Change{Op: OpDelete, Relationship: r}
 	}
-	if s.wal != nil {
-		if err := s.wal.append(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}); err != nil {
-			return DeleteResult{}, err
-		}
-	}
-	if s.kv != nil {
-		if err := s.kvCommit(rev, t, changes, nil); err != nil {
-			return DeleteResult{}, err
-		}
+	prev := s.head
+	rev, err := s.persistLocked(t, changes, nil)
+	if err != nil {
+		return DeleteResult{}, err
 	}
 	s.applyChanges(rev, t, changes)
-	s.commitLocked(rev)
+	s.commitLocked(prev, rev)
 	return DeleteResult{Revision: rev, Deleted: len(changes), Partial: partial}, nil
 }
 
@@ -964,12 +1011,13 @@ func (s *Store) applyChanges(rev Revision, t int64, changes []Change) {
 	s.changes = append(s.changes, changes...)
 }
 
-// commitLocked publishes a new head: it wakes watchers and garbage-collects
-// history that fell out of the retention window.
-func (s *Store) commitLocked(rev Revision) {
+// commitLocked publishes rev, the head after prev: it wakes watchers and,
+// every gcEvery revisions, garbage-collects history that fell out of the
+// retention window.
+func (s *Store) commitLocked(prev, rev Revision) {
 	close(s.notify)
 	s.notify = make(chan struct{})
-	if rev%gcEvery == 0 && rev > s.retention {
+	if rev/gcEvery > prev/gcEvery && rev > s.retention {
 		s.gcLocked(rev - s.retention)
 	}
 }
@@ -983,7 +1031,7 @@ func (s *Store) gcLocked(newMin Revision) {
 	}
 	if s.kv != nil {
 		// A failed compaction keeps the history; the next one tries again.
-		if s.kv.Compact(storage.Revision(newMin)) != nil {
+		if s.kv.Compact(storage.Revision(newMin)+s.base) != nil {
 			return
 		}
 		s.times = append([]int64(nil), s.times[newMin-s.minRev:]...)
@@ -1057,7 +1105,7 @@ func (s *Store) ReadDirect(rev Revision, resourceType, resourceID, relation stri
 	}
 	if s.kv != nil {
 		out := []Relationship{}
-		err := s.kvScan(rev, t, newPrefix(resourceType, resourceID, relation), all, func(r Relationship, v version) bool {
+		err := s.kvScan(rev, t, []string{resourceType, resourceID, relation}, all, func(r Relationship, v version) bool {
 			if v.caveat == nil {
 				out = append(out, r)
 			}
@@ -1098,7 +1146,7 @@ func (s *Store) ReadDirectCaveated(rev Revision, resourceType, resourceID, relat
 	}
 	if s.kv != nil {
 		out := []Caveated{}
-		err := s.kvScan(rev, t, newPrefix(resourceType, resourceID, relation), all, func(r Relationship, v version) bool {
+		err := s.kvScan(rev, t, []string{resourceType, resourceID, relation}, all, func(r Relationship, v version) bool {
 			out = append(out, Caveated{Relationship: r, Caveat: v.caveat.caveat()})
 			return true
 		})

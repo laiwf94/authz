@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/storage"
@@ -40,6 +41,9 @@ type Store struct {
 	retries    int
 	adoptBatch int
 	adopted    map[storage.Space]int
+
+	statesMu sync.RWMutex
+	states   map[string]recordState // by record key; see recordState
 }
 
 // New returns a Store over m. The first New over an MVCC moves the rows
@@ -52,7 +56,7 @@ func New(m storage.MVCC, o Options) (*Store, error) {
 	if len(o.Spaces) == 0 {
 		return nil, fmt.Errorf("%w: no key spaces to scope", ErrInvalid)
 	}
-	s := &Store{m: m, clk: clock.Or(o.Clock), retries: o.Retries, adopted: map[storage.Space]int{}}
+	s := &Store{m: m, clk: clock.Or(o.Clock), retries: o.Retries, adopted: map[storage.Space]int{}, states: map[string]recordState{}}
 	for _, sp := range o.Spaces {
 		if sp == storage.SpaceMeta || sp == storage.SpaceTenants {
 			return nil, fmt.Errorf("%w: space %s cannot be scoped by tenant", ErrInvalid, sp)

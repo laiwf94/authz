@@ -223,3 +223,30 @@ func (s *Store) EnsureTenant(id string) (Tenant, error) {
 	}
 	return t, err
 }
+
+// Scopes reports whether the store scopes space sp.
+func (s *Store) Scopes(sp storage.Space) bool { return s.spaces[sp] }
+
+// ScopedSince returns the revision from which space sp holds only scoped
+// rows: the commit that wrote its tenancy marker, which is the last commit
+// of its adoption when New moved rows into the Default tenant. At an
+// earlier revision the space's rows were in the unscoped layout, so a read
+// of a scope there (ViewAt) does not see rows that were adopted later: a
+// track that reads history reads it from this revision on.
+func (s *Store) ScopedSince(sp storage.Space) (storage.Revision, error) {
+	if !s.spaces[sp] {
+		return 0, fmt.Errorf("%w: space %s is not scoped by this store", ErrInvalid, sp)
+	}
+	r, err := s.head()
+	if err != nil {
+		return 0, err
+	}
+	it, ok, err := r.Get(markerKey(sp))
+	if err != nil {
+		return 0, err
+	}
+	if !ok || !bytes.Equal(it.Value, markerValue) {
+		return 0, fmt.Errorf("%w: space %s has no tenancy marker", ErrInvalid, sp)
+	}
+	return it.ModRevision, nil
+}

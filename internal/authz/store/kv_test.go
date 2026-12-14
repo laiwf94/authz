@@ -18,6 +18,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // indexOnly lists the package's tests that cannot run on an MVCC, and why:
@@ -138,25 +139,36 @@ func TestVersionEncoding(t *testing.T) {
 		}
 	}
 	r := mustRel(t, "doc:a#viewer@group:g#member")
-	if got, err := decodeRelKey(relKey(r)); err != nil || got != r {
-		t.Fatalf("key round trip: %v %v", got, err)
+	parts := relParts(r)
+	for i := range len(parts) + 1 {
+		if got, err := relFromParts(parts[:i], parts[i:]); err != nil || got != r {
+			t.Fatalf("row round trip split at %d: %v %v", i, got, err)
+		}
 	}
-	for name, k := range map[string][]byte{
+	for name, p := range map[string][]string{
 		"empty":       nil,
-		"other space": storage.SpaceSchemas.Key("doc", "a", "viewer", "user", "x", ""),
-		"short tuple": storage.SpaceRelationships.Key("doc", "a", "viewer", "user", "x"),
-		"long tuple":  storage.SpaceRelationships.Key("doc", "a", "viewer", "user", "x", "", "y"),
-		"bad escape":  append(storage.SpaceRelationships.Key("doc"), 0, 7),
+		"short tuple": {"doc", "a", "viewer", "user", "x"},
+		"long tuple":  {"doc", "a", "viewer", "user", "x", "", "y"},
 	} {
-		if _, err := decodeRelKey(k); err == nil {
-			t.Errorf("%s: %x decoded", name, k)
+		if _, err := relFromParts(nil, p); err == nil {
+			t.Errorf("%s: %q decoded", name, p)
 		}
 	}
 }
 
+// tenants is a tenant store for a Store over m.
+func tenants(t testing.TB, m storage.MVCC) *tenant.Store {
+	t.Helper()
+	ts, err := NewTenants(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
 func kvStore(t *testing.T, m storage.MVCC, c clock.Clock, retention Revision) *Store {
 	t.Helper()
-	s, err := Open(Options{Storage: m, Clock: c, Retention: retention})
+	s, err := Open(Options{Storage: tenants(t, m), Clock: c, Retention: retention})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +178,21 @@ func kvStore(t *testing.T, m storage.MVCC, c clock.Clock, retention Revision) *S
 func TestStorageOptions(t *testing.T) {
 	inChild(t)
 	m := memstore.New()
-	if _, err := Open(Options{Storage: m, Dir: t.TempDir()}); !errors.Is(err, ErrInvalid) {
+	if _, err := Open(Options{Storage: tenants(t, m), Dir: t.TempDir()}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("a log directory and a storage: %v", err)
+	}
+	if _, err := Open(Options{Storage: tenants(t, m), Scope: tenant.In("Bad")}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a malformed scope: %v", err)
+	}
+	if _, err := Open(Options{Storage: tenants(t, m), Scope: tenant.In("acme")}); !errors.Is(err, ErrUnavailable) || !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("a tenant that does not exist: %v", err)
+	}
+	other, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceRelationships}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(Options{Storage: other}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a tenant store without the schemas space: %v", err)
 	}
 	s := kvStore(t, m, nil, 0)
 	withSchema(t, s)
@@ -183,13 +208,26 @@ func TestStorageOptions(t *testing.T) {
 		t.Fatal("schema not loaded from the storage")
 	}
 
-	// Another writer moves the storage's head under the store.
+	// Another writer moves the storage's head under the store: the
+	// store's next revision comes after it, and the revision in between
+	// reads as the one before.
+	before := s.Head()
 	var b storage.Batch
 	if _, err := m.Commit(b.Put(storage.SpaceSessions.Key("x"), nil)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Write([]Update{{Op: OpTouch, Relationship: mustRel(t, "doc:a#viewer@user:x")}}, nil); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "another writer") {
-		t.Fatalf("write over another writer: %v", err)
+	rev, err := s.Write([]Update{{Op: OpTouch, Relationship: mustRel(t, "doc:a#viewer@user:x")}}, nil)
+	if err != nil || rev != before+2 {
+		t.Fatalf("write after another writer: %d %v, head was %d", rev, err, before)
+	}
+	if got := direct(t, s, before+1, "doc", "a", "viewer"); len(got) != 0 {
+		t.Fatalf("the other writer's revision reads %v", got)
+	}
+	if at1, _ := s.RevisionTime(before); !at1.Equal(mustTime(t, s, before+1)) {
+		t.Fatal("the other writer's revision has a commit time of its own")
+	}
+	if ch, err := s.Changes(before, 0); err != nil || len(ch) != 1 || ch[0].Revision != rev {
+		t.Fatalf("changes across the gap: %v %v", ch, err)
 	}
 
 	// A closed storage makes reads and writes unavailable.
@@ -222,9 +260,21 @@ func TestStorageOptions(t *testing.T) {
 			t.Errorf("%s on a closed storage: %v", name, err)
 		}
 	}
-	if _, err := Open(Options{Storage: m}); !errors.Is(err, ErrUnavailable) {
+	if _, err := Open(Options{Storage: s.ts}); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("open on a closed storage: %v", err)
 	}
+	if _, err := NewTenants(m); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("tenants on a closed storage: %v", err)
+	}
+}
+
+func mustTime(t *testing.T, s *Store, rev Revision) time.Time {
+	t.Helper()
+	at, err := s.RevisionTime(rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at
 }
 
 // TestStorageKeepsHistoryAcrossRestart reopens a disk store and finds every
@@ -343,7 +393,7 @@ func TestStorageRetention(t *testing.T) {
 		write(t, s, OpDelete, "doc:a#viewer@user:x")
 	}
 	min := s.MinRevision()
-	if min == 0 || Revision(m.MinRevision()) != min {
+	if min == 0 || m.MinRevision() != storage.Revision(min)+s.base {
 		t.Fatalf("store min %d, storage min %d", min, m.MinRevision())
 	}
 	if _, err := s.ReadDirect(min-1, "doc", "a", "viewer"); !errors.Is(err, ErrSnapshotExpired) {
@@ -360,7 +410,7 @@ func TestStorageRetention(t *testing.T) {
 	}
 	// Reopened with a smaller window, it compacts down to it.
 	s = kvStore(t, m, nil, 3)
-	if s.MinRevision() != s.Head()-3 || Revision(m.MinRevision()) != s.MinRevision() {
+	if s.MinRevision() != s.Head()-3 || m.MinRevision() != storage.Revision(s.MinRevision())+s.base {
 		t.Fatalf("reopened with min %d at head %d", s.MinRevision(), s.Head())
 	}
 	ch, err := s.Changes(s.MinRevision(), 0)
@@ -373,30 +423,50 @@ func TestStorageRetention(t *testing.T) {
 // writes and checks that reads report them instead of guessing.
 func TestStorageRefusesDamage(t *testing.T) {
 	inChild(t)
-	put := func(kvs ...[]byte) storage.MVCC {
+	type row struct {
+		sp    storage.Space
+		value []byte
+		parts []string
+	}
+	put := func(rows ...row) storage.MVCC {
 		m := memstore.New()
-		var b storage.Batch
-		b.Put(schemaKey, []byte(testSchema))
-		for i := 0; i < len(kvs); i += 2 {
-			b.Put(kvs[i], kvs[i+1])
+		ts := tenants(t, m)
+		// A schema and a commit time, as a store writes, unless rows
+		// replace them; with a time and no base, the rows count from
+		// the MVCC's revision 0.
+		all := map[string]row{}
+		for _, r := range append([]row{
+			{storage.SpaceSchemas, []byte(testSchema), schemaRow},
+			{storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, uint64(t0.UnixNano())), timeRow},
+		}, rows...) {
+			all[fmt.Sprint(r.sp, r.parts)] = r
 		}
-		if _, err := m.Commit(&b); err != nil {
+		if _, err := ts.Update(tenant.In(tenant.Default), func(tx *tenant.Tx) error {
+			for _, r := range all {
+				if err := tx.Put(r.sp, r.value, r.parts...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			t.Fatal(err)
 		}
 		return m
 	}
 	for name, m := range map[string]storage.MVCC{
-		"bad time":   put(timeKey, []byte{1, 2, 3}),
-		"bad schema": put(schemaKey, []byte("definition {")),
+		"bad time":   put(row{storage.SpaceSchemas, []byte{1, 2, 3}, timeRow}),
+		"bad base":   put(row{storage.SpaceSchemas, []byte{1}, baseRow}),
+		"late base":  put(row{storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, 99), baseRow}),
+		"bad schema": put(row{storage.SpaceSchemas, []byte("definition {"), schemaRow}),
 	} {
-		if _, err := Open(Options{Storage: m}); !errors.Is(err, ErrUnavailable) {
+		if _, err := Open(Options{Storage: tenants(t, m)}); !errors.Is(err, ErrUnavailable) {
 			t.Errorf("%s: open %v", name, err)
 		}
 	}
 	rel := mustRel(t, "doc:a#viewer@user:x")
 	for name, m := range map[string]storage.MVCC{
-		"bad value": put(relKey(rel), []byte{9}),
-		"bad key":   put(append(storage.SpaceRelationships.Key("doc", "a", "viewer"), 'z'), nil),
+		"bad value": put(row{storage.SpaceRelationships, []byte{9}, relParts(rel)}),
+		"bad key":   put(row{storage.SpaceRelationships, nil, []string{"doc", "a", "viewer"}}),
 	} {
 		s := kvStore(t, m, nil, 0)
 		h := s.Head()
@@ -404,7 +474,7 @@ func TestStorageRefusesDamage(t *testing.T) {
 			"ReadDirect": func() error { _, err := s.ReadDirect(h, "doc", "a", "viewer"); return err }(),
 			"Read":       func() error { _, _, err := s.Read(h, Filter{ResourceType: "doc"}, "", 10); return err }(),
 			"ObjectIDs":  func() error { _, err := s.ObjectIDs(h, "doc"); return err }(),
-			"Changes":    func() error { _, err := s.Changes(0, 0); return err }(),
+			"Changes":    func() error { _, err := s.Changes(s.MinRevision(), 0); return err }(),
 			"Schema":     func() error { _, err := s.WriteSchema(testSchema); return err }(),
 		} {
 			if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "storage holds") {
@@ -730,7 +800,7 @@ func BenchmarkReadDirectStorage(b *testing.B) {
 		run(b, s)
 	})
 	b.Run("memstore", func(b *testing.B) {
-		s, _ := Open(Options{Storage: memstore.New()})
+		s, _ := Open(Options{Storage: tenants(b, memstore.New())})
 		run(b, s)
 	})
 	b.Run("diskstore", func(b *testing.B) {
@@ -739,7 +809,7 @@ func BenchmarkReadDirectStorage(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer m.Close()
-		s, _ := Open(Options{Storage: m})
+		s, _ := Open(Options{Storage: tenants(b, m)})
 		load(b, s)
 		if err := m.CompactAll(); err != nil {
 			b.Fatal(err)

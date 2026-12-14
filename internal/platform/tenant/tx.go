@@ -124,8 +124,11 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 	if !tx.s.spaces[sp] {
 		return fmt.Errorf("%w: space %s is not scoped by this store", ErrInvalid, sp)
 	}
-	base := append([]byte{byte(sp)}, tx.prefix...)
-	start := bytes.Clone(base)
+	n := 1 + len(tx.prefix)
+	for _, p := range prefix {
+		n += len(p) + 2
+	}
+	start := append(append(make([]byte, 0, n+8), byte(sp)), tx.prefix...)
 	for _, p := range prefix {
 		start = storage.AppendString(start, p)
 	}
@@ -141,7 +144,9 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 	}
 	slices.Sort(mine)
 
-	var parts []string
+	// Only the parts after prefix are decoded: the key's bytes up to them
+	// are start's, which the range guarantees and emit checks.
+	parts := make([]string, 0, 8)
 	var derr error
 	stopped := false
 	emit := func(key, value []byte, rev storage.Revision) bool {
@@ -150,7 +155,7 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 			return false
 		}
 		parts = parts[:0]
-		rest := key[len(base):]
+		rest := key[len(start):]
 		for len(rest) > 0 {
 			var p string
 			if p, rest, derr = storage.ReadString(rest); derr != nil {
@@ -158,7 +163,7 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 			}
 			parts = append(parts, p)
 		}
-		if !fn(parts[len(prefix):], value, rev) {
+		if !fn(parts, value, rev) {
 			stopped = true
 			return false
 		}
@@ -247,30 +252,79 @@ func (s *Store) open(scope Scope, writable bool) (*Tx, []storage.Condition, erro
 
 // openOn is open on reader r, which must be at the head.
 func (s *Store) openOn(r storage.Reader, scope Scope, writable bool) (*Tx, []storage.Condition, error) {
-	t, trev, err := readTenant(r, scope.Tenant)
+	tk := tenantKey(scope.Tenant)
+	disabled, trev, err := s.recordState(r, tk, func() (bool, storage.Revision, error) {
+		t, rev, err := readTenant(r, scope.Tenant)
+		return t.Disabled, rev, err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	if t.Disabled {
+	if disabled {
 		return nil, nil, fmt.Errorf("%w: tenant %q", ErrDisabled, scope.Tenant)
 	}
-	conds := []storage.Condition{{Key: tenantKey(scope.Tenant), Kind: storage.ModRevisionIs, Revision: trev}}
+	var ok []byte
+	var orev storage.Revision
 	if scope.Org != "" {
-		o, orev, err := readOrg(r, scope.Tenant, scope.Org)
+		ok = orgKey(scope.Tenant, scope.Org)
+		disabled, orev, err = s.recordState(r, ok, func() (bool, storage.Revision, error) {
+			o, rev, err := readOrg(r, scope.Tenant, scope.Org)
+			return o.Disabled, rev, err
+		})
 		if err != nil {
 			return nil, nil, err
 		}
-		if o.Disabled {
+		if disabled {
 			return nil, nil, fmt.Errorf("%w: organization %q", ErrDisabled, scope)
 		}
-		conds = append(conds, storage.Condition{Key: orgKey(scope.Tenant, scope.Org), Kind: storage.ModRevisionIs, Revision: orev})
 	}
 	tx := &Tx{s: s, scope: scope, r: r, prefix: scopePrefix(scope), writable: writable}
-	if writable {
-		tx.pending = make(map[string]pendingWrite)
-		tx.reads = make(map[string]storage.Revision)
+	if !writable {
+		return tx, nil, nil
+	}
+	tx.pending = make(map[string]pendingWrite)
+	tx.reads = make(map[string]storage.Revision)
+	conds := []storage.Condition{{Key: tk, Kind: storage.ModRevisionIs, Revision: trev}}
+	if ok != nil {
+		conds = append(conds, storage.Condition{Key: ok, Kind: storage.ModRevisionIs, Revision: orev})
 	}
 	return tx, conds, nil
+}
+
+// recordState is whether the tenant or organization record at key, read
+// at r, is disabled, and the revision that wrote it. It decodes the
+// record with read only when that revision differs from the one it last
+// decoded for key: a revision of an MVCC names one value of a key, so a
+// transaction opens with one point read of the record rather than a JSON
+// decode.
+func (s *Store) recordState(r storage.Reader, key []byte, read func() (bool, storage.Revision, error)) (bool, storage.Revision, error) {
+	it, ok, err := r.Get(key)
+	if err != nil {
+		return false, 0, err
+	}
+	if ok {
+		s.statesMu.RLock()
+		st, hit := s.states[string(key)]
+		s.statesMu.RUnlock()
+		if hit && st.rev == it.ModRevision {
+			return st.disabled, st.rev, nil
+		}
+	}
+	disabled, rev, err := read()
+	if err != nil {
+		return false, 0, err
+	}
+	s.statesMu.Lock()
+	s.states[string(key)] = recordState{rev: rev, disabled: disabled}
+	s.statesMu.Unlock()
+	return disabled, rev, nil
+}
+
+// recordState is what a transaction needs of a tenant or organization
+// record: whether it is disabled, as of the revision that wrote it.
+type recordState struct {
+	rev      storage.Revision
+	disabled bool
 }
 
 // View runs fn in a read-only transaction on scope.

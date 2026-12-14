@@ -215,34 +215,58 @@ their size, and a lookup goes from 2.5 µs to 2.4 µs.
 
 `store.Options.Storage` keeps the relationships and the schema in a
 `storage.MVCC` (a `memstore` or a `diskstore`) instead of the in-memory
-index and the JSON log, so they can live on disk and outgrow memory. The
-store's revisions are the MVCC's: each write, delete by filter and schema
-change is one batch, so a snapshot read at a revision is a storage snapshot
-at that revision, and history survives a restart for as long as the
-retention window keeps it (the JSON log checkpoints it away). The layout is
-part of the on-disk format:
+index and the JSON log, so they can live on disk and outgrow memory. Since
+#91 it is a `tenant.Store` scoping the relationships and schemas spaces
+(`store.NewTenants` makes one, with the `default` tenant), and
+`Options.Scope` names the tenant or organization whose rows the store
+holds (the zero scope is `default`). Each write, delete by filter and
+schema change is one `tenant.Update`, so it also checks that the scope is
+still enabled, and each read is one `tenant.ViewAt` at the revision asked
+for; history survives a restart for as long as the retention window keeps
+it (the JSON log checkpoints it away). The layout, rows of the scope, is
+part of the on-disk format (the tenant store puts the tenant and
+organization in front of the parts):
 
-| Key space | Tuple | Value |
+| Key space | Parts | Value |
 | --- | --- | --- |
 | relationships | resource type, resource id, relation, subject type, subject id, subject relation | empty, or a flags byte, the expiry (8 bytes) and the caveat's name, NUL and canonical JSON context |
 | schemas | `schema` | the canonical schema source |
 | schemas | `time` | the batch's commit time, 8 bytes |
+| schemas | `base` | the MVCC revision of the store's revision 0, 8 bytes |
 
-Every batch writes `time`, so reading it at a revision gives that
-revision's commit time; Open reads them back for the retained revisions
-and compacts history older than the window first, so that read is
-bounded. `ReadDirect` is one prefix scan of (type, id, relation),
-`ObjectIDs` one of the type, where an object's keys are adjacent and IDs
-arrive sorted, and a filtered read scans the longest prefix its filter
-fixes. Keys of a scan only decode the parts after its prefix. Expiry is
-judged against the commit time exactly as in the index, and an expired
-relationship keeps its value until it is touched or deleted. Within one
-revision `Changes` lists relationships in key order rather than update
-order. Schema checks stream the relationships instead of holding them:
-`WriteSchema` reports the first broken relationship in text order and the
-dry run keeps the first `limit` in a bounded heap. The store must be the
-MVCC's only writer: a commit that lands at another revision fails with
-`ErrUnavailable`.
+The store's revisions are the MVCC's, shared with its other writers (other
+tenants' stores, other tracks' key spaces), less the scope's base: store
+revision r is MVCC revision r + base. A scope whose store first opens with
+nothing stored takes the MVCC head as its base and records it with its
+first commit, so a new tenant starts at revision 0 as the in-memory index
+does, and a store over a fresh MVCC counts exactly as before. Commits of
+other writers leave gaps between a store's revisions; a revision in a gap
+reads as the one before, commit time included, and `Head` is the scope's
+last commit. A scope that holds rows without a base (relationships stored
+before tenancy, which `tenant.New` moves into `default` in batches) has
+base 0, and its history starts at `tenant.Store.ScopedSince`, the commit
+that finished the move, since `default` does not see the rows at earlier
+revisions. The store compacts the MVCC to its retention window, which
+bounds the history every user of the MVCC can read.
+
+Every batch writes `time`, so reading it at a revision gives the commit
+time of the scope's last batch at or before it; Open reads them back for
+the retained revisions and compacts history older than the window first,
+so that read is bounded. `ReadDirect` is one prefix scan of (type, id,
+relation), `ObjectIDs` one of the type, where an object's rows are
+adjacent and IDs arrive sorted, and a filtered read scans the longest
+prefix its filter fixes. A scan only decodes the parts after its prefix.
+Expiry is judged against the commit time exactly as in the index, and an
+expired relationship keeps its value until it is touched or deleted.
+Within one revision `Changes` lists relationships in key order rather
+than update order; it is the scope's change feed (`tenant.Store.Changes`),
+so another scope's writes never show. Schema checks stream the
+relationships instead of holding them: `WriteSchema` reports the first
+broken relationship in text order and the dry run keeps the first `limit`
+in a bounded heap. The store must be the only writer of its scope's rows.
+A disabled or deleted tenant or organization makes every read and write
+fail with `ErrUnavailable` wrapping `tenant.ErrDisabled` or
+`tenant.ErrNotFound`, and serves again once it is enabled.
 
 The package's tests run on all three: `TestOnStorage` runs every existing
 test again, unchanged, in a child process whose `Open` gets a `memstore`
@@ -253,10 +277,17 @@ listed with the reason; the disk store's own crash, fault and corruption
 tests cover that ground. `TestStorageMatchesIndex` drives the index and
 each store with the same random writes, deletes, schema changes and
 clock, reopening the disk store along the way, and requires the same
-results, errors and reads at every retained revision. On a 4-vCPU
-container, reading one object's 10 subjects out of 100,000 relationships
-takes 2.6 µs from the index, 4.3 µs from a `memstore` and 4.3 µs from a
-compacted `diskstore`.
+results, errors and reads at every retained revision.
+`TestTenantsShareOneStorage` keeps two tenants and an organization in one
+disk store with interleaved writes and checks every revision, gap and
+change feed of each across a restart; `TestTenantDisabled` and
+`TestStorageBeforeTenancy` cover disabled and deleted scopes and a store
+written before tenancy. On a 4-vCPU container, reading one object's 10
+subjects out of 100,000 relationships takes 2.1 µs from the index,
+4.1 µs from a `memstore` and 4.1 µs from a compacted `diskstore`, against
+3.5 µs and 3.7 µs before tenancy: a transaction opens with one point read
+of the tenant record, whose decoded state the tenant store keeps by
+revision, and the scope's prefix lengthens each key.
 
 ### Serving from disk (GRANTD_STORAGE=disk)
 
@@ -3288,11 +3319,11 @@ returned once its spaces are scoped. Moving 100,000 relationships on a
 
 The agents approvals and pins (#89) were the first rows moved onto
 `tenant.Tx`, and the authn sessions kept in a `storage.MVCC` ("Sign-in
-sessions on a storage.MVCC") followed (#91). The authz store keeps its
-relationships and schema unscoped for now; reads at past revisions, the
-per-scope change feed and adoption in batches are what it needs from
-this package, and moving it onto them is the next task in #91. The user
-directory (week 8) is built on `tenant.Tx` from the start.
+sessions on a storage.MVCC") followed (#91), then the authz store's
+relationships and schemas ("Relationships on a storage.MVCC"), which read
+past revisions through `ViewAt`, watch through `Changes` and start their
+history at `ScopedSince` (#91). The user directory (week 8) is built on
+`tenant.Tx` from the start.
 
 ## One clock (internal/platform/clock)
 

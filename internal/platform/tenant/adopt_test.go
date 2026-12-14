@@ -536,3 +536,71 @@ func BenchmarkAdopt(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/row")
 }
+
+// ScopedSince is the revision of the commit that finished a space's
+// adoption, or that marked an empty space scoped; Scopes says which spaces
+// a store scopes.
+func TestScopedSince(t *testing.T) {
+	m := memstore.New()
+	rows := map[string][]string{}
+	for i := range 5 {
+		rows[fmt.Sprint(i)] = []string{"request", fmt.Sprintf("apr_%d", i)}
+	}
+	legacy(t, m, storage.SpaceApprovals, rows)
+	s, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceApprovals, storage.SpaceSessions}, AdoptBatch: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr, err := s.ScopedSince(storage.SpaceApprovals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses, err := s.ScopedSince(storage.SpaceSessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Spaces adopt in the order of their bytes: the empty sessions space
+	// is marked by the commit after the old rows, then three commits move
+	// the five approvals two at a time.
+	if ses != 2 || apr != 5 || m.Head() != 5 {
+		t.Fatalf("approvals scoped since %d, sessions since %d, head %d", apr, ses, m.Head())
+	}
+	// Before apr the default tenant reads only the rows moved so far;
+	// from it on, all of them.
+	for rev, want := range map[storage.Revision]int{apr - 1: 4, apr: 5} {
+		n := 0
+		if err := s.ViewAt(tenant.In(tenant.Default), rev, func(tx *tenant.Tx) error {
+			return tx.Scan(storage.SpaceApprovals, nil, func([]string, []byte) bool { n++; return true })
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n != want {
+			t.Fatalf("revision %d reads %d adopted rows, want %d", rev, n, want)
+		}
+	}
+	// A later New writes nothing and reports the same revisions.
+	s2, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceApprovals, storage.SpaceSessions}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s2.ScopedSince(storage.SpaceApprovals); err != nil || got != apr || m.Head() != 5 {
+		t.Fatalf("again: %d %v at head %d", got, err, m.Head())
+	}
+	if _, err := s.ScopedSince(storage.SpacePins); !errors.Is(err, tenant.ErrInvalid) {
+		t.Fatalf("a space the store does not scope: %v", err)
+	}
+	if !s.Scopes(storage.SpaceApprovals) || !s.Scopes(storage.SpaceSessions) || s.Scopes(storage.SpacePins) || s.Scopes(storage.SpaceTenants) {
+		t.Fatal("Scopes disagrees with Options.Spaces")
+	}
+	// A marker another version wrote is refused.
+	if _, err := m.Commit(new(storage.Batch).Put(storage.SpaceMeta.Key("tenancy", storage.SpaceSessions.String()), []byte("2"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ScopedSince(storage.SpaceSessions); !errors.Is(err, tenant.ErrInvalid) {
+		t.Fatalf("an unknown marker: %v", err)
+	}
+	m.Close()
+	if _, err := s.ScopedSince(storage.SpaceApprovals); err == nil {
+		t.Fatal("ScopedSince on a closed store")
+	}
+}

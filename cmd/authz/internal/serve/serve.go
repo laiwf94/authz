@@ -439,7 +439,14 @@ func openStore(cfg config, log *slog.Logger) (*store.Store, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := store.Open(store.Options{Storage: ds, Retention: cfg.retention})
+	// The relationships are the default tenant's; a disk store written
+	// before tenancy has them moved there the first time it opens.
+	ts, err := store.NewTenants(ds)
+	if err != nil {
+		ds.Close()
+		return nil, nil, err
+	}
+	st, err := store.Open(store.Options{Storage: ts, Retention: cfg.retention})
 	if err != nil {
 		ds.Close()
 		return nil, nil, err

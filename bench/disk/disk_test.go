@@ -72,7 +72,11 @@ func TestLoadAndMeasure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(store.Options{Storage: ds})
+	ts, err := store.NewTenants(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(store.Options{Storage: ts})
 	if err != nil {
 		t.Fatal(err)
 	}
