@@ -28,6 +28,10 @@
 // the next one, with a single write and a single fsync, in the order they
 // were queued. Enqueue and Commit.Wait split an append in two so a caller can
 // number its records under its own lock and wait for the disk outside it.
+// Such a caller opens the stream with Options.Ordered: a failed group then
+// also fails every commit queued behind it and stops the queue until the
+// caller resumes it, so the file never holds a record numbered after one
+// that is missing.
 package wal
 
 import (
@@ -72,6 +76,12 @@ var (
 	ErrClosed = errors.New("write-ahead log is closed")
 	// ErrTooLarge means a record's frame would exceed the stream's MaxRecord.
 	ErrTooLarge = errors.New("record too large")
+	// ErrAborted is the error of a commit on an ordered stream that was
+	// not written because a commit queued before it failed, and of every
+	// Enqueue from then until Resume. It is returned together with the
+	// failed group's error, so errors.Is also finds that error (usually
+	// ErrUnavailable).
+	ErrAborted = errors.New("write-ahead log commit aborted after an earlier commit failed")
 )
 
 // SyncPolicy says when appended records are fsynced.
@@ -151,6 +161,15 @@ type Options[T any] struct {
 	// previous file and appends go to the snapshot's handle, and a Replace
 	// that fails closes the snapshot's handle instead.
 	OpenFile func(path string, flag int) (File, error)
+	// Ordered says each commit depends on the ones queued before it, as
+	// when the caller numbers its records (revisions) in queue order. When
+	// a group fails, every commit still queued behind it fails with
+	// ErrAborted without being written, the failed and aborted commits'
+	// queue positions are given back, and Enqueue fails with ErrAborted
+	// until Resume. The file then never holds a record whose predecessor
+	// in queue order is missing. Without Ordered, commits queued behind a
+	// failed group are written by the next one, as independent appends.
+	Ordered bool
 }
 
 func (o Options[T]) codec() Codec[T] {
@@ -252,7 +271,7 @@ func Open[T any](path string, opts Options[T], apply func(T) error) (*Stream[T],
 		return nil, err
 	}
 	s.size, s.records = good, n
-	s.q = newCommitQueue(uint64(n), s.writeGroup)
+	s.q = newCommitQueue(uint64(n), opts.Ordered, s.writeGroup)
 	if opts.Sync == SyncInterval {
 		iv := opts.Interval
 		if iv <= 0 {
@@ -439,7 +458,24 @@ func (s *Stream[T]) enqueue(durable bool, recs []T) (*Commit, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.q.enqueue(b, len(recs), durable), nil
+	return s.q.enqueue(b, len(recs), durable)
+}
+
+// Resume restarts an ordered stream's queue after a failed group stopped
+// it, and returns the queue position the next commit will get: the
+// position of the first commit that failed, since a stopped queue gives
+// back the positions of the commits it failed. A caller that numbers its
+// records holds its own lock, calls Resume and numbers the next record
+// from the position it returns. When the queue is running it changes
+// nothing and returns the next position. Whether the next commit is then
+// written depends on the stream: one that refuses appends (Err) keeps
+// refusing them until Replace.
+func (s *Stream[T]) Resume() uint64 {
+	q := s.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = nil
+	return q.next
 }
 
 // Commit is one queued append: the records of one Enqueue call.
@@ -455,9 +491,12 @@ type Commit struct {
 
 // Seq is the queue position of the commit's first record. Positions count
 // records in the order they were enqueued since the stream was opened,
-// starting at the number of records Open replayed; a commit that fails does
-// not give its positions back, so later commits keep their order but the
-// file may hold fewer records than the positions suggest.
+// starting at the number of records Open replayed. On a stream that is not
+// Ordered a commit that fails does not give its positions back, so later
+// commits keep their order but the file may hold fewer records than the
+// positions suggest. On an Ordered stream the positions of failed commits
+// are given back (see Resume), so the records written since Open hold
+// consecutive positions.
 func (c *Commit) Seq() uint64 { return c.seq }
 
 // Len is the number of records in the commit.
@@ -492,22 +531,27 @@ type commitQueue struct {
 	pending []*Commit
 	leading bool
 	next    uint64
+	ordered bool
+	stopped error // ordered: why Enqueue fails until Resume
 	write   func(batch []*Commit) error
 }
 
-func newCommitQueue(next uint64, write func([]*Commit) error) *commitQueue {
-	q := &commitQueue{next: next, write: write}
+func newCommitQueue(next uint64, ordered bool, write func([]*Commit) error) *commitQueue {
+	q := &commitQueue{next: next, ordered: ordered, write: write}
 	q.cond.L = &q.mu
 	return q
 }
 
-func (q *commitQueue) enqueue(b []byte, n int, durable bool) *Commit {
+func (q *commitQueue) enqueue(b []byte, n int, durable bool) (*Commit, error) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped != nil {
+		return nil, q.stopped
+	}
 	c := &Commit{q: q, seq: q.next, n: n, b: b, durable: durable}
 	q.next += uint64(n)
 	q.pending = append(q.pending, c)
-	q.mu.Unlock()
-	return c
+	return c, nil
 }
 
 // lead writes every queued commit as one group. It is called with mu held
@@ -521,6 +565,19 @@ func (q *commitQueue) lead() {
 	q.mu.Lock()
 	for _, c := range batch {
 		c.done, c.err, c.b = true, err, nil
+	}
+	if err != nil && q.ordered {
+		// Everything queued behind the failed group was numbered after
+		// it: writing it would leave a gap in the file. Fail it, give
+		// every failed position back, and stop the queue until the
+		// caller has seen the failure and calls Resume.
+		aborted := fmt.Errorf("%w: %w", ErrAborted, err)
+		for _, c := range q.pending {
+			c.done, c.err, c.b = true, aborted, nil
+		}
+		q.pending = nil
+		q.next = batch[0].seq
+		q.stopped = aborted
 	}
 	q.leading = false
 	q.cond.Broadcast()

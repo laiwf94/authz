@@ -485,6 +485,21 @@ If an append fails half way, the partial bytes are truncated away. If even that
 fails, the log refuses all further writes (HTTP 503) rather than appending after
 garbage.
 
+Appends go through a commit queue (group commit, #92): writers that arrive
+while one write and fsync is in progress are written by the next one together,
+with one write and one fsync, in the order they were queued. A group whose
+write or fsync fails is truncated away as a whole and every writer in it fails.
+A caller that numbers its records in queue order (revisions) opens the stream
+`Ordered`: then the commits queued behind a failed group fail too, with
+`wal.ErrAborted`, without being written, their queue positions are given
+back, and the queue refuses commits until the caller, holding the lock it
+numbers under, calls `Resume` and numbers on from the position it returns.
+Writing them would leave a revision missing in the middle of the log, which
+recovery reads as damage. `TestOrderedRevisionsWithoutGapsUnderFaults` has 24
+writers number revisions while writes and fsyncs fail at random, and checks
+that the file holds revisions 1 to n with no gap, every acknowledged write at
+its revision and no failed one; without `Ordered` the same run leaves gaps.
+
 The test suite writes a series of random batches, then for **every byte
 offset** of the resulting log, truncates a copy there and recovers it. The
 recovered state must equal the state after some prefix of the acknowledged
