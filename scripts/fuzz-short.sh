@@ -57,6 +57,7 @@ TARGETS=(
   "./internal/platform/trace FuzzTracestate 20s"
   "./internal/platform/telemetry FuzzAppendString 10s"
   "./internal/platform/merkle FuzzUnmarshal 20s"
+  "./internal/platform/tenant FuzzResolve 10s"
   "./internal/platform/cel FuzzParse$ 20s"
   "./internal/platform/cel FuzzCheck 20s"
   "./internal/platform/cel FuzzParseType 10s"

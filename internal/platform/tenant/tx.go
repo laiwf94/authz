@@ -397,3 +397,12 @@ func (s *Store) Update(scope Scope, fn func(*Tx) error) (storage.Revision, error
 		}
 	}
 }
+
+// Usable reports whether scope exists and is enabled at the head: nil, or
+// an error wrapping ErrInvalid, ErrNotFound or ErrDisabled. It costs what
+// opening a transaction does (a point read of each record, decoded only
+// when it changed), and is what a Resolver checks a request's scope with.
+func (s *Store) Usable(scope Scope) error {
+	_, _, err := s.open(scope, false)
+	return err
+}

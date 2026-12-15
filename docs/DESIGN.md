@@ -3371,6 +3371,51 @@ past revisions through `ViewAt`, watch through `Changes` and start their
 history at `ScopedSince` (#91). The user directory (week 8) is built on
 `tenant.Tx` from the start.
 
+### Resolving a request's tenant
+
+`tenant.Resolver` finds the scope of an HTTP request once, before any
+handler runs, from three sources, strongest first:
+
+| Source | Request | Scope | Public URL |
+| --- | --- | --- | --- |
+| host | `acme.login.example.com` with `HostSuffix` `login.example.com`, or a host listed in `Hosts` (a tenant's own domain, which may name an organization) | `acme` | `https://acme.login.example.com` + the base path |
+| path | `/t/acme/login` or `/t/acme/o/eng/login` with `PathPrefix` `/t`; the handler sees `/login` | `acme`, `acme/eng` | the base URL + `/t/acme[/o/eng]` |
+| login hint | `login_hint=alice@acme.com` on a path in `LoginHintPaths`, the domain looked up in `Domains` | as mapped | the base URL |
+
+A request none of them names belongs to `Default`, or is refused when
+there is none. A weaker source never overrides a stronger one: a login
+hint is read only when neither the host nor the path names a scope, and a
+host and a path that name different scopes are refused
+(`tenant_conflict`, 400) rather than one of them winning. A host or path
+that names a scope which does not exist, or is not a valid ID, is
+refused (`tenant_not_found`, 404), never served as the default tenant;
+the path's tenant must be in canonical form, so `/t/%61cme` and `/t/Acme`
+are refused rather than decoded. Every resolved scope is checked with
+`ResolverOptions.Usable` (`Store.Usable`: the scope exists and it and its
+tenant are enabled, one point read per record, decoded only when it
+changed), so a disabled tenant or organization is refused
+(`tenant_disabled`, 403) on its first request. `RefusalOf` maps the
+errors to these statuses and reasons; a registry that cannot be read is
+`tenant_unavailable` (503).
+
+`Resolution` carries the scope, the source, the scope's public URL (for
+links, redirects, callback addresses and issuers) and its cookie name:
+the default tenant keeps `CookieName`, and every other scope gets
+`<CookieName>.<tenant>[.<org>]`, so scopes that share a host (path and
+login hint tenants) never overwrite or read each other's cookies, and a
+`__Host-` name keeps its prefix. `Resolver.Handler` serves a request with
+the resolution and its scope in the context (`ResolutionFrom`,
+`FromContext`) and the tenant segment taken off the path, as
+`http.StripPrefix` does, keeping escaped segments.
+
+`TestResolve` covers each source, the precedence rules, every refusal and
+the public URLs and cookies; `FuzzResolve` checks, for any host and
+target, that a resolved scope is the one the host or path names, that the
+handler's path is the request's less exactly the scope's segment, and
+that the cookie is the scope's. On a 4-vCPU container resolving by host
+costs 0.40 us, by path 0.54 us and the default 0.32 us, the registry
+check on a `memstore` included (`BenchmarkResolve`).
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,
