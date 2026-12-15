@@ -119,9 +119,13 @@ func TestListChangedQuarantinesAtOnce(t *testing.T) {
 	waitUntil(t, "the notification stream", func() bool { return cu.fake.StreamCount() == 1 })
 	before := cu.count("tools/list") // the refused modern request and the legacy one
 	cu.fake.SetRugPull(true)         // no clock change: the TTL has not run out
-	waitUntil(t, "the quarantine", func() bool { return e.metric("toolgate_tools_quarantined_total 1") })
-	if !e.metric(`toolgate_list_changes_total{upstream="fake",list="tools"} 1`) ||
-		!e.metric(`toolgate_list_refreshes_total{upstream="fake",list="tools"} 1`) {
+	// The quarantine is counted inside the refresh, and the refresh once
+	// it has finished, so both are waited for (#279).
+	waitUntil(t, "the quarantine", func() bool {
+		return e.metric("toolgate_tools_quarantined_total 1") &&
+			e.metric(`toolgate_list_refreshes_total{upstream="fake",list="tools"} 1`)
+	})
+	if !e.metric(`toolgate_list_changes_total{upstream="fake",list="tools"} 1`) {
 		t.Fatalf("metrics:\n%s", e.admin("GET", "/metrics", "").raw)
 	}
 	if n := cu.count("tools/list") - before; n != 1 {
