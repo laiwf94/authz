@@ -581,6 +581,40 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Observability for the whole platform: tracing, stage metrics, upstream health and live reload** ([#96](https://github.com/laiwf94/authz/issues/96)).
+  Week 8 is complete.
+  - W3C trace context on every listener: `traceparent` and `tracestate`
+    are validated (a malformed `tracestate` is dropped, the `traceparent`
+    kept), the trace ID is the request's correlation ID in logs and audit
+    records, and outbound requests (MCP upstreams, JWKS fetches, approval
+    webhooks, the OIDC back channel, the forward-auth answer) carry it with
+    the current span as parent. Stage spans cover forward-auth, the engine's
+    checks, lookups and writes, and each MCP call's policy, approval and
+    upstream stages.
+  - OTLP/HTTP JSON export of spans and metrics written with the standard
+    library, configured by the standard `OTEL_` variables, from `authz run`
+    or any subcommand alone. Spans are queued without blocking and dropped,
+    and counted, when the collector falls behind; a malformed or unsupported
+    variable stops the process at start.
+  - `authz_stage_duration_seconds{stage,outcome}` times every stage for all
+    traffic, with a cap on its series and a golden file of every metric name
+    checked against the source. Grafana dashboards for sign-in, checks and
+    MCP and Prometheus alert rules are in `deploy/monitoring`.
+  - `authz check -agents file -policy file` validates an agents config and
+    tool policy without starting, and `authz mcp serve -config` applies
+    changed upstreams while it runs: unchanged upstreams keep their
+    connections and caches, and calls in flight on a removed one finish.
+  - A circuit breaker per upstream (`upstreams[].breaker`): after
+    `failure_threshold` failures calls get 503 `-31013` with `Retry-After`
+    at once, a probe after `open_seconds` closes it, and failed probes back
+    off to `max_open_seconds`. The admin `/readyz` shows each breaker
+    without making the replica unready, with
+    `toolgate_upstream_breaker_state` and
+    `toolgate_upstream_breaker_transitions_total` on `/metrics`.
+  - `TestMainMCPObservabilityAcrossReplicas` runs it through the binary:
+    one call traced across two chained replicas and an MCP server, a
+    failing upstream tripping its breaker and recovering, and a new
+    upstream applied on SIGHUP under traffic with no call failing.
 - **Resources, prompts, stdio upstreams and list changes** ([#93](https://github.com/laiwf94/authz/issues/93)).
   Week 7 is complete. The gateway now passes on more than tools:
   - `resources/list` and `resources/read` in both eras, under rules that

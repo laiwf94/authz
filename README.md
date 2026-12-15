@@ -197,6 +197,25 @@ in `authz_stage_duration_seconds{stage,outcome}` on `/metrics`, and
 checks and MCP and Prometheus alert rules written against those names. See
 [Stage timing](docs/DESIGN.md#stage-timing-and-the-metric-name-golden-file).
 
+Each upstream of `authz mcp` has a circuit breaker: after
+`breaker.failure_threshold` failures in a row its calls are refused at once
+with 503 `-31013` and `Retry-After` instead of waiting on a server that is
+down, and one probe after `breaker.open_seconds` closes it again. The admin
+`/readyz` shows every breaker without taking the replica out of the load
+balancer. Agents and upstreams change while the gateway runs: `authz mcp
+serve -config` applies an edited agents config on its next poll or on
+SIGHUP, keeping the connections of upstreams that did not change and
+letting calls in flight on a removed one finish, and `authz check -agents
+-policy` validates a change before it is written. `TestMainMCPObservabilityAcrossReplicas`
+runs all three through the binary: one traced call through two chained
+`authz mcp serve` replicas to an MCP server is one trace at the collector,
+with each replica's client span the parent of the next hop's server span and
+both audit logs under its trace ID; a failing upstream trips its breaker
+after two failures, and is not called again until the probe closes it; and
+a new upstream and its policy rule apply on SIGHUP while an agent keeps
+calling, with no call failing and no restart. See
+[Circuit breakers](toolgate/docs/DESIGN.md#circuit-breakers).
+
 Under `authz run` there is one grantd engine. The gateway and mcp parts ask
 serve's engine in process (`part.Host.Engine` hands it to them): no network
 hop, the same check cache, and the same consistency tokens as the HTTP API,

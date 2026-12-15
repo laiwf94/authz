@@ -2643,6 +2643,25 @@ machine: a span handed to the exporter costs 33 ns and no allocation, one
 dropped on a full queue 17 ns, and encoding a batch of 512 spans with four
 attributes each 222 µs (434 ns and 427 bytes a span, 2 allocations a batch).
 
+**Across processes.** `TestMainMCPObservabilityAcrossReplicas`
+(`cmd/authz/observability_e2e_test.go`) checks the whole path through the
+binary: an edge `authz mcp serve`, configured by a platform file, whose
+upstream is a second replica, whose upstream is an MCP server, both
+exporting to one receiver under their own `OTEL_SERVICE_NAME`. One call with
+the caller's `traceparent` arrives as exactly one chain in one trace: the
+edge's server span under the caller's parent, `mcp.call_tool`,
+`mcp.upstream` and its client span; the team replica's server span under
+that client span, its own call, upstream stage and client span; and the MCP
+server receives a `traceparent` naming that last client span. Both
+replicas' `tool_call` audit records carry the trace ID. The same run trips
+the team replica's breaker on a failing server (two 502 `-31007`, then 503
+`-31013` without the server being called, `/readyz` still `ready` with the
+breaker open, the state gauge at 2), lets the probe close it once the
+server is back (one transition each to open, half-open and closed), and
+adds an upstream with its policy rule to the edge on SIGHUP while three
+agents keep calling through both replicas: no call fails, the reload logs
+the upstream added, and the edge logged `listening` once.
+
 A key that the logger or the record already sets at the top level is not
 added again. If the handler has none of these values, it writes exactly the
 bytes slog's JSON handler writes. Moving a subcommand to it therefore changes

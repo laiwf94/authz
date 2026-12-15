@@ -664,6 +664,14 @@ upstream's outage into an outage of every tool. Only draining answers 503.
 `toolgate_upstream_breaker_transitions_total{state}` export it, and the
 MCP dashboard and the `AuthzMCPUpstreamCircuitOpen` alert use them.
 
+Through the binary, `TestMainMCPObservabilityAcrossReplicas`
+(`cmd/authz/observability_e2e_test.go`) trips a replica's breaker on a
+server that answers 503 with no JSON-RPC body, sees the next call refused
+without reaching the server, `/readyz` report the breaker open while the
+replica stays ready, and the first call after `open_seconds` close it; in
+the same run a second replica in front of it takes a new upstream on SIGHUP
+under traffic.
+
 ## Audit log
 
 Each line is one record:
