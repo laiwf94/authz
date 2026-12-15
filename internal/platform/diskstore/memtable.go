@@ -81,16 +81,22 @@ func (m *memtable) seek(key []byte, rev uint64, prev []*mnode) *mnode {
 	return x.next[0].Load()
 }
 
+// randomHeight picks a new node's height: each level with probability 1/4.
+func (m *memtable) randomHeight() int {
+	h := 1
+	for h < maxHeight && m.rng.Uint32()&3 == 0 {
+		h++
+	}
+	return h
+}
+
 // add inserts the batch's effective mutations at rev. The caller holds
 // the store's commit lock and publishes rev only after add returns.
 func (m *memtable) add(rev storage.Revision, muts []storage.Mutation) {
 	var prev [maxHeight]*mnode
 	var bytes int64
 	for _, mu := range muts {
-		h := 1
-		for h < maxHeight && m.rng.Uint32()&3 == 0 {
-			h++
-		}
+		h := m.randomHeight()
 		cur := int(m.height.Load())
 		n := &mnode{key: mu.Key, rev: uint64(rev), deleted: mu.Delete, value: mu.Value, next: make([]atomic.Pointer[mnode], h)}
 		m.seek(mu.Key, uint64(rev), prev[:cur])
@@ -111,6 +117,40 @@ func (m *memtable) add(rev storage.Revision, muts []storage.Mutation) {
 		bytes += int64(len(mu.Key)+len(mu.Value)) + nodeOverhead
 	}
 	m.size.Add(bytes)
+}
+
+// truncate returns a copy of m without the versions after last: the
+// versions of commits that were inserted and then failed. The copy has
+// m's revisions, log and log file. The caller holds the store's commit
+// lock and no commit is in flight.
+func (m *memtable) truncate(last storage.Revision) *memtable {
+	c := newMemtable(m.first, m.walSeq)
+	c.last = m.last
+	c.log = m.log
+	var prev [maxHeight]*mnode
+	for i := range prev {
+		prev[i] = &c.head
+	}
+	var bytes int64
+	// The nodes come in internal-key order, so each one goes after the
+	// last one linked on every level it has.
+	for n := m.head.next[0].Load(); n != nil; n = n.next[0].Load() {
+		if n.rev > uint64(last) {
+			continue
+		}
+		h := c.randomHeight()
+		cn := &mnode{key: n.key, rev: n.rev, deleted: n.deleted, value: n.value, next: make([]atomic.Pointer[mnode], h)}
+		if int32(h) > c.height.Load() {
+			c.height.Store(int32(h))
+		}
+		for i := 0; i < h; i++ {
+			prev[i].next[i].Store(cn)
+			prev[i] = cn
+		}
+		bytes += int64(len(n.key)+len(n.value)) + nodeOverhead
+	}
+	c.size.Store(bytes)
+	return c
 }
 
 // get returns key's newest version at or before rev; found is false when

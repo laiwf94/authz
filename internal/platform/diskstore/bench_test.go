@@ -2,6 +2,7 @@ package diskstore
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/laiwf94/authz/internal/platform/storage"
@@ -187,5 +188,40 @@ func BenchmarkCommit(b *testing.B) {
 		if _, err := s.Commit(&batch); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkCommitParallel commits one relationship per batch from many
+// writers with every commit fsynced, on a real disk: the writers waiting
+// for one fsync share the next. fsyncs/op is the fraction of commits that
+// paid for one.
+func BenchmarkCommitParallel(b *testing.B) {
+	// The writers are par goroutines per GOMAXPROCS.
+	for _, par := range []int{1, 4, 16, 64} {
+		b.Run(fmt.Sprintf("par=%d", par), func(b *testing.B) {
+			s, err := Open(b.TempDir(), Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			var n atomic.Int64
+			b.SetParallelism(par)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var batch storage.Batch
+				for pb.Next() {
+					batch.Reset()
+					batch.Put(benchKey(int(n.Add(1))), []byte(`{"e":0}`))
+					if _, err := s.Commit(&batch); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			st := s.Stats().Log
+			b.ReportMetric(float64(st.Syncs)/float64(st.Commits), "fsyncs/op")
+		})
 	}
 }

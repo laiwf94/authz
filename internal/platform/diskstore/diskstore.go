@@ -7,7 +7,10 @@
 //
 // A commit appends its batch to the active log file, inserts its
 // versions into the active memtable (a skip list in internal-key order
-// that readers walk without a lock) and then publishes its revision. When
+// that readers walk without a lock) and then publishes its revision.
+// Concurrent commits share fsyncs: each numbers its revision and enqueues
+// its record under the commit lock, waits for the disk outside it, and is
+// published in revision order (see Commit). When
 // the memtable reaches Options.MemtableSize it is frozen, a new log file
 // and memtable take over, and a background flusher writes the frozen one
 // to a segment: a temporary file, fsynced, renamed into place and the
@@ -312,11 +315,29 @@ type Store struct {
 	lock *os.File
 
 	// writeMu orders commits, compactions and log rotations; it guards
-	// active, log, logSeqs's appends and nextSeq.
+	// active, log, logSeqs's appends, nextSeq and assigned.
 	writeMu sync.Mutex
 	active  *memtable
 	log     *wal.Stream[record]
 	nextSeq atomic.Uint64
+	// assigned is the newest revision a commit has numbered. Revisions
+	// from head+1 to assigned are in flight: in the log's commit queue
+	// and in the active memtable, not yet published.
+	assigned storage.Revision
+
+	// pubMu publishes in-flight commits in revision order; it guards
+	// published, inflight, ready and failed. It is taken before mu.
+	pubMu     sync.Mutex
+	pubCond   sync.Cond
+	published storage.Revision // the newest published revision: head
+	inflight  int              // commits numbered and not yet published or failed
+	// ready holds commits whose log records are written while an earlier
+	// revision is not yet published.
+	ready map[storage.Revision]readyCommit
+	// failed is set when a commit's log record was not written: the log's
+	// queue is stopped and the in-flight revisions after head are void
+	// until settleLocked resumes it.
+	failed bool
 
 	mu       sync.RWMutex
 	cur      *version
@@ -333,6 +354,7 @@ type Store struct {
 	compactErr                     error    // the last compaction's error, until one succeeds
 	logSeqs                        []uint64 // the log files on disk, oldest first
 	cstats                         compactionStats
+	logStats                       wal.Stats // the closed log files' counters
 
 	// manMu orders manifest writes and the changes to the version's
 	// segments that go with them; it guards man and strays.
@@ -362,8 +384,16 @@ func (s *Store) walOptions() wal.Options[record] {
 		Interval:  s.opts.SyncInterval,
 		MaxRecord: maxRecord,
 		Validate:  record.validate,
+		// A commit numbers its revision when it enqueues its record:
+		// a record that fails must take every record behind it with it.
+		Ordered:  true,
+		OpenFile: openLog,
 	}
 }
+
+// openLog opens log files; nil is the wal package's default. A hook for
+// fault injection in tests.
+var openLog func(path string, flag int) (wal.File, error)
 
 func segName(seq uint64) string { return fmt.Sprintf("%020d.seg", seq) }
 func logName(seq uint64) string { return fmt.Sprintf("%020d.log", seq) }
@@ -419,11 +449,14 @@ func Open(dir string, opts Options) (*Store, error) {
 		quit:    make(chan struct{}),
 		done:    make(chan struct{}),
 		cdone:   make(chan struct{}),
+		ready:   make(map[storage.Revision]readyCommit),
 	}
+	s.pubCond.L = &s.pubMu
 	if err := s.load(); err != nil {
 		lock.Close()
 		return nil, err
 	}
+	s.assigned, s.published = s.head, s.head
 	go s.flushLoop()
 	go s.compactLoop()
 	s.kickCompactor()
@@ -733,6 +766,17 @@ func (s *Store) Snapshot(rev storage.Revision) (storage.Reader, error) {
 }
 
 // Commit applies b atomically if every condition holds at the head.
+//
+// Commits share fsyncs. Under writeMu a commit checks its conditions
+// against every commit numbered before it, published or not, numbers its
+// revision, enqueues its log record and inserts its versions into the
+// active memtable, where reads at the head do not see them yet. It waits
+// for the log outside the lock, so the commits that arrive meanwhile are
+// written with the next group and one fsync, and is published only after
+// every earlier revision is. The log is ordered: when a group fails, every
+// commit queued behind it fails too and the next commit settles the store
+// back to its head (see settleLocked), so the log never holds a revision
+// whose predecessor is missing and a failed revision is never read.
 func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Revision, error) {
 	if err := b.Validate(); err != nil {
 		return 0, err
@@ -745,90 +789,215 @@ func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Re
 	muts := b.Effective()
 
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	head, err := s.admit()
+	rev, m, c, err := s.enqueue(muts, conds)
+	s.writeMu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	if len(conds) > 0 {
-		v, err := s.acquire(head)
-		if err != nil {
-			return 0, err
-		}
-		for _, c := range conds {
-			e, found, err := v.get(c.Key, head)
-			if err != nil {
-				v.unref()
-				return 0, err
-			}
-			ok := found && !e.Deleted
-			if !c.Holds(storage.Item{Key: c.Key, Value: e.Value, ModRevision: storage.Revision(e.Rev)}, ok) {
-				v.unref()
-				return 0, c.Failed()
-			}
-		}
-		v.unref()
-	}
-
-	rev := head + 1
-	if err := s.log.Append(record{Rev: rev, Muts: muts}); err != nil {
-		if errors.Is(err, wal.ErrTooLarge) {
-			return 0, fmt.Errorf("%w: batch: %w", storage.ErrInvalid, err)
-		}
+	if err := s.publish(rev, readyCommit{m, muts}, c.Wait()); err != nil {
 		return 0, fmt.Errorf("diskstore: write-ahead log: %w", err)
 	}
-	m := s.active
-	m.add(rev, muts)
 
+	if m.size.Load() >= s.opts.MemtableSize {
+		s.writeMu.Lock()
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		// Another commit may have rotated it already. A failed rotation
+		// leaves the memtable active; the next commit tries again.
+		if !closed && s.active == m {
+			s.rotate()
+		}
+		s.writeMu.Unlock()
+	}
+	return rev, nil
+}
+
+// enqueue checks conds, numbers the next revision, enqueues its log record
+// and inserts muts into the active memtable. The caller holds writeMu.
+func (s *Store) enqueue(muts []storage.Mutation, conds []storage.Condition) (storage.Revision, *memtable, *wal.Commit, error) {
+	if err := s.admit(); err != nil {
+		return 0, nil, nil, err
+	}
+	for retried := false; ; retried = true {
+		s.pubMu.Lock()
+		failed := s.failed
+		s.pubMu.Unlock()
+		if failed {
+			s.settleLocked()
+		}
+		if err := s.check(conds); err != nil {
+			return 0, nil, nil, err
+		}
+		rev := s.assigned + 1
+		c, err := s.log.Enqueue(record{Rev: rev, Muts: muts})
+		if err != nil {
+			if errors.Is(err, wal.ErrAborted) && !retried {
+				// A group failed after the check above: settle and
+				// check again against what is left.
+				s.pubMu.Lock()
+				s.failed = true
+				s.pubMu.Unlock()
+				continue
+			}
+			if errors.Is(err, wal.ErrTooLarge) {
+				return 0, nil, nil, fmt.Errorf("%w: batch: %w", storage.ErrInvalid, err)
+			}
+			return 0, nil, nil, fmt.Errorf("diskstore: write-ahead log: %w", err)
+		}
+		m := s.active
+		m.add(rev, muts)
+		s.assigned = rev
+		s.pubMu.Lock()
+		s.inflight++
+		s.pubMu.Unlock()
+		return rev, m, c, nil
+	}
+}
+
+// check reports whether every condition holds after the newest numbered
+// revision, in flight or not: a commit numbered after it is applied after
+// it, and fails if it fails. The caller holds writeMu, so the active
+// memtable holds every in-flight version.
+func (s *Store) check(conds []storage.Condition) error {
+	if len(conds) == 0 {
+		return nil
+	}
+	s.mu.RLock()
+	v := s.cur
+	v.refs.Add(1)
+	s.mu.RUnlock()
+	defer v.unref()
+	for _, c := range conds {
+		e, found, err := v.get(c.Key, s.assigned)
+		if err != nil {
+			return err
+		}
+		ok := found && !e.Deleted
+		if !c.Holds(storage.Item{Key: c.Key, Value: e.Value, ModRevision: storage.Revision(e.Rev)}, ok) {
+			return c.Failed()
+		}
+	}
+	return nil
+}
+
+// readyCommit is a commit whose log record is written: its memtable and
+// batch.
+type readyCommit struct {
+	m    *memtable
+	muts []storage.Mutation
+}
+
+// publish makes rev, whose log record has been written when werr is nil,
+// the head once every earlier revision is, and returns then. Whichever
+// commit finds its predecessor published publishes the run of ready
+// commits after it, so a group's commits are published by one of them
+// with one wake-up. When werr is not nil the commit failed: so did every
+// commit queued behind it, and the store is marked failed.
+func (s *Store) publish(rev storage.Revision, rc readyCommit, werr error) error {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	if werr != nil {
+		s.failed = true
+		s.inflight--
+		s.pubCond.Broadcast()
+		return werr
+	}
+	if rev != s.published+1 {
+		s.ready[rev] = rc
+		for s.published < rev {
+			s.pubCond.Wait()
+		}
+		return nil
+	}
 	s.mu.Lock()
-	m.last = rev
-	m.log = append(m.log, storage.Change{Revision: rev, Mutations: muts})
-	s.head = rev
+	for {
+		if rc.m == nil {
+			var ok bool
+			if rc, ok = s.ready[rev]; !ok {
+				break
+			}
+			delete(s.ready, rev)
+		}
+		rc.m.last = rev
+		rc.m.log = append(rc.m.log, storage.Change{Revision: rev, Mutations: rc.muts})
+		rc = readyCommit{}
+		s.head, s.published = rev, rev
+		s.inflight--
+		rev++
+	}
 	if !s.closed {
 		// Close has woken the waiters already.
 		close(s.changed)
 		s.changed = make(chan struct{})
 	}
 	s.mu.Unlock()
+	s.pubCond.Broadcast()
+	return nil
+}
 
-	if m.size.Load() >= s.opts.MemtableSize {
-		// A failed rotation leaves the memtable active; the next
-		// commit tries again.
-		s.rotate()
+// settleLocked waits until no commit is in flight. If one failed, it
+// resumes the log's queue and drops the failed commits' versions from the
+// active memtable, so the next commit numbers its revision after the head
+// again. The caller holds writeMu.
+func (s *Store) settleLocked() {
+	s.pubMu.Lock()
+	for s.inflight > 0 {
+		s.pubCond.Wait()
 	}
-	return rev, nil
+	failed, head := s.failed, s.published
+	s.failed = false
+	s.pubMu.Unlock()
+	if !failed {
+		return
+	}
+	s.log.Resume()
+	if s.assigned > head {
+		old := s.active
+		m := old.truncate(head)
+		s.mu.Lock()
+		s.active = m
+		ov := s.cur
+		mems := append([]*memtable{m}, ov.mems[1:]...)
+		s.cur = newVersion(mems, ov.l0, ov.levels)
+		s.mu.Unlock()
+		ov.unref()
+	}
+	s.assigned = head
 }
 
 // admit waits while too many frozen memtables wait for the flusher or
-// too many level-0 segments wait for the compactor, and returns the head.
-// The caller holds writeMu.
-func (s *Store) admit() (storage.Revision, error) {
+// too many level-0 segments wait for the compactor. The caller holds
+// writeMu.
+func (s *Store) admit() error {
 	for {
 		s.mu.RLock()
-		closed, waiting, ferr, ch, head := s.closed, len(s.cur.mems)-1, s.flushErr, s.flushed, s.head
+		closed, waiting, ferr, ch := s.closed, len(s.cur.mems)-1, s.flushErr, s.flushed
 		l0, cerr := len(s.cur.l0), s.compactErr
 		s.mu.RUnlock()
 		if closed {
-			return 0, storage.ErrClosed
+			return storage.ErrClosed
 		}
 		stalled := !s.opts.DisableAutoCompaction && l0 >= s.opts.L0Stop
 		if waiting < s.opts.MaxImmutable && !stalled {
-			return head, nil
+			return nil
 		}
 		if waiting >= s.opts.MaxImmutable && ferr != nil {
-			return 0, fmt.Errorf("diskstore: %d memtables wait for a flush that fails: %w", waiting, ferr)
+			return fmt.Errorf("diskstore: %d memtables wait for a flush that fails: %w", waiting, ferr)
 		}
 		if stalled && cerr != nil {
-			return 0, fmt.Errorf("diskstore: %d level-0 segments wait for a compaction that fails: %w", l0, cerr)
+			return fmt.Errorf("diskstore: %d level-0 segments wait for a compaction that fails: %w", l0, cerr)
 		}
 		<-ch
 	}
 }
 
 // rotate freezes the active memtable, when it holds anything, behind a
-// new log file and memtable, and wakes the flusher. The caller holds
+// new log file and memtable, and wakes the flusher. It first waits for
+// the commits in flight, which go to the active memtable. The caller holds
 // writeMu.
 func (s *Store) rotate() (bool, error) {
+	s.settleLocked()
 	old := s.active
 	if old.empty() {
 		return false, nil
@@ -848,6 +1017,12 @@ func (s *Store) rotate() (bool, error) {
 	s.mu.Unlock()
 	ov.unref()
 	prev.Close()
+	ps := prev.Stats()
+	s.mu.Lock()
+	s.logStats.Commits += ps.Commits
+	s.logStats.Groups += ps.Groups
+	s.logStats.Syncs += ps.Syncs
+	s.mu.Unlock()
 	s.kick()
 	return true, nil
 }
@@ -1141,7 +1316,13 @@ func (s *Store) Compact(rev storage.Revision) error {
 	if rev <= minRev {
 		return nil
 	}
+	s.settleLocked()
 	if err := s.log.Append(record{Min: rev}); err != nil {
+		// The log's queue stops after a failed record: the next commit
+		// resumes it.
+		s.pubMu.Lock()
+		s.failed = true
+		s.pubMu.Unlock()
 		return fmt.Errorf("diskstore: write-ahead log: %w", err)
 	}
 	s.mu.Lock()
@@ -1254,6 +1435,9 @@ type Stats struct {
 	Segments      int
 	SegmentBytes  int64
 	LogFiles      int
+	// Log counts the commits written to the write-ahead log since Open,
+	// the groups they were written in and the log's fsyncs.
+	Log wal.Stats
 	// Levels has the segments and bytes of each level, level 0 first,
 	// down to the lowest level that holds a segment.
 	Levels []LevelStats
@@ -1274,7 +1458,11 @@ type LevelStats struct {
 func (s *Store) Stats() Stats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := Stats{Memtables: len(s.cur.mems), LogFiles: len(s.logSeqs)}
+	st := Stats{Memtables: len(s.cur.mems), LogFiles: len(s.logSeqs), Log: s.logStats}
+	ls := s.log.Stats()
+	st.Log.Commits += ls.Commits
+	st.Log.Groups += ls.Groups
+	st.Log.Syncs += ls.Syncs
 	for _, m := range s.cur.mems {
 		st.MemtableBytes += m.size.Load()
 	}
@@ -1322,6 +1510,9 @@ func (s *Store) Close() error {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
 	s.writeMu.Lock()
+	// The commits in flight are written by the log's Close; wait until
+	// they are published too.
+	s.settleLocked()
 	err := s.log.Close()
 	s.writeMu.Unlock()
 	s.cur.unref()

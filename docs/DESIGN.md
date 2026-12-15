@@ -133,6 +133,37 @@ key ranges, and stops at the first version at or before its revision.
 Scans merge the memtables, each level-0 segment and one iterator per
 lower level that walks its segments in order.
 
+Concurrent commits share fsyncs (#92). Under the store's commit lock a
+commit checks its conditions, numbers its revision, enqueues its record on
+the log (opened `Ordered`) and inserts its versions into the active
+memtable, where reads do not see them because they are past the head. It
+waits for the disk outside the lock, so the commits that arrive meanwhile
+are written by the next group with one fsync, and its revision is
+published only after every earlier one: whichever commit finds its
+predecessor published publishes the run of written commits after it and
+wakes them once. Conditions are judged after the newest numbered
+revision, in flight or not, since a commit numbered after another is
+applied after it and fails if it fails. When a group fails, the ordered log
+fails every commit queued behind it too; the next commit, `Compact`, a
+rotation or `Close` waits until nothing is in flight, resumes the log and
+replaces the active memtable with a copy without the failed revisions, so
+the next commit takes the failed group's first revision and nothing failed
+is ever read, replayed or handed to `Changes`. A rotation waits for the
+commits in flight first, so a frozen memtable holds only published
+revisions. `TestConcurrentCommitsWithFailures` has 16 writers, a quarter of
+them incrementing one counter with compare-and-set, commit into 16 KiB
+memtables while log writes and fsyncs fail at random, and checks that the
+store holds exactly the commits that succeeded, at revisions 1 to n, before
+and after a restart, and that the counter counts each successful increment
+once. `BenchmarkCommitParallel` (fsync on every commit, 4 vCPU, same
+disk): before, 94 to 105 us per commit from 4 to 256 writers, one fsync
+each; after, 42 us at 4 writers (0.41 fsyncs per commit), 15 us at 16
+(0.13), 7.6 us at 64 (0.048) and 6.1 us at 256 (0.033). One writer without
+fsync is unchanged (`BenchmarkCommit`, 2.0 us before, 2.1 us after). The
+authorization store still holds its own lock across a write, so
+relationship writes through it reach this path one at a time until it
+waits for the disk outside that lock too.
+
 A background compactor picks the level with the highest score: level 0's
 segment count over four (`L0Trigger`), or a lower level's bytes over its
 target. Level 0 is merged whole with the level-1 segments its key range
