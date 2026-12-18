@@ -1580,7 +1580,13 @@ file, the same `keys.File` `authz serve` keeps its consistency ring in:
   logouts alike. Bearer tokens are routed by each allowed tenant's issuer,
   and a token whose issuer fits the template for an unlisted tenant goes
   to that provider so it is refused as `access_token_tenant_not_allowed`
-  rather than as an unknown issuer.
+  rather than as an unknown issuer. A reload that drops a tenant also
+  ends its users' sessions (#274): forward-auth and the sessions page read
+  the tenant from the part of the subject before the first `/` and, when
+  it is no longer allowed, end the session as `tenant_not_allowed` and
+  answer as signed out. Nothing sweeps them in the background, so a
+  session nobody uses stays stored until it expires, and `/admin/explain`
+  answers as for no session without ending it.
 - Signed SAML metadata and its refresh (week 6, #88): a saml provider with
   `idp_metadata_signing_cert_file` (a PEM file of the certificates the
   operator trusts to sign the IdP's metadata, such as a federation's

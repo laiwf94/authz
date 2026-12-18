@@ -137,6 +137,35 @@ func TestValidTenant(t *testing.T) {
 	}
 }
 
+// TestTenantAllowed (#274): a subject belongs to an allowed tenant when
+// the part before its first '/' is on the allow-list. A single-tenant
+// provider has no allow-list and takes every subject.
+func TestTenantAllowed(t *testing.T) {
+	op := tenantOP(t)
+	p := op.tenantProvider(t, nil)
+	for subject, want := range map[string]bool{
+		tenantA + "/alice":          true,
+		tenantB + "/bob/with/slash": true,
+		tenantA + "/":               true,
+		tenantA:                     true,
+		"other/alice":               false,
+		"/alice":                    false,
+		"":                          false,
+		tenantA + "x/alice":         false,
+		"alice":                     false,
+	} {
+		if got := p.TenantAllowed(subject); got != want {
+			t.Errorf("TenantAllowed(%q) = %v, want %v", subject, got, want)
+		}
+	}
+	single := newOP(t).provider(t, nil)
+	for _, subject := range []string{"alice", "a/b", ""} {
+		if !single.TenantAllowed(subject) {
+			t.Errorf("single-tenant provider refused %q", subject)
+		}
+	}
+}
+
 // TestTenantDiscovery: a multi-tenant provider takes a discovery document
 // whose issuer is its template or its configured issuer, and nothing else;
 // a single-tenant provider still takes only its issuer.

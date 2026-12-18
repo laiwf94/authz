@@ -184,15 +184,16 @@ change on its own, within seconds. A tenant you add can sign in at
 once. A tenant you remove is refused at its next sign-in, refresh and
 bearer token.
 
-Sessions that the removed tenant's users already hold are not ended by the
-reload ([#274](https://github.com/laiwf94/authz/issues/274)). They last
-until they expire or until revalidation gets a refused refresh. To cut
-them off at once:
-
-1. List them with `GET /admin/sessions`. Their subjects start with
-   `<tenant>/`.
-2. End each one with
-   `POST /admin/sessions/revoke {"provider": "entra", "subject": "<tenant>/<sub>"}`.
+Sessions that the removed tenant's users already hold end with the
+reload ([#274](https://github.com/laiwf94/authz/issues/274)). The next
+request each one makes to forward-auth or the sessions page is answered as
+if the user were signed out (401 with the login redirect), and the session
+is ended and recorded as `session_ended` with the reason
+`tenant_not_allowed`, and counted in
+`wicket_sessions_ended_total{reason="tenant_not_allowed"}`.
+`POST /admin/explain` answers for such a session as for no session and
+leaves it in place. The tenant of a session is the part of its subject
+before the first `/`.
 
 ### Trying it locally
 

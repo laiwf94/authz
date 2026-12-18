@@ -551,8 +551,9 @@ link the roadmap issue they come from.
       Otherwise it is refused as `<token>_tenant_missing`,
       `<token>_tenant_not_allowed` or `<token>_wrong_issuer`.
     - Users are named `<tenant>/<sub>`.
-    - Removing a tenant on reload refuses its next sign-in, but its users'
-      existing sessions stay signed in until they expire
+    - Removing a tenant on reload refuses its next sign-in and signs its
+      users' existing sessions out at their next request, ending them as
+      `tenant_not_allowed`
       ([#274](https://github.com/laiwf94/authz/issues/274)).
   - Signed SAML metadata. `idp_metadata_signing_cert_file` makes a
     signature mandatory, and `idp_metadata_refresh` (1m to 168h) fetches

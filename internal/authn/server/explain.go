@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/policy"
+	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authz/check"
 	"github.com/laiwf94/authz/internal/authz/engine"
 	"github.com/laiwf94/authz/internal/platform/jose"
@@ -235,6 +236,10 @@ func checkTokenIdentity(id *policy.Identity) string {
 // a Bearer credential to verify ("" for none).
 func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q requester, accessToken string, nodes int) *explainResponse {
 	rt := s.rt.Load()
+	if q.session != "" && q.id != nil && tenantRemoved(rt, &session.Session{Identity: *q.id}) {
+		// Forward-auth ends such a session and answers as signed out.
+		q = requester{}
+	}
 	out := &explainResponse{Method: method, Session: q.session, Identity: q.id, Rules: []policy.Candidate{}}
 	a := rt.appFor(appID, orig.Host)
 	if a == nil {

@@ -459,6 +459,29 @@ func (s *Server) currentSession(r *http.Request, rt *runtime) (*session.Session,
 	return s.sessions.Lookup(string(secret))
 }
 
+// tenantRemoved says the session belongs to a tenant that a reload took
+// out of its provider's allow-list. Such a session is treated as signed
+// out, like one whose provider an app no longer lists.
+func tenantRemoved(rt *runtime, sess *session.Session) bool {
+	p := rt.providers[sess.Identity.Provider]
+	return p != nil && p.oidc != nil && !p.oidc.TenantAllowed(sess.Identity.Subject)
+}
+
+// liveSession is currentSession for a request that needs a user in good
+// standing: a session of a tenant no longer allowed is ended, audited as
+// tenant_not_allowed and counted, and the request has no session.
+func (s *Server) liveSession(r *http.Request, rt *runtime) (*session.Session, error) {
+	sess, err := s.currentSession(r, rt)
+	if err != nil || !tenantRemoved(rt, sess) {
+		return sess, err
+	}
+	s.endSession(&provider{id: sess.Identity.Provider}, session.Due{ID: sess.ID, Subject: sess.Identity.Subject},
+		reasonTenantNotAllowed, errTenantRemoved)
+	return nil, errTenantRemoved
+}
+
+var errTenantRemoved = errors.New("the session's tenant is no longer in the provider's allow-list")
+
 func (s *Server) handleSAMLMetadata(w http.ResponseWriter, r *http.Request) {
 	p := s.rt.Load().providers[r.PathValue("provider")]
 	if p == nil || p.saml == nil {

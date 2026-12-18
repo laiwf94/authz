@@ -186,7 +186,8 @@ func (g *mtGateway) reload(tenants ...string) {
 // the payroll app to one tenant, and the third tenant's user is refused
 // with id_token_tenant_not_allowed, logged and counted, until a reload
 // adds the tenant. A reload that drops a tenant refuses its next sign-in
-// with no restart, and SIGTERM stops both processes cleanly.
+// and signs out the sessions its users hold, with no restart, and SIGTERM
+// stops both processes cleanly.
 func TestGatewayMultiTenantEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	gencert := exec.Command(os.Args[0], "-test.run=^$")
@@ -290,6 +291,13 @@ func TestGatewayMultiTenantEndToEnd(t *testing.T) {
 		t.Fatalf("bob after his tenant was dropped: %d, cookie %q", code, cookie)
 	}
 	waitLog(t, g.logs, "reason", "id_token_tenant_not_allowed")
+	// The session bob already holds ends too, as signed out, and is audited.
+	if code, _ := g.auth("app.example.com", sessions["bob"]); code != http.StatusUnauthorized {
+		t.Fatalf("bob's session after his tenant was dropped: %d, want 401", code)
+	}
+	if l := waitLog(t, g.logs, "reason", "tenant_not_allowed"); l["provider"] != "entra" || l["sub"] != mtFabrikam+"/bob" {
+		t.Fatalf("session end log: %v", l)
+	}
 	if code, user := g.auth("app.example.com", sessions["alice"]); code != http.StatusOK || user != mtContoso+"/alice" {
 		t.Fatalf("alice after the reload: %d %q", code, user)
 	}

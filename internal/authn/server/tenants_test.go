@@ -1,6 +1,11 @@
 package server
 
 import (
+	"fmt"
+	"net/url"
+	"time"
+
+	"github.com/laiwf94/authz/internal/authn/policy"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,5 +68,101 @@ func TestBearerMultiTenant(t *testing.T) {
 				t.Fatalf("%s not counted", c.reason)
 			}
 		})
+	}
+}
+
+// TestSessionOfRemovedTenant (#274): a reload that drops a tenant from a
+// multi-tenant provider's allow-list signs that tenant's users out at once.
+// Their next forward-auth request is unauthenticated, the session ends as
+// tenant_not_allowed in the audit log and the ended counter, and the
+// sessions page and /admin/explain no longer know it. The users of the
+// tenants that stay keep their sessions.
+func TestSessionOfRemovedTenant(t *testing.T) {
+	const kept, dropped = "contoso", "fabrikam"
+	h := newHarness(t, harnessOpts{allow: `{"any_user":true}`, adminToken: strings.Repeat("t", 32), cfgMutate: func(cfg map[string]any) {
+		p := cfg["providers"].([]any)[0].(map[string]any)
+		p["issuer_template"] = p["issuer"].(string) + "/tenants/" + oidc.TenantPlaceholder
+		p["tenants"] = []string{kept, dropped}
+	}})
+	signedIn := func(subject string) *browser {
+		secret, _, err := h.sessions.Create(policy.Identity{Provider: "corp", Subject: subject}, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := h.browser()
+		u, _ := url.Parse(h.public)
+		b.jar.SetCookies(u, []*http.Cookie{{Name: sessionCookieName(h.srv.rt.Load()),
+			Value: h.srv.keys.Seal(purposeSession, []byte(secret)), Path: "/", Secure: true}})
+		return b
+	}
+	stay, leave := signedIn(kept+"/alice"), signedIn(dropped+"/bob")
+	for name, b := range map[string]*browser{"kept": stay, "dropped": leave} {
+		if code := b.auth("/", nil).StatusCode; code != http.StatusOK {
+			t.Fatalf("%s tenant before the reload: %d", name, code)
+		}
+	}
+
+	reconfigure(t, h, func(cfg map[string]any) {
+		cfg["providers"].([]any)[0].(map[string]any)["tenants"] = []string{kept}
+	})
+
+	resp := leave.auth("/", nil)
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get(HeaderRedirect) == "" {
+		t.Fatalf("session of the dropped tenant: %d, redirect %q", resp.StatusCode, resp.Header.Get(HeaderRedirect))
+	}
+	if code := stay.auth("/", nil).StatusCode; code != http.StatusOK {
+		t.Fatalf("session of the tenant that stays: %d", code)
+	}
+	h.expectAudit("session_ended", oidc.ReasonTenantNotAllowed)
+	if m := allMetrics(h); !strings.Contains(m, `wicket_sessions_ended_total{reason="tenant_not_allowed"} 1`) {
+		t.Fatalf("session end not counted:\n%s", m)
+	}
+	// The session is gone, not only refused: it was ended once, and the
+	// next request finds nothing to end.
+	leave.auth("/", nil)
+	if m := allMetrics(h); !strings.Contains(m, `wicket_sessions_ended_total{reason="tenant_not_allowed"} 1`) {
+		t.Fatalf("session ended twice:\n%s", m)
+	}
+	if resp, _ := leave.get(h.public + "/sessions"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sessions page of the dropped tenant: %d", resp.StatusCode)
+	}
+	if resp, _ := stay.get(h.public + "/sessions"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("sessions page of the tenant that stays: %d", resp.StatusCode)
+	}
+}
+
+// TestExplainSessionOfRemovedTenant (#274): /admin/explain answers for a
+// session of a dropped tenant as it would for no session, and leaves the
+// session alone, as an explanation changes nothing.
+func TestExplainSessionOfRemovedTenant(t *testing.T) {
+	const kept, dropped = "contoso", "fabrikam"
+	h := newHarness(t, harnessOpts{allow: `{"any_user":true}`, adminToken: strings.Repeat("t", 32), cfgMutate: func(cfg map[string]any) {
+		p := cfg["providers"].([]any)[0].(map[string]any)
+		p["issuer_template"] = p["issuer"].(string) + "/tenants/" + oidc.TenantPlaceholder
+		p["tenants"] = []string{kept, dropped}
+	}})
+	_, sess, err := h.sessions.Create(policy.Identity{Provider: "corp", Subject: dropped + "/bob"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	explain := func() map[string]any {
+		body := fmt.Sprintf(`{"url":"https://%s/","session":%q}`, h.host, sess.ID)
+		resp, out := h.adminDo("POST", "/admin/explain", strings.Repeat("t", 32), body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("explain: %d %v", resp.StatusCode, out)
+		}
+		return out
+	}
+	if out := explain(); out["decision"] != "allowed" {
+		t.Fatalf("before the reload: %v", out)
+	}
+	reconfigure(t, h, func(cfg map[string]any) {
+		cfg["providers"].([]any)[0].(map[string]any)["tenants"] = []string{kept}
+	})
+	if out := explain(); out["decision"] != "unauthenticated" {
+		t.Fatalf("after the reload: %v", out)
+	}
+	if _, ok := h.sessions.Get(sess.ID); !ok {
+		t.Fatal("explain ended the session")
 	}
 }

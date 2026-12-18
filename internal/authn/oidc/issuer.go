@@ -165,6 +165,18 @@ func checkTenants(cfg *Config) error {
 // MultiTenant says the provider has an issuer template.
 func (p *Provider) MultiTenant() bool { return p.cfg.IssuerTemplate != "" }
 
+// TenantAllowed says a session's subject belongs to a tenant the provider
+// still accepts. The subject of a multi-tenant provider's user is
+// "<tenant>/<sub>", and a tenant never contains '/'. A single-tenant
+// provider has no allow-list, so every subject is allowed.
+func (p *Provider) TenantAllowed(subject string) bool {
+	if !p.MultiTenant() {
+		return true
+	}
+	tenant, _, _ := strings.Cut(subject, "/")
+	return p.cfg.tenants[tenant]
+}
+
 // Issuers are every issuer whose tokens the provider accepts: the
 // configured issuer, or for a multi-tenant provider the issuer of each
 // allowed tenant, in the order of the allow-list.

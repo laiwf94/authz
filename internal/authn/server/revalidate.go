@@ -40,6 +40,7 @@ const (
 	reasonRefreshFailed     = oidc.ReasonRefreshFailed
 	reasonNoRefreshToken    = "no_refresh_token"
 	reasonRefreshUnreadable = "refresh_token_unreadable"
+	reasonTenantNotAllowed  = oidc.ReasonTenantNotAllowed
 )
 
 // revalidation is a provider's revalidate setting; the zero value is off.

@@ -172,7 +172,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	}
 	_, ssp := trace.Start(r.Context(), "authn.session")
 	sessStart := time.Now()
-	sess, err := s.currentSession(r, rt)
+	sess, err := s.liveSession(r, rt)
 	s.stages.session.Since(sessStart, false)
 	if ssp != nil {
 		ssp.SetBool("authn.signed_in", err == nil)
