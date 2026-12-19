@@ -3537,6 +3537,83 @@ session cookie, its seal purposes and its session store.
 through real TLS listeners and the fake identity provider, with two
 tenants, an organization and the default tenant over one tenant registry.
 
+## Event stream (internal/platform/events)
+
+Week 9 (#99) gives the platform one delivery system for events: audit
+records, relationship changes, sign-ins and approvals go out through it
+to webhooks and SIEM sinks instead of each track pushing its own. Its
+first part is the subscription model and a durable, ordered queue per
+subscription, kept in the same `storage.MVCC` as every other track's
+state, in its own key space (`storage.SpaceEvents`, 0x03).
+
+An `Event` has an ID (assigned as `evt_` and 26 random base32 characters
+when the producer gives none, so a consumer can tell a repeat), a track
+(platform, authz, authn or agents), an optional tenant and organization, a
+dotted lowercase type such as `relationship.written`, a UTC time, an
+optional subject and a JSON object of data (at most 64 KiB). A
+`Subscription` selects events by tracks, tenants (`acme` for a tenant and
+its organizations, `acme/sales` for one organization), types (exact, a
+prefix of whole parts such as `approval.*`, or `*`) and a CEL filter over
+`id`, `track`, `tenant`, `org`, `type`, `subject`, `time` and `data`, and
+names the endpoint events go to. An empty selector matches everything; an
+event of the whole platform (no tenant) matches only subscriptions that
+list no tenants. `Compile` checks a subscription once and turns it into a
+`Matcher`: tracks as a bit set, tenants and exact types as sets, prefixes
+as a short list, and the filter as a prepared program with a cost limit
+of 10,000 units. A filter that cannot be evaluated (a missing data field,
+a wrong type, the cost limit) does not match and is counted; it never
+fails the publish. The filter variables, the decoded data included, are
+built once per event however many subscriptions read them.
+
+`Bus.Publish` routes a list of events through every matcher and appends
+each to the queue of every subscription it matches, all in one commit:
+
+| Key (after `SpaceEvents`) | Value |
+| --- | --- |
+| `v` | the subscription set's version, bumped by every create, update and delete |
+| `s` id | the subscription as JSON |
+| `n` id | the next sequence number and the dropped count, 8 bytes each |
+| `a` id | the newest acknowledged sequence number, 8 bytes |
+| `q` id seq | the queued event as compact JSON |
+
+The commit is conditioned on the version key and on the `n` record of
+every queue it appends to, and runs again on a conflict, so any number of
+`Bus` values over one store (two replicas, an old leader and a new one)
+keep each queue gapless and in commit order, and a publish never routes
+by a subscription set that another writer has changed under it. Each bus
+caches the compiled set and compiles again only when the version moves,
+and then only the subscriptions whose stored bytes changed. A consumer
+reads a queue in order with `Peek` and acknowledges with `Ack`, which
+moves the `a` record on (conditioned on it, so two consumers cannot lose
+a position) and deletes the entries, at most 1,000 per commit; until an
+event is acknowledged a restart or another consumer reads it again, which
+is what makes delivery at least once. `Wait` blocks on the store's own
+`Wait` until a queue grows.
+
+A queue holds at most `max_pending` events (10,000 unless set, at most
+1,000,000). An event that matches a full queue is not queued for that
+subscription and its dropped count goes up, so a stalled receiver cannot
+grow the store without bound or hold up the producers; the count is what
+the lag alerts of this week watch. Deleting a subscription removes its
+`s`, `n` and `a` records in one commit, so it stops matching at once, then
+its queue in commits of 1,000 keys conditioned on the subscription still
+being absent; `Open` and `Create` of the same ID finish a removal that a
+crash interrupted, visiting one key per leftover ID rather than every
+entry. Records that do not decode strictly or do not match their key fail
+`Open`, `Peek` and `Publish` with `ErrCorrupt` rather than being skipped.
+The bus never compacts the store; its owner does.
+
+On a 4-vCPU container, routing one event through 100 subscriptions (5 of
+them matching, each through a filter) costs 7.4 us (`BenchmarkRoute`), and
+publishing it into a `memstore`, counters read and commit included, 32 us
+(`BenchmarkPublish`). Tests run every operation on a `memstore` and a
+`diskstore` across a restart, race publishers and consumers on two buses
+over one store, race publishes against another bus creating and deleting
+the subscription, and damage every kind of record. `FuzzEvent`, in the
+short fuzz gate, checks that any stored event that decodes encodes back to
+the same bytes, and that a match agrees with every selector and the
+filter.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

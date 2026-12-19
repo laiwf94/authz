@@ -16,6 +16,9 @@ const (
 	// SpaceTenants holds the tenant and organization registry
 	// (internal/platform/tenant).
 	SpaceTenants Space = 0x02
+	// SpaceEvents holds event subscriptions and their delivery queues
+	// (internal/platform/events).
+	SpaceEvents Space = 0x03
 
 	// SpaceRelationships holds authz relationships.
 	SpaceRelationships Space = 0x10
@@ -38,6 +41,7 @@ const (
 var spaceNames = map[Space]string{
 	SpaceMeta:          "meta",
 	SpaceTenants:       "tenants",
+	SpaceEvents:        "events",
 	SpaceRelationships: "relationships",
 	SpaceSchemas:       "schemas",
 	SpaceSessions:      "sessions",
