@@ -3480,6 +3480,63 @@ that the cookie is the scope's. On a 4-vCPU container resolving by host
 costs 0.40 us, by path 0.54 us and the default 0.32 us, the registry
 check on a `memstore` included (`BenchmarkResolve`).
 
+### Serving the sign-on gateway per tenant
+
+`server.Options.Tenancy` puts a `tenant.Resolver` in front of the
+gateway's public handler (#91); the admin API is not resolved. Each
+request is served at a *site*: the resolved scope's public URL, its
+session cookie, its seal purposes and its session store.
+
+- **Addresses.** Login links, the forward-auth `X-Auth-Redirect`, the
+  sign-out and sessions forms and their redirects, the OpenID Connect
+  `redirect_uri` (in the browser's request, the pushed request and the
+  code exchange: `oidc.AuthOptions.RedirectURL` and `ExchangeAt`) and the
+  `iss` of upstream tokens are the scope's public URL, such as
+  `https://login.example.com/t/acme`. Each tenant's callback
+  (`<public URL>/callback/<provider>`) must be registered at the
+  provider. The upstream token cache is keyed by issuer as well. The
+  sign-out and sessions forms accept an `Origin` of the scope's own
+  origin only.
+- **Cookies.** The resolver is built with cookie name `wicket`
+  (`server.TenantCookieBase`) and the server adds the prefix:
+  `__Host-wicket` for the default tenant, as before,
+  `__Host-wicket.acme` for tenant acme and `__Host-wicket.acme.eng` for its
+  organization eng. A scope served under `cookie_domain` gets a
+  `__Secure-` cookie for that domain; one served at a host outside it (a
+  tenant's own domain) gets a host-only `__Host-` cookie.
+- **Seal purposes.** Every purpose (session cookie, login state, sign-out
+  and sessions form tokens, sealed refresh tokens) of a scope other than
+  the default tenant ends in `@` and a 128-bit digest of the scope, which
+  keeps it within the keyring's 64 bytes for any IDs. A cookie copied to
+  another scope's name, a login started at one tenant and finished at
+  another's callback (`state_cookie_invalid`), or a form token posted to
+  another scope does not open. The default tenant keeps the plain
+  purposes, so its existing cookies and sessions keep working.
+- **Sessions.** `Options.Sessions` is the default tenant's store. Every
+  other scope's store is opened by `Tenancy.Sessions` on its first
+  request (concurrent first requests share one open; a failed open
+  answers 503 `tenant_unavailable` and the next request tries again),
+  kept by the server and closed by `Server.Close`. Forward-auth, the
+  sessions page, sign-out, back-channel and SAML logout read and end the
+  site's own sessions only. Sweeps, reloaded timeouts, revalidation and
+  the `wicket_sessions` gauge cover every open store; revalidation opens
+  each store's refresh tokens with that store's purpose.
+- **Refusals and audit.** A request whose scope does not resolve gets the
+  resolver's refusal as a JSON error and counts in
+  `wicket_tenant_refusals_total{reason}`; `/healthz` answers at any
+  address. Audit records and their log lines of a scope other than the
+  default tenant carry `tenant` (`tenant` or `tenant/org`).
+- **SAML.** A SAML service provider's entity ID, ACS and SLO addresses
+  are the configuration's `public_url`, so SAML logins are served at the
+  default tenant's address only; one started or answered at another
+  scope's address is refused with `saml_not_served_for_tenant`.
+  Per-tenant SAML comes with per-tenant providers.
+
+`TestTenancyLogin`, `TestTenancyIsolation`, `TestTenancySessionsPage`,
+`TestTenancyRefusals` and `TestTenancyRevalidationAndSweep` run these
+through real TLS listeners and the fake identity provider, with two
+tenants, an organization and the default tenant over one tenant registry.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

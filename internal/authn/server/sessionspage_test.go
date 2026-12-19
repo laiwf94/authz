@@ -111,7 +111,8 @@ func (b *browser) sessionsPage() (string, map[string]url.Values, string) {
 
 func (b *browser) currentID() string {
 	b.h.t.Helper()
-	sess, err := b.h.srv.currentSession(b.cookieRequest(), b.h.srv.rt.Load())
+	here := b.h.srv.defaultSite(b.h.srv.rt.Load())
+	sess, err := b.h.srv.currentSession(b.cookieRequest(), &here)
 	if err != nil {
 		b.h.t.Fatalf("no current session: %v", err)
 	}

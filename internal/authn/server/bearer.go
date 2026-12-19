@@ -322,7 +322,7 @@ func decidedBearer(a *app, m *policy.Match, d policy.Decision, dpop bool) bearer
 
 // forwardBearer is forwardAuth for a request with a Bearer or DPoP
 // credential on an app that accepts tokens.
-func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, c accessCred, rq proofRequest) {
+func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, a *app, m *policy.Match, c accessCred, rq proofRequest) {
 	ctx := r.Context()
 	res := s.verifyBearer(ctx, a, c, rq)
 	raw := c.token
@@ -347,7 +347,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		s.allowBearer(w, r, rt, a, raw, res.token)
+		s.allowBearer(w, r, rt, here, a, raw, res.token)
 		return
 	}
 	if res.token == nil {
@@ -385,7 +385,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 	d := s.decide(ctx, a, m, tokenRequester(at), -1)
 	if d.Allowed {
 		s.decision(r.Context(), "allowed")
-		s.allowBearer(w, r, rt, a, raw, at)
+		s.allowBearer(w, r, rt, here, a, raw, at)
 		return
 	}
 	ans := decidedBearer(a, m, d, res.dpop)
@@ -428,8 +428,8 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 // allowBearer answers 200 for a token caller: the identity headers a
 // session's user gets, and an upstream token naming the client and its
 // scopes instead of a session.
-func (s *Server) allowBearer(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, raw string, at *oidc.AccessToken) {
-	tok, err := s.bearerUpstreamToken(rt, raw, at, a.id)
+func (s *Server) allowBearer(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, a *app, raw string, at *oidc.AccessToken) {
+	tok, err := s.bearerUpstreamToken(rt, here.public, raw, at, a.id)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "signing upstream token", "request_id", requestIDFrom(r.Context()), "error", err.Error())
 		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
@@ -441,10 +441,10 @@ func (s *Server) allowBearer(w http.ResponseWriter, r *http.Request, rt *runtime
 // bearerUpstreamToken is upstreamToken for a token caller. It lives no
 // longer than the access token, and is reused while that token is
 // presented, keyed by the token's hash: a token is never kept.
-func (s *Server) bearerUpstreamToken(rt *runtime, raw string, at *oidc.AccessToken, appID string) (string, error) {
+func (s *Server) bearerUpstreamToken(rt *runtime, issuer, raw string, at *oidc.AccessToken, appID string) (string, error) {
 	sum := sha256.Sum256([]byte(raw))
 	id := &at.Identity
-	return s.cachedUpstream(rt, "at\x00"+hex.EncodeToString(sum[:])+"\x00"+appID, at.Expiry, upstreamClaims{
+	return s.cachedUpstream(rt, issuer, "at\x00"+hex.EncodeToString(sum[:])+"\x00"+appID, at.Expiry, upstreamClaims{
 		Audience: appID, Subject: id.Subject, Email: id.Email, Name: id.Name, Groups: id.Groups,
 		Provider: id.Provider, ClientID: id.ClientID, Scope: strings.Join(id.Scopes, " ")})
 }

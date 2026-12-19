@@ -190,6 +190,14 @@ func NewResolver(o ResolverOptions) (*Resolver, error) {
 	return rv, nil
 }
 
+// Default returns the tenant of a request nothing else names, and false
+// when the resolver has none.
+func (rv *Resolver) Default() (Scope, bool) { return rv.def, rv.hasDefault }
+
+// CookieName returns the default tenant's cookie name, ResolverOptions'
+// CookieName.
+func (rv *Resolver) CookieName() string { return rv.cookie }
+
 // ParseScope reads "tenant" or "tenant/org".
 func ParseScope(s string) (Scope, error) {
 	t, o, _ := strings.Cut(s, "/")

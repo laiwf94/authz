@@ -80,7 +80,7 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 		s.logoutTokenRejected(w, r, pid, reason, errors.New("the logout token was already used"))
 		return
 	}
-	ended, err := s.sessions.EndProviderSessions(pid, lt.Subject, lt.SessionID)
+	ended, err := s.site(r, rt).sessions.EndProviderSessions(pid, lt.Subject, lt.SessionID)
 	if err != nil {
 		// As with an administrator's revocation, the sessions stopped
 		// working at once; only their record may not survive a restart. A

@@ -85,7 +85,7 @@ func sessionCookieName(rt *runtime) string {
 	return "__Secure-wicket"
 }
 
-func (s *Server) setLoginCookie(w http.ResponseWriter, r *http.Request, st *loginState, sameSite http.SameSite) {
+func (s *Server) setLoginCookie(w http.ResponseWriter, r *http.Request, here *site, st *loginState, sameSite http.SameSite) {
 	var pending []string
 	for _, c := range r.Cookies() {
 		if strings.HasPrefix(c.Name, loginCookiePrefix) {
@@ -98,7 +98,7 @@ func (s *Server) setLoginCookie(w http.ResponseWriter, r *http.Request, st *logi
 		}
 	}
 	b, _ := json.Marshal(st)
-	http.SetCookie(w, &http.Cookie{Name: loginCookieName(st.State), Value: s.keys.Seal(purposeLogin, b), Path: "/",
+	http.SetCookie(w, &http.Cookie{Name: loginCookieName(st.State), Value: s.keys.Seal(here.purpose(purposeLogin), b), Path: "/",
 		MaxAge: int(loginTTL.Seconds()), Secure: true, HttpOnly: true, SameSite: sameSite})
 }
 
@@ -108,8 +108,9 @@ func clearCookie(w http.ResponseWriter, name, domain string, sameSite http.SameS
 }
 
 // takeLoginState opens the login cookie for state, checks that it matches,
-// and marks the state used so it can complete only one login.
-func (s *Server) takeLoginState(w http.ResponseWriter, r *http.Request, kind, providerID, state string, sameSite http.SameSite) (*loginState, string) {
+// and marks the state used so it can complete only one login. A login
+// started at another tenant's site does not open here.
+func (s *Server) takeLoginState(w http.ResponseWriter, r *http.Request, here *site, kind, providerID, state string, sameSite http.SameSite) (*loginState, string) {
 	if state == "" || len(state) > 128 {
 		return nil, "state_missing"
 	}
@@ -119,7 +120,7 @@ func (s *Server) takeLoginState(w http.ResponseWriter, r *http.Request, kind, pr
 		return nil, "state_cookie_missing"
 	}
 	clearCookie(w, name, "", sameSite)
-	b, err := s.keys.Open(purposeLogin, c.Value)
+	b, err := s.keys.Open(here.purpose(purposeLogin), c.Value)
 	if err != nil {
 		return nil, "state_cookie_invalid"
 	}
@@ -148,6 +149,7 @@ func (s *Server) takeLoginState(w http.ResponseWriter, r *http.Request, kind, pr
 // requirement the provider is asked for, and the answer must meet.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	q := r.URL.Query()
 	a := rt.apps[q.Get("app")]
 	if a == nil {
@@ -169,7 +171,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var su *policy.StepUp
 	if stepRule != "" {
 		if su = a.policy.StepUpRule(stepRule); su == nil {
-			s.errorPage(w, r, http.StatusBadRequest, "Sign-in link out of date", "This sign-in link asks for a check the application no longer makes. Open the page again.", loginURL(rt, a.id, rd, ""))
+			s.errorPage(w, r, http.StatusBadRequest, "Sign-in link out of date", "This sign-in link asks for a check the application no longer makes. Open the page again.", loginURL(here.public, a.id, rd, ""))
 			return
 		}
 	}
@@ -180,13 +182,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if pid == "" {
 		links := make([]providerLink, 0, len(a.providers))
 		for _, id := range a.providers {
-			links = append(links, providerLink{Name: rt.providers[id].display, URL: stepUpLoginURL(rt, a.id, rd, id, stepRule)})
+			links = append(links, providerLink{Name: rt.providers[id].display, URL: stepUpLoginURL(here.public, a.id, rd, id, stepRule)})
 		}
 		renderPage(w, http.StatusOK, "choose", map[string]any{"Title": "Sign in", "Providers": links})
 		return
 	}
 	if !contains(a.providers, pid) {
-		s.errorPage(w, r, http.StatusBadRequest, "Sign-in option not available", "This application does not accept that identity provider.", loginURL(rt, a.id, rd, ""))
+		s.errorPage(w, r, http.StatusBadRequest, "Sign-in option not available", "This application does not accept that identity provider.", loginURL(here.public, a.id, rd, ""))
 		return
 	}
 	p := rt.providers[pid]
@@ -204,6 +206,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if su != nil {
 			o = oidc.AuthOptions{MaxAge: su.MaxAgeSeconds(), ACRValues: su.ACRValues}
 		}
+		o.RedirectURL = here.callbackURL(rt, p.id)
 		var ar *oidc.AuthRequest
 		if ar, err = p.oidc.AuthorizationRequest(r.Context(), st.State, st.Nonce, st.Verifier, o); err == nil {
 			target = ar.URL
@@ -215,6 +218,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case config.ProviderSAML:
+		if here.tenanted(rt) {
+			// The service provider's entity ID, ACS and SLO addresses are
+			// the configuration's public URL; per-tenant SAML comes with
+			// per-tenant providers.
+			err = errSAMLTenant
+			break
+		}
 		// The IdP answers with a cross-site POST, which carries only
 		// SameSite=None cookies. The cookie is still Secure, HttpOnly,
 		// sealed and single-use.
@@ -231,16 +241,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, p.id, a.id, reasonOf(err), err)
 		return
 	}
-	s.setLoginCookie(w, r, st, sameSite)
+	s.setLoginCookie(w, r, &here, st, sameSite)
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-func loginURL(rt *runtime, appID, rd, providerID string) string {
-	return stepUpLoginURL(rt, appID, rd, providerID, "")
+// errSAMLTenant is a SAML login at a tenant's own address.
+var errSAMLTenant = errors.New("SAML providers are served at the configuration's public_url only")
+
+// reasonSAMLTenant is errSAMLTenant's audited reason.
+const reasonSAMLTenant = "saml_not_served_for_tenant"
+
+// loginURL is the login address under base, a site's public URL.
+func loginURL(base, appID, rd, providerID string) string {
+	return stepUpLoginURL(base, appID, rd, providerID, "")
 }
 
 // stepUpLoginURL is loginURL for a login that steps up for a path rule.
-func stepUpLoginURL(rt *runtime, appID, rd, providerID, rule string) string {
+func stepUpLoginURL(base, appID, rd, providerID, rule string) string {
 	q := url.Values{"app": {appID}}
 	if rd != "" {
 		q.Set("rd", rd)
@@ -251,7 +268,7 @@ func stepUpLoginURL(rt *runtime, appID, rd, providerID, rule string) string {
 	if rule != "" {
 		q.Set("step_up", rule)
 	}
-	return rt.cfg.PublicURL + "/login?" + q.Encode()
+	return base + "/login?" + q.Encode()
 }
 
 func contains(list []string, v string) bool {
@@ -277,6 +294,8 @@ func reasonOf(err error) string {
 		return "session_store_unavailable"
 	case errors.Is(err, session.ErrExpired):
 		return "idp_session_ended"
+	case errors.Is(err, errSAMLTenant):
+		return reasonSAMLTenant
 	}
 	return "internal_error"
 }
@@ -300,7 +319,8 @@ func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, rt *runtime
 	s.m.Counter("wicket_logins_total", `result="failure",reason="`+reason+`"`, "Completed logins by result.").Inc()
 	retry := ""
 	if a := rt.apps[appID]; a != nil {
-		retry = loginURL(rt, a.id, a.defaultURL, "")
+		here := s.site(r, rt)
+		retry = loginURL(here.public, a.id, a.defaultURL, "")
 	}
 	status := http.StatusBadRequest
 	switch reason {
@@ -321,9 +341,10 @@ func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, rt *runtime
 // GET /callback/{provider}?code=...&state=...
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	pid := r.PathValue("provider")
 	q := r.URL.Query()
-	st, reason := s.takeLoginState(w, r, config.ProviderOIDC, pid, q.Get("state"), http.SameSiteLaxMode)
+	st, reason := s.takeLoginState(w, r, &here, config.ProviderOIDC, pid, q.Get("state"), http.SameSiteLaxMode)
 	if st == nil {
 		s.loginFailed(w, r, rt, pid, "", reason, nil)
 		return
@@ -339,19 +360,24 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), callbackTimeout)
 	defer cancel()
-	res, err := p.oidc.Exchange(ctx, q.Get("code"), st.Verifier, st.Nonce)
+	res, err := p.oidc.ExchangeAt(ctx, q.Get("code"), st.Verifier, st.Nonce, here.callbackURL(rt, pid))
 	if err != nil {
 		s.loginFailed(w, r, rt, pid, st.App, reasonOf(err), err)
 		return
 	}
-	s.finishLogin(w, r, rt, st, res.Identity, session.Extra{Refresh: res.RefreshToken, SID: res.SessionID,
+	s.finishLogin(w, r, rt, &here, st, res.Identity, session.Extra{Refresh: res.RefreshToken, SID: res.SessionID,
 		AuthTime: res.AuthTime, ACR: res.ACR}, http.StatusFound)
 }
 
 // handleACS finishes a SAML login: POST /saml/{provider}/acs.
 func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	pid := r.PathValue("provider")
+	if here.tenanted(rt) {
+		s.loginFailed(w, r, rt, pid, "", reasonSAMLTenant, errSAMLTenant)
+		return
+	}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		s.loginFailed(w, r, rt, pid, "", "malformed_response", errors.New("ACS needs a form POST"))
 		return
@@ -361,7 +387,7 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, pid, "", "malformed_response", err)
 		return
 	}
-	st, reason := s.takeLoginState(w, r, config.ProviderSAML, pid, r.PostForm.Get("RelayState"), http.SameSiteNoneMode)
+	st, reason := s.takeLoginState(w, r, &here, config.ProviderSAML, pid, r.PostForm.Get("RelayState"), http.SameSiteNoneMode)
 	if st == nil {
 		s.loginFailed(w, r, rt, pid, "", reason, nil)
 		return
@@ -379,7 +405,7 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 	// 303 turns the IdP's POST into a GET of the return URL.
 	// The SessionIndex is kept and indexed like an OpenID Connect sid, so a
 	// LogoutRequest naming it ends this session.
-	s.finishLogin(w, r, rt, st, res.Identity, session.Extra{NotAfter: res.SessionNotOnOrAfter, SID: res.SessionIndex,
+	s.finishLogin(w, r, rt, &here, st, res.Identity, session.Extra{NotAfter: res.SessionNotOnOrAfter, SID: res.SessionIndex,
 		AuthTime: res.AuthnInstant, ACR: res.AuthnContextClassRef}, http.StatusSeeOther)
 }
 
@@ -394,7 +420,7 @@ const reasonStepUpNotMet = "step_up_not_satisfied"
 // A refresh token (extra.Refresh, in the clear) is kept, sealed, only for a
 // provider that revalidates. A step-up login must first satisfy what it
 // asked for, by the same test forward-auth applies.
-func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, rt *runtime, st *loginState, id policy.Identity, extra session.Extra, status int) {
+func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, st *loginState, id policy.Identity, extra session.Extra, status int) {
 	if su := st.stepUp(); su != nil {
 		if ok, why := su.Satisfied(policy.Auth{Time: extra.AuthTime, ACR: extra.ACR}, s.now()); !ok {
 			s.loginFailed(w, r, rt, st.Provider, st.App, reasonStepUpNotMet,
@@ -405,15 +431,15 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, rt *runtime
 		extra.StepUp = st.StepUp
 	}
 	refresh := extra.Refresh
-	if old, _ := s.currentSession(r, rt); old != nil {
-		if _, err := s.sessions.Revoke(old.ID); err != nil {
+	if old, _ := s.currentSession(r, here); old != nil {
+		if _, err := here.sessions.Revoke(old.ID); err != nil {
 			s.log.ErrorContext(r.Context(), "revoking the previous session", "request_id", requestIDFrom(r.Context()), "error", err.Error())
 		}
 	}
 	sealed := ""
 	if p := rt.providers[id.Provider]; p != nil && p.reval.enabled() {
 		if refresh != "" {
-			sealed = s.sealRefresh(id.Provider, id.Subject, refresh)
+			sealed = s.sealRefresh(here.tag, id.Provider, id.Subject, refresh)
 		} else {
 			s.log.WarnContext(r.Context(), "the provider issued no usable refresh token; the session can't be revalidated and follows on_failure",
 				"request_id", requestIDFrom(r.Context()), "provider", id.Provider)
@@ -421,13 +447,13 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, rt *runtime
 	}
 	extra.Refresh = sealed
 	extra.Device, extra.IP = s.deviceOf(r)
-	secret, sess, err := s.sessions.CreateWith(id, extra)
+	secret, sess, err := here.sessions.CreateWith(id, extra)
 	if err != nil {
 		s.loginFailed(w, r, rt, st.Provider, st.App, reasonOf(err), err)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName(rt), Value: s.keys.Seal(purposeSession, []byte(secret)),
-		Path: "/", Domain: rt.cfg.CookieDomain, Expires: sess.ExpiresAt, Secure: true, HttpOnly: true,
+	http.SetCookie(w, &http.Cookie{Name: here.cookie, Value: s.keys.Seal(here.purpose(purposeSession), []byte(secret)),
+		Path: "/", Domain: here.domain, Expires: sess.ExpiresAt, Secure: true, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode})
 	ip := clientIP(r, s.opts.TrustedProxies)
 	s.audit(r.Context(), audit.Envelope{Actor: id.Subject, Subject: "app:" + st.App, Action: "login", Decision: audit.Allow},
@@ -446,17 +472,18 @@ func authTimeText(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// currentSession returns the session named by the request's cookie, or nil.
-func (s *Server) currentSession(r *http.Request, rt *runtime) (*session.Session, error) {
-	c, err := r.Cookie(sessionCookieName(rt))
+// currentSession returns the session named by the request's cookie for
+// the site, or nil.
+func (s *Server) currentSession(r *http.Request, here *site) (*session.Session, error) {
+	c, err := r.Cookie(here.cookie)
 	if err != nil {
 		return nil, err
 	}
-	secret, err := s.keys.Open(purposeSession, c.Value)
+	secret, err := s.keys.Open(here.purpose(purposeSession), c.Value)
 	if err != nil {
 		return nil, err
 	}
-	return s.sessions.Lookup(string(secret))
+	return here.sessions.Lookup(string(secret))
 }
 
 // tenantRemoved says the session belongs to a tenant that a reload took
@@ -470,12 +497,12 @@ func tenantRemoved(rt *runtime, sess *session.Session) bool {
 // liveSession is currentSession for a request that needs a user in good
 // standing: a session of a tenant no longer allowed is ended, audited as
 // tenant_not_allowed and counted, and the request has no session.
-func (s *Server) liveSession(r *http.Request, rt *runtime) (*session.Session, error) {
-	sess, err := s.currentSession(r, rt)
+func (s *Server) liveSession(r *http.Request, rt *runtime, here *site) (*session.Session, error) {
+	sess, err := s.currentSession(r, here)
 	if err != nil || !tenantRemoved(rt, sess) {
 		return sess, err
 	}
-	s.endSession(&provider{id: sess.Identity.Provider}, session.Due{ID: sess.ID, Subject: sess.Identity.Subject},
+	s.endSession(r.Context(), here.sessions, &provider{id: sess.Identity.Provider}, session.Due{ID: sess.ID, Subject: sess.Identity.Subject},
 		reasonTenantNotAllowed, errTenantRemoved)
 	return nil, errTenantRemoved
 }

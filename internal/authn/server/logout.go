@@ -16,14 +16,15 @@ import (
 // another site can't sign anyone out.
 func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
-	sess, err := s.currentSession(r, rt)
+	here := s.site(r, rt)
+	sess, err := s.currentSession(r, &here)
 	if err != nil {
 		renderPage(w, http.StatusOK, "loggedout", map[string]any{"Title": "Signed out"})
 		return
 	}
 	rd, _ := rt.redirects.Validate(r.URL.Query().Get("rd"))
 	renderPage(w, http.StatusOK, "logout", map[string]any{"Title": "Sign out", "User": displayUser(sess),
-		"LogoutURL": rt.cfg.PublicURL + "/logout", "CSRF": s.keys.Seal(purposeLogout, []byte(sess.ID)), "Return": rd})
+		"LogoutURL": here.public + "/logout", "CSRF": s.keys.Seal(here.purpose(purposeLogout), []byte(sess.ID)), "Return": rd})
 }
 
 // handleLogout ends the session: POST /logout with form fields csrf and,
@@ -34,13 +35,14 @@ func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
 // (samllogout.go). Other SAML sessions end locally.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		writeError(w, r, http.StatusUnsupportedMediaType, "invalid_argument", "logout needs a form POST")
 		return
 	}
 	// Defense in depth next to the token: a browser that sends Origin must
 	// be on our own origin.
-	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, rt.public.Scheme+"://"+rt.public.Host) {
+	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, here.origin) {
 		writeError(w, r, http.StatusForbidden, "permission_denied", "cross-origin logout refused")
 		return
 	}
@@ -49,20 +51,20 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "bad form")
 		return
 	}
-	done := rt.cfg.PublicURL + "/logged-out"
+	done := here.public + "/logged-out"
 	if rd, err := rt.redirects.Validate(r.PostForm.Get("rd")); err == nil {
 		done = rd
 	}
-	sess, err := s.currentSession(r, rt)
+	sess, err := s.currentSession(r, &here)
 	if err != nil {
 		// Nothing to end; clearing a stale cookie is harmless.
-		clearCookie(w, sessionCookieName(rt), rt.cfg.CookieDomain, http.SameSiteLaxMode)
+		clearCookie(w, here.cookie, here.domain, http.SameSiteLaxMode)
 		http.Redirect(w, r, done, http.StatusSeeOther)
 		return
 	}
 	// The cookie is cleared only after the token checks out, so a forged
 	// POST can't even sign the browser out.
-	tok, err := s.keys.Open(purposeLogout, r.PostForm.Get("csrf"))
+	tok, err := s.keys.Open(here.purpose(purposeLogout), r.PostForm.Get("csrf"))
 	if err != nil || subtle.ConstantTimeCompare(tok, []byte(sess.ID)) != 1 {
 		s.audit(r.Context(), audit.Envelope{Subject: "session:" + sess.ID, Action: "logout", Decision: audit.Deny},
 			audit.LogoutRejected{Reason: "csrf_token_invalid", Session: sess.ID},
@@ -70,8 +72,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusForbidden, "permission_denied", "invalid logout token; use the sign-out page")
 		return
 	}
-	clearCookie(w, sessionCookieName(rt), rt.cfg.CookieDomain, http.SameSiteLaxMode)
-	if _, err := s.sessions.Revoke(sess.ID); err != nil {
+	clearCookie(w, here.cookie, here.domain, http.SameSiteLaxMode)
+	if _, err := here.sessions.Revoke(sess.ID); err != nil {
 		s.log.ErrorContext(r.Context(), "persisting logout", "request_id", requestIDFrom(r.Context()), "error", err.Error())
 	}
 	s.audit(r.Context(), audit.Envelope{Actor: sess.Identity.Subject, Subject: "session:" + sess.ID, Action: "logout"},
@@ -82,7 +84,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if u := p.oidc.EndSessionURL(r.Context(), p.postLogout); u != "" {
 			done = u
 		}
-	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, p, sess, done) {
+	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, &here, p, sess, done) {
 		return
 	}
 	http.Redirect(w, r, done, http.StatusSeeOther)

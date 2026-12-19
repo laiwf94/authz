@@ -30,13 +30,14 @@ const pageTime = "2 Jan 2006 15:04 UTC"
 // with a POST form to end it, and one to end every other session.
 func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
-	sess, err := s.liveSession(r, rt)
+	here := s.site(r, rt)
+	sess, err := s.liveSession(r, rt, &here)
 	if err != nil {
 		s.errorPage(w, r, http.StatusUnauthorized, "You are not signed in",
 			"Sign in to an application first, then come back to see your sessions.", "")
 		return
 	}
-	list := s.sessions.UserSessions(sess.Identity.Provider, sess.Identity.Subject)
+	list := here.sessions.UserSessions(sess.Identity.Provider, sess.Identity.Subject)
 	rows := make([]sessionRow, 0, len(list))
 	for i := range list {
 		l := &list[i]
@@ -54,8 +55,8 @@ func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Security-Policy", sessionsPolicy)
 	renderPage(w, http.StatusOK, "sessions", map[string]any{"Title": "Your sessions", "User": displayUser(sess),
-		"Sessions": rows, "Others": len(rows) > 1, "EndURL": rt.cfg.PublicURL + "/sessions/end",
-		"CSRF": s.keys.Seal(purposeSessions, []byte(sess.ID))})
+		"Sessions": rows, "Others": len(rows) > 1, "EndURL": here.public + "/sessions/end",
+		"CSRF": s.keys.Seal(here.purpose(purposeSessions), []byte(sess.ID))})
 }
 
 // handleEndSession is POST /sessions/end with form fields csrf and either
@@ -64,11 +65,12 @@ func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
 // the identity provider.
 func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		writeError(w, r, http.StatusUnsupportedMediaType, "invalid_argument", "ending a session needs a form POST")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, rt.public.Scheme+"://"+rt.public.Host) {
+	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, here.origin) {
 		writeError(w, r, http.StatusForbidden, "permission_denied", "cross-origin request refused")
 		return
 	}
@@ -77,12 +79,12 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "bad form")
 		return
 	}
-	sess, err := s.liveSession(r, rt)
+	sess, err := s.liveSession(r, rt, &here)
 	if err != nil {
 		writeError(w, r, http.StatusUnauthorized, "unauthenticated", "not signed in")
 		return
 	}
-	tok, err := s.keys.Open(purposeSessions, r.PostForm.Get("csrf"))
+	tok, err := s.keys.Open(here.purpose(purposeSessions), r.PostForm.Get("csrf"))
 	if err != nil || subtle.ConstantTimeCompare(tok, []byte(sess.ID)) != 1 {
 		s.audit(r.Context(), audit.Envelope{Actor: sess.Identity.Subject, Subject: "session:" + sess.ID,
 			Action: "session.revoke", Decision: audit.Deny},
@@ -94,7 +96,7 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	var targets []string
 	switch id, all := r.PostForm.Get("id"), r.PostForm.Get("all"); {
 	case all == "others" && id == "":
-		for _, l := range s.sessions.UserSessions(sess.Identity.Provider, sess.Identity.Subject) {
+		for _, l := range here.sessions.UserSessions(sess.Identity.Provider, sess.Identity.Subject) {
 			if l.ID != sess.ID {
 				targets = append(targets, l.ID)
 			}
@@ -108,7 +110,7 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	ended, self := 0, false
 	var saveErr error
 	for _, id := range targets {
-		ok, err := s.sessions.RevokeUser(sess.Identity.Provider, sess.Identity.Subject, id)
+		ok, err := here.sessions.RevokeUser(sess.Identity.Provider, sess.Identity.Subject, id)
 		if err != nil {
 			saveErr = err
 		}
@@ -130,11 +132,11 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if self {
-		clearCookie(w, sessionCookieName(rt), rt.cfg.CookieDomain, http.SameSiteLaxMode)
-		http.Redirect(w, r, rt.cfg.PublicURL+"/logged-out", http.StatusSeeOther)
+		clearCookie(w, here.cookie, here.domain, http.SameSiteLaxMode)
+		http.Redirect(w, r, here.public+"/logged-out", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, rt.cfg.PublicURL+"/sessions", http.StatusSeeOther)
+	http.Redirect(w, r, here.public+"/sessions", http.StatusSeeOther)
 }
 
 // deviceOf is what a new session records about the browser signing in.

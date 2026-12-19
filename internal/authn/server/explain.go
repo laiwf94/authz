@@ -178,7 +178,7 @@ func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string)
 			return nil, q, "session must be 32 hex characters"
 		}
 		if sess, ok := s.sessions.Get(req.Session); ok {
-			q = sessionRequester(sess)
+			q = sessionRequester(sess, s.sessions)
 		}
 	case req.Identity != nil:
 		id := req.Identity
@@ -300,7 +300,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 			stepRule = out.Rule
 		}
 		out.Status, out.Decision, out.Reason = http.StatusUnauthorized, "unauthenticated", policy.DeniedNoSubject
-		out.LoginURL = stepUpLoginURL(rt, a.id, rd, "", stepRule)
+		out.LoginURL = stepUpLoginURL(rt.cfg.PublicURL, a.id, rd, "", stepRule)
 		return out
 	}
 	d := s.decide(r.Context(), a, &m, q, nodes)
@@ -318,7 +318,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		out.Status, out.Decision = http.StatusOK, "allowed"
 	case policy.IsStepUp(d.Reason):
 		out.Status, out.Decision = http.StatusUnauthorized, "step_up"
-		out.LoginURL = stepUpLoginURL(rt, a.id, rd, q.id.Provider, out.Rule)
+		out.LoginURL = stepUpLoginURL(rt.cfg.PublicURL, a.id, rd, q.id.Provider, out.Rule)
 	case d.Reason == policy.CheckUnavailable:
 		out.Status, out.Decision = http.StatusServiceUnavailable, "unavailable"
 	default:

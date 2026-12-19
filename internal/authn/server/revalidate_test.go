@@ -169,7 +169,7 @@ func TestRevalidationWithoutAUsableToken(t *testing.T) {
 	alice := policy.Identity{Provider: "corp", Subject: "alice", Groups: []string{"eng"}}
 	// No refresh token at all, one sealed for another user, and garbage.
 	_, none, _ := h.sessions.CreateWithRefresh(alice, time.Time{}, "")
-	_, moved, _ := h.sessions.CreateWithRefresh(alice, time.Time{}, h.srv.sealRefresh("corp", "bob", "rt-bob"))
+	_, moved, _ := h.sessions.CreateWithRefresh(alice, time.Time{}, h.srv.sealRefresh("", "corp", "bob", "rt-bob"))
 	_, junk, _ := h.sessions.CreateWithRefresh(alice, time.Time{}, "not-a-sealed-value")
 	// SAML sessions and providers without revalidation are left alone.
 	_, saml, _ := h.sessions.Create(policy.Identity{Provider: "partner", Subject: "carol"}, time.Time{})
@@ -190,16 +190,16 @@ func TestRevalidationWithoutAUsableToken(t *testing.T) {
 
 	// Binding: a token opens only for the provider and subject it was
 	// sealed for.
-	sealed := h.srv.sealRefresh("corp", "alice", "rt-1")
-	if tok, err := h.srv.openRefresh("corp", "alice", sealed); err != nil || tok != "rt-1" {
+	sealed := h.srv.sealRefresh("", "corp", "alice", "rt-1")
+	if tok, err := h.srv.openRefresh("", "corp", "alice", sealed); err != nil || tok != "rt-1" {
 		t.Fatalf("open: %q %v", tok, err)
 	}
 	for _, who := range [][2]string{{"corp", "bob"}, {"other", "alice"}} {
-		if _, err := h.srv.openRefresh(who[0], who[1], sealed); err == nil {
+		if _, err := h.srv.openRefresh("", who[0], who[1], sealed); err == nil {
 			t.Errorf("opened for %v", who)
 		}
 	}
-	if _, err := h.srv.openRefresh("corp", "alice", h.srv.keys.Seal(purposeRefresh, []byte("short"))); err == nil {
+	if _, err := h.srv.openRefresh("", "corp", "alice", h.srv.keys.Seal(purposeRefresh, []byte("short"))); err == nil {
 		t.Error("opened a value without a binding")
 	}
 }

@@ -124,8 +124,14 @@ func (e *parError) Unwrap() error { return e.err }
 
 // AuthorizationRequest builds the authorization request for a login and,
 // when the provider requires it or Config.PAR says so, pushes it first
-// (RFC 9126). Every failure is an *Error with ReasonDiscovery or ReasonPAR.
+// (RFC 9126). Every failure is an *Error with ReasonDiscovery or ReasonPAR,
+// except an AuthOptions.RedirectURL that is not an absolute https URL.
 func (p *Provider) AuthorizationRequest(ctx context.Context, state, nonce, verifier string, o AuthOptions) (*AuthRequest, error) {
+	if o.RedirectURL != "" {
+		if err := requireHTTPS("redirect URL", o.RedirectURL); err != nil {
+			return nil, err
+		}
+	}
 	m, err := p.Discover(ctx)
 	if err != nil {
 		return nil, err
@@ -163,10 +169,14 @@ func (p *Provider) AuthorizationRequest(ctx context.Context, state, nonce, verif
 
 // authParams are the parameters of an authorization request.
 func (p *Provider) authParams(state, nonce, verifier string, o AuthOptions) url.Values {
+	redirectURL := p.cfg.RedirectURL
+	if o.RedirectURL != "" {
+		redirectURL = o.RedirectURL
+	}
 	q := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {p.cfg.ClientID},
-		"redirect_uri":          {p.cfg.RedirectURL},
+		"redirect_uri":          {redirectURL},
 		"scope":                 {strings.Join(p.cfg.Scopes, " ")},
 		"state":                 {state},
 		"nonce":                 {nonce},

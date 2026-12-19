@@ -77,16 +77,17 @@ func (s *Server) handleSAMLLogout(w http.ResponseWriter, r *http.Request) {
 // answers it.
 func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runtime, p *provider, in *saml.Inbound) {
 	req := in.Request
-	cur, _ := s.currentSession(r, rt)
+	here := s.site(r, rt)
+	cur, _ := s.currentSession(r, &here)
 	var ended []session.Ended
 	var perr error
 	if len(req.SessionIndexes) == 0 {
 		// Without a SessionIndex the request means every session of the
 		// principal (Core section 3.7.3.2).
-		ended, perr = s.sessions.EndProviderSessions(p.id, req.NameID, "")
+		ended, perr = here.sessions.EndProviderSessions(p.id, req.NameID, "")
 	}
 	for _, idx := range req.SessionIndexes {
-		e, err := s.sessions.EndProviderSessions(p.id, req.NameID, idx)
+		e, err := here.sessions.EndProviderSessions(p.id, req.NameID, idx)
 		ended, perr = append(ended, e...), errors.Join(perr, err)
 	}
 	if perr != nil {
@@ -97,7 +98,7 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runti
 	}
 	for _, e := range ended {
 		if cur != nil && e.ID == cur.ID {
-			clearCookie(w, sessionCookieName(rt), rt.cfg.CookieDomain, http.SameSiteLaxMode)
+			clearCookie(w, here.cookie, here.domain, http.SameSiteLaxMode)
 		}
 		s.audit(r.Context(), audit.Envelope{Actor: e.Subject, Subject: "session:" + e.ID, Action: "session.end"},
 			audit.SessionEnded{Provider: p.id, Session: e.ID, Reason: reasonSAMLLogout},
@@ -122,7 +123,8 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runti
 // samlLogoutAnswered finishes an SP-initiated logout with the identity
 // provider's LogoutResponse.
 func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, p *provider, in *saml.Inbound) {
-	st, reason := s.takeLoginState(w, r, kindSAMLLogout, p.id, in.RelayState, http.SameSiteNoneMode)
+	here := s.site(r, s.rt.Load())
+	st, reason := s.takeLoginState(w, r, &here, kindSAMLLogout, p.id, in.RelayState, http.SameSiteNoneMode)
 	if st == nil {
 		s.samlLogoutRejected(w, r, p.id, reason, errors.New("no pending logout for this RelayState"))
 		return
@@ -148,7 +150,7 @@ func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, p *p
 // LogoutRequest for the session that just ended here. It reports false
 // (having written nothing) when the provider has no single logout or the
 // request can't be built; the caller then finishes locally.
-func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, p *provider, sess *session.Session, done string) bool {
+func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, here *site, p *provider, sess *session.Session, done string) bool {
 	if p.saml == nil || !p.saml.LogoutEnabled() {
 		return false
 	}
@@ -163,7 +165,7 @@ func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, p *prov
 	}
 	// The answer may come as a cross-site POST, which carries only
 	// SameSite=None cookies; the cookie is still sealed and single-use.
-	s.setLoginCookie(w, r, st, http.SameSiteNoneMode)
+	s.setLoginCookie(w, r, here, st, http.SameSiteNoneMode)
 	s.samlLogouts(p.id, "sp", "sent")
 	s.sendSAML(w, r, msg)
 	return true

@@ -49,6 +49,9 @@ func TestResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if sc, ok := rv.Default(); !ok || sc != tenant.In(tenant.Default) {
+		t.Fatalf("Default() = %v, %v", sc, ok)
+	}
 	cases := []struct {
 		host, target string
 		scope        tenant.Scope
@@ -171,6 +174,9 @@ func TestResolveWithoutDefault(t *testing.T) {
 	r.Host = "[::1]:8443"
 	if res, path, err := rv.Resolve(r); err != nil || res.PublicURL != "https://id.example.com/tenants/x/b2" || path != "/" {
 		t.Fatalf("IPv6 host: %+v %q %v", res, path, err)
+	}
+	if sc, ok := rv.Default(); ok || sc != (tenant.Scope{}) || rv.CookieName() != "sid" {
+		t.Fatalf("Default() = %v, %v; CookieName() = %q", sc, ok, rv.CookieName())
 	}
 	var names []string
 	for _, src := range []tenant.Source{tenant.SourceDefault, tenant.SourceLoginHint, tenant.SourcePath, tenant.SourceHost} {

@@ -34,6 +34,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/seal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Request limits.
@@ -87,6 +88,12 @@ type Options struct {
 	// check_unavailable.
 	Engine func(ctx context.Context) (engine.Engine, error)
 
+	// Tenancy, when set, serves each public request in the tenant its
+	// host, path or login hint names, with that tenant's public URL,
+	// cookie, seal purposes and session store (tenancy.go). Sessions is
+	// then the default tenant's store.
+	Tenancy *Tenancy
+
 	// For tests.
 	HTTPClient func(p *config.Provider) (*http.Client, error)
 	Now        func() time.Time
@@ -98,6 +105,7 @@ type Server struct {
 	auditLog atomic.Pointer[audit.Log] // Options.Audit; nil: log lines only
 	opts     Options
 	sessions *session.Store
+	tenants  *tenantStores // nil without Options.Tenancy
 	keys     *seal.Keyring
 	upstream atomic.Pointer[upstreamKeys]
 	log      *slog.Logger
@@ -140,6 +148,14 @@ func New(opts Options) (*Server, error) {
 	if opts.AdminToken != "" && len(opts.AdminToken) < minAdminTokenSize {
 		return nil, fmt.Errorf("server: the admin token must be at least %d characters", minAdminTokenSize)
 	}
+	if t := opts.Tenancy; t != nil {
+		if t.Resolver == nil || t.Sessions == nil {
+			return nil, errors.New("server: Tenancy needs a Resolver and Sessions")
+		}
+		if t.Resolver.CookieName() != TenantCookieBase {
+			return nil, fmt.Errorf("server: the tenancy resolver's cookie name must be %q", TenantCookieBase)
+		}
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
@@ -159,6 +175,9 @@ func New(opts Options) (*Server, error) {
 	s.stages = authnStages{forwardAuth: s.m.Stage("authn.forward_auth"), session: s.m.Stage("authn.session"),
 		decide: s.m.Stage("authn.decide")}
 	s.auditLog.Store(opts.Audit)
+	if opts.Tenancy != nil {
+		s.tenants = newTenantStores(opts.Tenancy, opts.Sessions)
+	}
 	if opts.AdminToken != "" {
 		s.admin = sha256.Sum256([]byte(opts.AdminToken))
 	}
@@ -178,7 +197,7 @@ func New(opts Options) (*Server, error) {
 	if err := s.Reload(context.Background()); err != nil {
 		return nil, err
 	}
-	s.m.Gauge("wicket_sessions", "Sessions held in memory.", func() float64 { return float64(s.sessions.Len()) })
+	s.m.Gauge("wicket_sessions", "Sessions held in memory.", func() float64 { return float64(s.sessionCount()) })
 	s.routes()
 	return s, nil
 }
@@ -194,6 +213,9 @@ func (s *Server) Reload(ctx context.Context) error {
 		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay,
 			clientKeys: s.opts.ClientKeys}); err == nil {
 			s.sessions.SetTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
+			if s.tenants != nil {
+				s.tenants.setTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
+			}
 			s.rt.Store(rt)
 			s.audit(ctx, audit.Envelope{Action: "config.load"},
 				audit.ConfigLoaded{Providers: len(rt.providers), Apps: len(rt.apps)},
@@ -247,14 +269,32 @@ func (s *Server) routes() {
 }
 
 // Handler serves the public endpoints (forward-auth, login, logout, JWKS).
+// With Options.Tenancy each request is first resolved to its tenant.
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.EscapedPath(), "/auth/envoy/") {
 			s.envoy.ServeHTTP(w, r)
 			return
 		}
 		s.public.ServeHTTP(w, r)
-	})
+	}))
+	if s.tenants != nil {
+		h = s.tenantHandler(h)
+	}
+	return h
+}
+
+// sessionCount is the sessions held in every open store.
+func (s *Server) sessionCount() int {
+	n := s.sessions.Len()
+	if s.tenants != nil {
+		s.tenants.each(func(_ tenant.Scope, e *scopeStore) {
+			if e.opened {
+				n += e.sessions.Len()
+			}
+		})
+	}
+	return n
 }
 
 // AdminHandler serves the admin API and metrics.
@@ -264,6 +304,15 @@ func (s *Server) AdminHandler() http.Handler { return s.adminMux }
 func (s *Server) Sweep() {
 	if err := s.sessions.Sweep(); err != nil {
 		s.log.Error("session sweep failed", "error", err.Error())
+	}
+	if s.tenants != nil {
+		s.tenants.each(func(sc tenant.Scope, e *scopeStore) {
+			if e.opened {
+				if err := e.sessions.Sweep(); err != nil {
+					s.log.Error("session sweep failed", "tenant", sc.String(), "error", err.Error())
+				}
+			}
+		})
 	}
 	s.tokenMu.Lock()
 	now := s.now()
@@ -408,6 +457,12 @@ func (s *Server) audit(ctx context.Context, env audit.Envelope, p audit.Payload,
 	rid := requestIDFrom(ctx)
 	attrs = append([]slog.Attr{slog.Bool("audit", true), slog.String("event", event),
 		slog.String("request_id", rid)}, attrs...)
+	if env.Tenant == "" {
+		env.Tenant = auditTenant(ctx)
+	}
+	if env.Tenant != "" {
+		attrs = append(attrs, slog.String("tenant", env.Tenant))
+	}
 	s.log.LogAttrs(ctx, slog.LevelInfo, "audit", attrs...)
 	al := s.auditLog.Load()
 	if al == nil {
@@ -416,6 +471,7 @@ func (s *Server) audit(ctx context.Context, env audit.Envelope, p audit.Payload,
 	env.Actor = audit.Clean(env.Actor, audit.MaxEnvelopeBytes)
 	env.Subject = audit.Clean(env.Subject, audit.MaxEnvelopeBytes)
 	env.CorrelationID = logging.CorrelationID(ctx)
+
 	if err := al.Write(env, p); err != nil {
 		s.m.Counter("wicket_audit_failures_total", "", "Audit records that could not be written.").Inc()
 		s.log.ErrorContext(ctx, "audit write failed", "event", event, "request_id", rid, "error", err.Error())

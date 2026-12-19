@@ -71,6 +71,7 @@ wicket_saml_metadata_refreshes_total counter provider result
 wicket_sessions gauge
 wicket_sessions_ended_total counter reason
 wicket_step_ups_total counter reason
+wicket_tenant_refusals_total counter reason
 stage authn.decide
 stage authn.forward_auth
 stage authn.session

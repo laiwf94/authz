@@ -13,6 +13,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/platform/audit"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Revalidation: each session at an OpenID provider with revalidate set is
@@ -69,12 +70,14 @@ func binding(provider, subject string) []byte {
 	return sum[:bindingBytes]
 }
 
-func (s *Server) sealRefresh(provider, subject, token string) string {
-	return s.keys.Seal(purposeRefresh, append(binding(provider, subject), token...))
+// sealRefresh seals a refresh token for the site whose seal purpose
+// suffix is tag ("" for the default tenant).
+func (s *Server) sealRefresh(tag, provider, subject, token string) string {
+	return s.keys.Seal(purposeRefresh+tag, append(binding(provider, subject), token...))
 }
 
-func (s *Server) openRefresh(provider, subject, sealed string) (string, error) {
-	b, err := s.keys.Open(purposeRefresh, sealed)
+func (s *Server) openRefresh(tag, provider, subject, sealed string) (string, error) {
+	b, err := s.keys.Open(purposeRefresh+tag, sealed)
 	if err != nil {
 		return "", err
 	}
@@ -107,8 +110,33 @@ func (s *Server) RunRevalidation(ctx context.Context, every time.Duration) {
 }
 
 type revalidateJob struct {
-	p   *provider
-	due session.Due
+	p     *provider
+	due   session.Due
+	where revalidateStore
+}
+
+// revalidateStore is a session store a pass looks in, with the seal
+// purpose suffix its refresh tokens were sealed with and the context its
+// audit records carry (its tenant).
+type revalidateStore struct {
+	sessions *session.Store
+	tag      string
+	ctx      context.Context
+}
+
+// revalidateStores are the stores a pass looks in: Options.Sessions and,
+// with tenancy, every other scope's open store.
+func (s *Server) revalidateStores() []revalidateStore {
+	out := []revalidateStore{{sessions: s.sessions, ctx: context.Background()}}
+	if s.tenants != nil {
+		s.tenants.each(func(sc tenant.Scope, e *scopeStore) {
+			if e.opened {
+				ctx := context.WithValue(context.Background(), siteKey{}, &scopeSite{res: tenant.Resolution{Scope: sc}, store: e})
+				out = append(out, revalidateStore{sessions: e.sessions, tag: e.tag, ctx: ctx})
+			}
+		})
+	}
+	return out
 }
 
 // Revalidate asks the identity providers about every session that is due.
@@ -125,12 +153,15 @@ func (s *Server) Revalidate(ctx context.Context) RevalidateResult {
 	rt := s.rt.Load()
 	now := s.now()
 	var jobs []revalidateJob
+	stores := s.revalidateStores()
 	for _, p := range rt.providers {
 		if p.oidc == nil || !p.reval.enabled() {
 			continue
 		}
-		for _, d := range s.sessions.Due(p.id, now.Add(-p.reval.interval), revalidateBatch) {
-			jobs = append(jobs, revalidateJob{p: p, due: d})
+		for _, where := range stores {
+			for _, d := range where.sessions.Due(p.id, now.Add(-p.reval.interval), revalidateBatch) {
+				jobs = append(jobs, revalidateJob{p: p, due: d, where: where})
+			}
 		}
 	}
 	var (
@@ -144,7 +175,7 @@ func (s *Server) Revalidate(ctx context.Context) RevalidateResult {
 		go func() {
 			defer wg.Done()
 			for j := range ch {
-				out := s.revalidateOne(ctx, j.p, j.due)
+				out := s.revalidateOne(ctx, j.where, j.p, j.due)
 				mu.Lock()
 				switch out {
 				case outcomeConfirmed:
@@ -178,7 +209,7 @@ const (
 	outcomeKept
 )
 
-func (s *Server) revalidateOne(ctx context.Context, p *provider, d session.Due) outcome {
+func (s *Server) revalidateOne(ctx context.Context, where revalidateStore, p *provider, d session.Due) outcome {
 	if ctx.Err() != nil {
 		return outcomeNone
 	}
@@ -190,7 +221,7 @@ func (s *Server) revalidateOne(ctx context.Context, p *provider, d session.Due) 
 	case d.Refresh == "":
 		reason, cause = reasonNoRefreshToken, errors.New("the provider issued no refresh token at login")
 	default:
-		if token, err = s.openRefresh(p.id, d.Subject, d.Refresh); err != nil {
+		if token, err = s.openRefresh(where.tag, p.id, d.Subject, d.Refresh); err != nil {
 			reason, cause = reasonRefreshUnreadable, err
 		}
 	}
@@ -199,9 +230,9 @@ func (s *Server) revalidateOne(ctx context.Context, p *provider, d session.Due) 
 		if err == nil {
 			sealed := ""
 			if res.Rotated {
-				sealed = s.sealRefresh(p.id, d.Subject, res.RefreshToken)
+				sealed = s.sealRefresh(where.tag, p.id, d.Subject, res.RefreshToken)
 			}
-			if err := s.sessions.Revalidated(d.ID, sealed, started); err != nil && !errors.Is(err, session.ErrNotFound) {
+			if err := where.sessions.Revalidated(d.ID, sealed, started); err != nil && !errors.Is(err, session.ErrNotFound) {
 				s.log.Error("saving a session revalidation", "provider", p.id, "session", d.ID, "error", err.Error())
 			}
 			s.revalidated(p.id, "confirmed")
@@ -214,7 +245,7 @@ func (s *Server) revalidateOne(ctx context.Context, p *provider, d session.Due) 
 		}
 		reason, cause = reasonOf(err), err
 		if reason == reasonRefreshRefused {
-			s.endSession(p, d, reason, cause)
+			s.endSession(where.ctx, where.sessions, p, d, reason, cause)
 			s.revalidated(p.id, "refused")
 			return outcomeEnded
 		}
@@ -230,7 +261,7 @@ func (s *Server) revalidateOne(ctx context.Context, p *provider, d session.Due) 
 		s.revalidated(p.id, "kept")
 		return outcomeKept
 	}
-	s.endSession(p, d, reason, cause)
+	s.endSession(where.ctx, where.sessions, p, d, reason, cause)
 	s.revalidated(p.id, "failed")
 	return outcomeEnded
 }
@@ -240,16 +271,16 @@ func (s *Server) revalidated(provider, result string) {
 		"Session revalidations by provider and result: confirmed, refused, failed (ended) or kept (inside the grace).").Inc()
 }
 
-// endSession ends a session the provider no longer vouches for.
-func (s *Server) endSession(p *provider, d session.Due, reason string, cause error) {
-	ok, err := s.sessions.Revoke(d.ID)
+// endSession ends a session of store the provider no longer vouches for.
+// ctx gives the audit record its tenant.
+func (s *Server) endSession(ctx context.Context, store *session.Store, p *provider, d session.Due, reason string, cause error) {
+	ok, err := store.Revoke(d.ID)
 	if err != nil {
 		s.log.Error("ending a session after revalidation", "provider", p.id, "session", d.ID, "error", err.Error())
 	}
 	if !ok {
 		return // it ended meanwhile
 	}
-	ctx := context.Background()
 	s.audit(ctx, audit.Envelope{Actor: d.Subject, Subject: "session:" + d.ID, Action: "session.end"},
 		audit.SessionEnded{Provider: p.id, Session: d.ID, Reason: reason},
 		slog.String("provider", p.id), slog.String("sub", d.Subject), slog.String("session", d.ID),

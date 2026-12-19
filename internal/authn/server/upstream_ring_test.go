@@ -81,7 +81,7 @@ func TestUpstreamRing(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := s.rt.Load()
-	tok, err := s.upstreamToken(rt, sess, "app")
+	tok, err := s.upstreamToken(rt, rt.cfg.PublicURL, sess, "app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestUpstreamRing(t *testing.T) {
 	if pt.Header.Kid != first {
 		t.Fatalf("signed by %s, want %s", pt.Header.Kid, first)
 	}
-	if again, _ := s.upstreamToken(rt, sess, "app"); again != tok {
+	if again, _ := s.upstreamToken(rt, rt.cfg.PublicURL, sess, "app"); again != tok {
 		t.Fatal("the token was not reused before a rotation")
 	}
 
@@ -99,7 +99,7 @@ func TestUpstreamRing(t *testing.T) {
 	if err := ring.Rotate(clk.Now()); err != nil {
 		t.Fatal(err)
 	}
-	tok2, err := s.upstreamToken(rt, sess, "app")
+	tok2, err := s.upstreamToken(rt, rt.cfg.PublicURL, sess, "app")
 	if err != nil {
 		t.Fatal(err)
 	}

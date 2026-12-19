@@ -203,6 +203,54 @@ func TestExchangeHappyPath(t *testing.T) {
 	}
 }
 
+// TestRedirectURLPerRequest (#91): a relying party served at one address
+// per tenant names the tenant's callback as redirect_uri, in the browser's
+// request, the pushed one and the code exchange; an address that is not
+// absolute https is refused before any request.
+func TestRedirectURLPerRequest(t *testing.T) {
+	op := newOP(t)
+	pe := newPAREndpoint(t, op, false)
+	p := op.provider(t, nil)
+	op.set(func(op *testOP) {
+		op.tokenHandler = func(form url.Values, r *http.Request) (int, any) {
+			return 200, map[string]any{"access_token": "at", "token_type": "bearer", "id_token": token(t, "RS256", opKey, testKid, nil, op.claims())}
+		}
+	})
+	const tenantCB = "https://gw.test/t/acme/callback/corp"
+	ctx := context.Background()
+	r, err := p.AuthorizationRequest(ctx, "st", "n-1", "v", AuthOptions{MaxAge: -1, RedirectURL: tenantCB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := url.Parse(r.URL); u.Query().Get("redirect_uri") != tenantCB {
+		t.Fatalf("browser request %s", r.URL)
+	}
+	if _, err := p.ExchangeAt(ctx, "code", "v", "n-1", tenantCB); err != nil {
+		t.Fatal(err)
+	}
+	op.mu.Lock()
+	got := op.lastForm.Get("redirect_uri")
+	op.mu.Unlock()
+	if got != tenantCB {
+		t.Fatalf("exchanged with redirect_uri %q", got)
+	}
+	pp := op.provider(t, func(c *Config) { c.PAR = PARAlways })
+	if _, err := pp.AuthorizationRequest(ctx, "st", "n", "v", AuthOptions{MaxAge: -1, RedirectURL: tenantCB}); err != nil {
+		t.Fatal(err)
+	}
+	if form, _ := pe.last(); form.Get("redirect_uri") != tenantCB {
+		t.Fatalf("pushed %v", form)
+	}
+	for _, bad := range []string{"http://gw.test/cb", "/t/acme/callback/corp", "https://user@gw.test/cb"} {
+		if _, err := p.AuthorizationRequest(ctx, "st", "n", "v", AuthOptions{RedirectURL: bad}); err == nil {
+			t.Errorf("authorization request with %q", bad)
+		}
+		if _, err := p.ExchangeAt(ctx, "code", "v", "n", bad); err == nil {
+			t.Errorf("exchange with %q", bad)
+		}
+	}
+}
+
 func TestClientAuthMethods(t *testing.T) {
 	op := newOP(t)
 	op.set(func(op *testOP) {

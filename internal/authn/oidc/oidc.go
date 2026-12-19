@@ -342,6 +342,11 @@ type AuthOptions struct {
 	// ACRValues is acr_values, the classes asked for in order of
 	// preference; empty leaves it out.
 	ACRValues []string
+	// RedirectURL replaces Config.RedirectURL as redirect_uri, for a
+	// relying party served at several addresses (one per tenant); the
+	// code is then redeemed with ExchangeAt and the same URL. It must be
+	// an absolute https URL; empty uses Config.RedirectURL.
+	RedirectURL string
 }
 
 // AuthURLWith is AuthURL with max_age and acr_values. It is
@@ -446,6 +451,19 @@ func (p *Provider) clientPost(ctx context.Context, endpoint string, form url.Val
 // Exchange redeems an authorization code, validates the ID token against
 // the nonce from the login request, and maps the claims to an identity.
 func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (*Result, error) {
+	return p.ExchangeAt(ctx, code, verifier, nonce, "")
+}
+
+// ExchangeAt is Exchange for a login whose authorization request named
+// redirectURL as redirect_uri (AuthOptions.RedirectURL); empty uses
+// Config.RedirectURL. A redirectURL that is not an absolute https URL is
+// refused before any request.
+func (p *Provider) ExchangeAt(ctx context.Context, code, verifier, nonce, redirectURL string) (*Result, error) {
+	if redirectURL == "" {
+		redirectURL = p.cfg.RedirectURL
+	} else if err := requireHTTPS("redirect URL", redirectURL); err != nil {
+		return nil, err
+	}
 	if code == "" || len(code) > 4096 {
 		return nil, fail(ReasonTokenExchange, "missing or oversized code")
 	}
@@ -456,7 +474,7 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
-		"redirect_uri":  {p.cfg.RedirectURL},
+		"redirect_uri":  {redirectURL},
 		"code_verifier": {verifier},
 	}
 	tr, _, err := p.tokenRequest(ctx, m, form, ReasonTokenExchange)

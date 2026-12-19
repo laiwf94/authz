@@ -131,6 +131,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		}
 	}
 	rt := s.rt.Load()
+	here := s.site(r, rt)
 	host := ""
 	if orig != nil {
 		host = orig.Host
@@ -166,13 +167,13 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	if a.bearer != nil {
 		if c, present := readAccessCredential(r); present {
 			c.cert = s.forwardedCert(r, a)
-			s.forwardBearer(w, r, rt, a, &m, c, requestFor(r, orig))
+			s.forwardBearer(w, r, rt, &here, a, &m, c, requestFor(r, orig))
 			return
 		}
 	}
 	_, ssp := trace.Start(r.Context(), "authn.session")
 	sessStart := time.Now()
-	sess, err := s.liveSession(r, rt)
+	sess, err := s.liveSession(r, rt, &here)
 	s.stages.session.Since(sessStart, false)
 	if ssp != nil {
 		ssp.SetBool("authn.signed_in", err == nil)
@@ -198,7 +199,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		if a.policy.StepUp(&m) != nil {
 			stepRule = a.policy.RuleName(m.Rule)
 		}
-		login := stepUpLoginURL(rt, a.id, rd, "", stepRule)
+		login := stepUpLoginURL(here.public, a.id, rd, "", stepRule)
 		w.Header().Set(HeaderRedirect, login)
 		if redirect && isNavigation(r) {
 			http.Redirect(w, r, login, http.StatusFound)
@@ -215,7 +216,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		}
 		writeError(w, r, http.StatusUnauthorized, "unauthenticated", "sign in at the URL in the X-Auth-Redirect header")
 		return
-	} else if d := s.authorize(r.Context(), a, &m, sess); !d.Allowed {
+	} else if d := s.authorize(r.Context(), a, &m, sess, here.sessions); !d.Allowed {
 		reason := d.Reason
 		attrs := []slog.Attr{slog.String("reason", reason), slog.String("app", a.id),
 			slog.String("provider", sess.Identity.Provider), slog.String("sub", sess.Identity.Subject),
@@ -230,7 +231,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			}
 		}
 		if policy.IsStepUp(reason) {
-			s.stepUp(w, r, rt, a, &m, sess, orig, redirect, d.StepUp, reason, attrs)
+			s.stepUp(w, r, rt, &here, a, &m, sess, orig, redirect, d.StepUp, reason, attrs)
 			return
 		}
 		if reason == policy.CheckUnavailable {
@@ -247,7 +248,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			attrs...)
 		if isNavigation(r) {
 			renderPage(w, http.StatusForbidden, "forbidden", map[string]any{"Title": "No access", "User": displayUser(sess),
-				"LogoutURL": rt.cfg.PublicURL + "/logout", "CSRF": s.keys.Seal(purposeLogout, []byte(sess.ID)),
+				"LogoutURL": here.public + "/logout", "CSRF": s.keys.Seal(here.purpose(purposeLogout), []byte(sess.ID)),
 				"RequestID": requestIDFrom(r.Context())})
 			return
 		}
@@ -258,7 +259,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 		writeError(w, r, http.StatusForbidden, "permission_denied", msg)
 		return
 	}
-	tok, err := s.upstreamToken(rt, sess, a.id)
+	tok, err := s.upstreamToken(rt, here.public, sess, a.id)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "signing upstream token", "request_id", requestIDFrom(r.Context()), "error", err.Error())
 		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
@@ -302,18 +303,20 @@ type requester struct {
 	auth    policy.Auth
 	stepUp  string
 	created time.Time
-	// token is the session's consistency token, and session its ID ("" for
-	// none): the snapshot a check read is kept there.
-	token   string
-	session string
+	// token is the session's consistency token, session its ID ("" for
+	// none) and sessions its store: the snapshot a check read is kept
+	// there.
+	token    string
+	session  string
+	sessions *session.Store
 	// bearer says the identity is an access token's (tokenRequester): it
 	// is answered with Bearer challenges and never sent to sign in.
 	bearer bool
 }
 
-func sessionRequester(sess *session.Session) requester {
+func sessionRequester(sess *session.Session, store *session.Store) requester {
 	return requester{id: &sess.Identity, auth: sess.Auth(), stepUp: sess.StepUp(), created: sess.CreatedAt,
-		token: sess.ConsistencyToken(), session: sess.ID}
+		token: sess.ConsistencyToken(), session: sess.ID, sessions: store}
 }
 
 // authorize decides a signed-in request: the path rule, then the rule's
@@ -322,8 +325,8 @@ func sessionRequester(sess *session.Session) requester {
 // snapshot the check read is kept in the session for the next. A user the
 // rule refuses is refused before any step-up, and a user who must step up
 // is sent to do so before the engine is asked.
-func (s *Server) authorize(ctx context.Context, a *app, m *policy.Match, sess *session.Session) policy.Decision {
-	return s.decide(ctx, a, m, sessionRequester(sess), -1)
+func (s *Server) authorize(ctx context.Context, a *app, m *policy.Match, sess *session.Session, store *session.Store) policy.Decision {
+	return s.decide(ctx, a, m, sessionRequester(sess, store), -1)
 }
 
 // decide is authorize for any requester. With traceNodes >= 0 it explains
@@ -390,8 +393,8 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 		if explain {
 			return d
 		}
-		if c.Err == nil && q.session != "" {
-			s.sessions.SetConsistency(q.session, uint64(c.Result.At.Revision), c.Result.At.Token)
+		if c.Err == nil && q.session != "" && q.sessions != nil {
+			q.sessions.SetConsistency(q.session, uint64(c.Result.At.Revision), c.Result.At.Token)
 		}
 		s.m.Counter("wicket_relationship_checks_total", `result="`+d.Reason+`"`, "Relationship checks made by path rules, by result.").Inc()
 	}
@@ -406,7 +409,7 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 // navigation with ?redirect=1 is redirected; anything else gets 401 with
 // an insufficient_user_authentication challenge (RFC 9470) and the login
 // URL in X-Auth-Redirect.
-func (s *Server) stepUp(w http.ResponseWriter, r *http.Request, rt *runtime, a *app, m *policy.Match, sess *session.Session,
+func (s *Server) stepUp(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, a *app, m *policy.Match, sess *session.Session,
 	orig *url.URL, redirect bool, su *policy.StepUp, reason string, attrs []slog.Attr) {
 	s.decision(r.Context(), "step_up")
 	s.m.Counter("wicket_step_ups_total", `reason="`+reason+`"`, "Requests sent to sign in again for a path rule's step-up, by reason.").Inc()
@@ -422,7 +425,7 @@ func (s *Server) stepUp(w http.ResponseWriter, r *http.Request, rt *runtime, a *
 	if orig != nil {
 		rd, _ = rt.redirects.Validate(orig.String())
 	}
-	login := stepUpLoginURL(rt, a.id, rd, sess.Identity.Provider, a.policy.RuleName(m.Rule))
+	login := stepUpLoginURL(here.public, a.id, rd, sess.Identity.Provider, a.policy.RuleName(m.Rule))
 	w.Header().Set(HeaderRedirect, login)
 	if redirect && isNavigation(r) {
 		http.Redirect(w, r, login, http.StatusFound)
@@ -493,17 +496,19 @@ type upstreamClaims struct {
 }
 
 // upstreamToken returns a short-lived ES256 token for this session and app,
-// reusing one until half its lifetime has passed.
-func (s *Server) upstreamToken(rt *runtime, sess *session.Session, appID string) (string, error) {
+// issued by issuer (the site's public URL), reusing one until half its
+// lifetime has passed.
+func (s *Server) upstreamToken(rt *runtime, issuer string, sess *session.Session, appID string) (string, error) {
 	id := &sess.Identity
-	return s.cachedUpstream(rt, sess.ID+"\x00"+appID, sess.ExpiresAt, upstreamClaims{Audience: appID, Subject: id.Subject,
+	return s.cachedUpstream(rt, issuer, sess.ID+"\x00"+appID, sess.ExpiresAt, upstreamClaims{Audience: appID, Subject: id.Subject,
 		Email: id.Email, Name: id.Name, Groups: id.Groups, Provider: id.Provider, SessionID: sess.ID})
 }
 
 // cachedUpstream signs c, valid for the upstream token lifetime but not
-// past notAfter, or returns the token signed for key until half its
-// lifetime has passed. It sets the issuer and the time claims.
-func (s *Server) cachedUpstream(rt *runtime, key string, notAfter time.Time, c upstreamClaims) (string, error) {
+// past notAfter, or returns the token signed for key by issuer until half
+// its lifetime has passed. It sets the issuer and the time claims.
+func (s *Server) cachedUpstream(rt *runtime, issuer, key string, notAfter time.Time, c upstreamClaims) (string, error) {
+	key = issuer + "\x00" + key
 	now := s.now()
 	sg := s.upstreamKeys().signer
 	s.tokenMu.Lock()
@@ -517,7 +522,7 @@ func (s *Server) cachedUpstream(rt *runtime, key string, notAfter time.Time, c u
 	if notAfter.Before(exp) {
 		exp = notAfter
 	}
-	c.Issuer, c.IssuedAt, c.NotBefore, c.Expiry = rt.cfg.PublicURL, now.Unix(), now.Unix(), exp.Unix()
+	c.Issuer, c.IssuedAt, c.NotBefore, c.Expiry = issuer, now.Unix(), now.Unix(), exp.Unix()
 	tok, err := sg.Sign(c)
 	if err != nil {
 		return "", err
