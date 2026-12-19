@@ -229,6 +229,11 @@ type Store struct {
 	base  storage.Revision
 	based bool
 	ownKV bool
+	// inflight holds, in revision order, the writes queued on the
+	// write-ahead log whose outcome is not published yet; barrier, while
+	// set, keeps new writes waiting for it to close (see commit.go).
+	inflight []*inflightWrite
+	barrier  chan struct{}
 }
 
 // Options configures a Store.
@@ -331,6 +336,7 @@ func Open(opts Options) (*Store, error) {
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.quiesceLocked()()
 	if s.ownKV {
 		s.ownKV = false
 		return s.kv.Close()
@@ -375,10 +381,10 @@ func (s *Store) RevisionTime(rev Revision) (time.Time, error) {
 func (s *Store) headTimeLocked() int64 { return s.times[len(s.times)-1] }
 
 // nextTimeLocked is the commit time the next revision gets: the clock's
-// time, but never before the head's, so an expired relationship never
-// becomes visible again.
+// time, but never before the newest numbered revision's, so an expired
+// relationship never becomes visible again.
 func (s *Store) nextTimeLocked() int64 {
-	return max(s.clock.Now().UnixNano(), s.headTimeLocked())
+	return max(s.clock.Now().UnixNano(), s.lastTimeLocked())
 }
 
 // setTimeLocked records t as rev's commit time, raised to the head's when
@@ -433,6 +439,9 @@ func (s *Store) WriteSchema(src string) (Revision, error) {
 	canonical := sc.String()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Judge the schema against published relationships only, and keep
+	// relationship writes out until it has committed or failed.
+	defer s.quiesceLocked()()
 	t := s.nextTimeLocked()
 	// The first broken relationship in text order is reported; the
 	// in-memory index lists them in that order, an MVCC in key order.
@@ -625,10 +634,53 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	for {
+		s.mu.Lock()
+		s.awaitBarrierLocked()
+		changes, err := s.judgeWriteLocked(updates, cavs, preconds)
+		if err != nil || len(changes.changes) == 0 {
+			if !retryable(err) {
+				s.mu.Unlock()
+				return 0, err
+			}
+			// A write that changes nothing, or fails on what is there,
+			// answers only once the writes it was judged after are on
+			// disk.
+			rev, ok := s.settleUnlock()
+			if !ok {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			return rev, nil
+		}
+		rev, err := s.commitUnlock(changes.t, changes.changes)
+		if err == errRequeue {
+			continue
+		}
+		return rev, err
+	}
+}
+
+// judged is a write's changes and the commit time they were judged at.
+type judged struct {
+	t       int64
+	changes []Change
+}
+
+// retryable says whether a write's error rests on the relationships it
+// was judged against, so it may change once in-flight writes settle.
+func retryable(err error) bool {
+	return err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrPrecondition)
+}
+
+// judgeWriteLocked checks a write against the schema, its preconditions
+// and the relationships after the newest numbered revision, and returns
+// the changes it makes.
+func (s *Store) judgeWriteLocked(updates []Update, cavs []*caveatVal, preconds []Precondition) (judged, error) {
 	if s.schema == nil {
-		return 0, ErrNoSchema
+		return judged{}, ErrNoSchema
 	}
 	// Preconditions and existence are judged at the commit time the write
 	// will get, so a relationship that has expired by then counts as gone.
@@ -638,18 +690,18 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 			continue // deleting something the schema no longer allows is always fine
 		}
 		if err := checkAgainstCaveat(s.schema, u.Relationship, cavs[i].caveat()); err != nil {
-			return 0, fmt.Errorf("update %d: %w", i, err)
+			return judged{}, fmt.Errorf("update %d: %w", i, err)
 		}
 	}
 	if err := s.preconditionsLocked(preconds, t); err != nil {
-		return 0, err
+		return judged{}, err
 	}
 
 	var changes []Change
 	for i, u := range updates {
 		cur, alive, err := s.liveVersionLocked(u.Relationship, t)
 		if err != nil {
-			return 0, err
+			return judged{}, err
 		}
 		exp := expiryNano(u.ExpiresAt)
 		cv := cavs[i]
@@ -657,7 +709,7 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 		switch u.Op {
 		case OpCreate:
 			if alive {
-				return 0, fmt.Errorf("%w: %s already exists", ErrConflict, u.Relationship)
+				return judged{}, fmt.Errorf("%w: %s already exists", ErrConflict, u.Relationship)
 			}
 			changes = append(changes, touch)
 		case OpTouch:
@@ -672,17 +724,7 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 			}
 		}
 	}
-	if len(changes) == 0 {
-		return s.head, nil
-	}
-	prev := s.head
-	rev, err := s.persistLocked(t, changes, nil)
-	if err != nil {
-		return 0, err
-	}
-	s.applyChanges(rev, t, changes)
-	s.commitLocked(prev, rev)
-	return rev, nil
+	return judged{t: t, changes: changes}, nil
 }
 
 // persistLocked makes the next revision, committed at t, durable: the
@@ -773,20 +815,50 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	for {
+		s.mu.Lock()
+		s.awaitBarrierLocked()
+		j, partial, err := s.judgeDeleteLocked(req, limit)
+		if err != nil || len(j.changes) == 0 {
+			if !retryable(err) {
+				s.mu.Unlock()
+				return DeleteResult{}, err
+			}
+			rev, ok := s.settleUnlock()
+			if !ok {
+				continue
+			}
+			if err != nil {
+				return DeleteResult{}, err
+			}
+			return DeleteResult{Revision: rev}, nil
+		}
+		rev, err := s.commitUnlock(j.t, j.changes)
+		if err == errRequeue {
+			continue
+		}
+		if err != nil {
+			return DeleteResult{}, err
+		}
+		return DeleteResult{Revision: rev, Deleted: len(j.changes), Partial: partial}, nil
+	}
+}
+
+// judgeDeleteLocked checks a delete by filter's preconditions and finds
+// the relationships it deletes after the newest numbered revision.
+func (s *Store) judgeDeleteLocked(req DeleteRequest, limit int) (judged, bool, error) {
 	if s.schema == nil {
-		return DeleteResult{}, ErrNoSchema
+		return judged{}, false, ErrNoSchema
 	}
 	t := s.nextTimeLocked()
 	if err := s.preconditionsLocked(req.Preconditions, t); err != nil {
-		return DeleteResult{}, err
+		return judged{}, false, err
 	}
 	// Keep the limit+1 smallest matches in text order: enough to delete the
 	// first limit and to know whether more remain, in memory bounded by the
 	// limit however many relationships match.
 	h := &relHeap{}
-	err := s.scanLocked(s.head, t, req.Filter, func(st Stored) bool {
+	err := s.scanLocked(s.lastLocked(), t, req.Filter, func(st Stored) bool {
 		r := st.Relationship
 		if h.Len() <= limit {
 			heap.Push(h, r)
@@ -796,15 +868,12 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 		}
 		return true
 	})
-	if err != nil {
-		return DeleteResult{}, err
-	}
-	if h.Len() == 0 {
-		return DeleteResult{Revision: s.head}, nil
+	if err != nil || h.Len() == 0 {
+		return judged{}, false, err
 	}
 	partial := h.Len() > limit
 	if partial && !req.AllowPartial {
-		return DeleteResult{}, fmt.Errorf("%w: more than %d relationships match the filter; set allow_partial to delete them in pages", ErrPrecondition, limit)
+		return judged{}, false, fmt.Errorf("%w: more than %d relationships match the filter; set allow_partial to delete them in pages", ErrPrecondition, limit)
 	}
 	sort.Slice(*h, func(i, j int) bool { return compareText((*h)[i], (*h)[j]) < 0 })
 	matched := *h
@@ -815,14 +884,7 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 	for i, r := range matched {
 		changes[i] = Change{Op: OpDelete, Relationship: r}
 	}
-	prev := s.head
-	rev, err := s.persistLocked(t, changes, nil)
-	if err != nil {
-		return DeleteResult{}, err
-	}
-	s.applyChanges(rev, t, changes)
-	s.commitLocked(prev, rev)
-	return DeleteResult{Revision: rev, Deleted: len(changes), Partial: partial}, nil
+	return judged{t: t, changes: changes}, partial, nil
 }
 
 // relHeap is a max-heap in text order: its root is the last relationship
@@ -944,11 +1006,11 @@ func compareBytes(a, b Relationship, i int) int {
 	}
 }
 
-// preconditionsLocked checks preconditions at the head, less what has
-// expired by commit time t.
+// preconditionsLocked checks preconditions after the newest numbered
+// revision, less what has expired by commit time t.
 func (s *Store) preconditionsLocked(preconds []Precondition, t int64) error {
 	for i, p := range preconds {
-		found, err := s.anyLocked(s.head, t, p.Filter)
+		found, err := s.anyLocked(s.lastLocked(), t, p.Filter)
 		if err != nil {
 			return err
 		}
@@ -963,52 +1025,16 @@ func (s *Store) preconditionsLocked(preconds []Precondition, t int64) error {
 	return nil
 }
 
-// applyChanges applies the changes of revision rev, committed at t. A
-// touch closes the open version, if any, and opens one with the change's
-// expiry; a delete closes the open version.
+// applyChanges applies the changes of revision rev, committed at t, and
+// makes it the head.
 func (s *Store) applyChanges(rev Revision, t int64, changes []Change) {
-	if s.kv != nil {
-		// The MVCC holds them; only the head and its time move.
-		s.setTimeLocked(rev, t)
-		s.head = rev
-		return
-	}
-	for _, c := range changes {
-		r := c.Relationship
-		objs := s.byType[r.ResourceType]
-		if objs == nil {
-			objs = map[string]map[string]*entry{}
-			s.byType[r.ResourceType] = objs
-		}
-		ok := objectKey(r.ResourceID, r.Relation)
-		subs := objs[ok]
-		if subs == nil {
-			subs = map[string]*entry{}
-			objs[ok] = subs
-		}
-		sk := subjectKey(r)
-		e := subs[sk]
-		if v, ok := e.open(); ok {
-			v.deleted = rev
-			if v.expires != 0 {
-				s.expiring--
-			}
-		}
-		if c.Op == OpTouch {
-			if e == nil {
-				e = &entry{rel: r}
-				subs[sk] = e
-			}
-			exp := expiryNano(c.ExpiresAt)
-			e.versions = append(e.versions, version{created: rev, expires: exp, caveat: c.cav})
-			if exp != 0 {
-				s.expiring++
-			}
-		}
+	if s.kv == nil {
+		// An MVCC holds them; otherwise they go into the index.
+		s.indexChanges(rev, changes)
+		s.changes = append(s.changes, changes...)
 	}
 	s.setTimeLocked(rev, t)
 	s.head = rev
-	s.changes = append(s.changes, changes...)
 }
 
 // commitLocked publishes rev, the head after prev: it wakes watchers and,
@@ -1257,8 +1283,8 @@ func (s *Store) anyLocked(rev Revision, t int64, f Filter) (bool, error) {
 	return found, err
 }
 
-// liveVersionLocked returns r's version when it exists at the head and
-// has not expired by commit time t.
+// liveVersionLocked returns r's version when it exists after the newest
+// numbered revision and has not expired by commit time t.
 func (s *Store) liveVersionLocked(r Relationship, t int64) (version, bool, error) {
 	if s.kv != nil {
 		return s.kvLive(r, t)
@@ -1353,7 +1379,7 @@ func (s *Store) liveLocked(t int64) []Stored {
 	for _, objs := range s.byType {
 		for _, subs := range objs {
 			for _, e := range subs {
-				if v, ok := e.liveAt(t); ok {
+				if v, ok := e.visibleAt(s.head, t); ok {
 					out = append(out, e.stored(v))
 				}
 			}

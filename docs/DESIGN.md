@@ -558,10 +558,49 @@ every byte of such a record to check that. A page of 1,000 from a type with
 100,000 relationships takes about 15 to 20 ms, almost all of it the scan of
 the type that `relationships/read` also does (`BenchmarkDeleteByFilter`).
 
-The cost is write throughput: fsync per write under the store lock caps it at
-the disk's sync rate. Group commit (batching concurrent writes into one fsync)
-is the next step if write volume needs it. Checks are unaffected, because reads
-take a shared lock.
+### Relationship writes share fsyncs
+
+Relationship writes and deletes by filter on the log (`GRANTD_STORAGE=log`,
+the default) reach the log's group commit (#92, `internal/authz/store/commit.go`).
+Under the store lock a write is judged, numbered, queued on the `Ordered`
+log and put into the index as versions created after the head: snapshot
+reads at the head cannot see them yet, while the next write's existence
+checks and preconditions, which look at open versions and at the newest
+numbered revision, already do. The writer waits for the disk outside the
+lock, so writers that arrive meanwhile go into the next group with one
+fsync. Whichever writer finds the oldest in-flight write on disk publishes
+it and every written one after it, in revision order: the head moves,
+watchers wake and the change feed grows. A writer returns only once its
+revision is published, so it reads its own write.
+
+When a group fails, the ordered log fails every write queued behind it.
+The writer that finds the failed write at the front takes every in-flight
+write back out of the index, newest first (the version it opened goes, the
+version it closed opens again, the expiry count with them), fails them all
+and resumes the log, so the next write takes the failed revision and
+nothing that failed is read, replayed or listed by `Changes`. An answer
+judged on in-flight writes that might not reach the disk would be wrong,
+so a write that changes nothing, conflicts or misses a precondition while
+others are in flight answers only once they are on disk, and is judged
+again if any failed. Schema writes and `Close` wait until nothing is in
+flight and hold new writes back meanwhile, so a schema is never judged
+against unpublished relationships.
+
+`BenchmarkWriteParallel`, one-relationship writes, every write fsynced, 4
+vCPU, the same disk (µs per write, before → after):
+
+| writers | before | after | fsyncs/write |
+|---|---|---|---|
+| 4 | 98 | 43 | 0.42 |
+| 16 | 97 | 19 | 0.14 |
+| 64 | 95 | 11 | 0.060 |
+| 256 | 83 | 11 | 0.051 |
+
+Checks are unaffected, because reads take a shared lock. A store on an
+MVCC (`GRANTD_STORAGE=disk`) still judges and commits each write under the
+lock, because its existence checks and preconditions read the MVCC at the
+head; the disk store's own group commit (above) covers concurrent commits
+of other writers to the same store.
 
 ### Schema changes and dry runs
 

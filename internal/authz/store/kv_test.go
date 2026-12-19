@@ -31,6 +31,7 @@ var indexOnly = map[string]string{
 	"TestBadExpiringCheckpointIsRefused":         "writes bad JSON log checkpoints",
 	"TestBrokenLogRefusesWrites":                 "closes the log file under the store",
 	"TestCaveatRecovery":                         "reads the JSON log",
+	"TestConcurrentWritesUnderFaults":            "injects faults into the JSON log's writes",
 	"TestCorruptionInTheMiddleIsFatal":           "damages the JSON log",
 	"TestCrashAtEveryByte":                       "cuts the JSON log",
 	"TestDeleteByFilterCrashAtEveryByte":         "cuts the JSON log",
@@ -38,11 +39,15 @@ var indexOnly = map[string]string{
 	"TestDeleteByFilterOnBrokenLog":              "closes the log file under the store",
 	"TestExpiredVersionsAreCollected":            "looks inside the in-memory index",
 	"TestExpiryRecovery":                         "reads the JSON log",
+	"TestFailedGroupTakesBackInflightWrites":     "holds and fails the JSON log's fsyncs",
 	"TestGarbageCollection":                      "looks inside the in-memory index",
+	"TestJudgedAfterInflightWrites":              "holds the JSON log's fsyncs",
 	"TestOpenFailsWhenCheckpointCannotBeWritten": "blocks the JSON log's checkpoint",
 	"TestRecovery":                               "expects a restart to checkpoint away history, which an MVCC keeps",
+	"TestSchemaWriteWaitsForInflightWrites":      "holds the JSON log's fsyncs",
 	"TestTornTailIsDropped":                      "cuts the JSON log",
 	"TestWriteFaultsLeaveRecoverableLog":         "injects faults into the JSON log's writes",
+	"TestWritesShareFsyncs":                      "holds the JSON log's fsyncs",
 }
 
 func inChild(t *testing.T) {
@@ -86,7 +91,7 @@ func TestOnStorage(t *testing.T) {
 func TestIndexOnlyTestsExist(t *testing.T) {
 	inChild(t)
 	src := ""
-	for _, f := range []string{"caveat_test.go", "delete_test.go", "expiry_test.go", "fault_test.go", "store_test.go"} {
+	for _, f := range []string{"caveat_test.go", "delete_test.go", "expiry_test.go", "fault_test.go", "group_test.go", "store_test.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

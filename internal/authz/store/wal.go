@@ -83,7 +83,9 @@ func HasLog(dir string) (bool, error) {
 	return false, nil
 }
 
-var walOptions = wal.Options[walRecord]{Sync: wal.SyncAlways, MaxRecord: maxRecordSize}
+// The stream is Ordered: relationship writes number their records under
+// the store's lock and wait for the disk outside it (see commit.go).
+var walOptions = wal.Options[walRecord]{Sync: wal.SyncAlways, MaxRecord: maxRecordSize, Ordered: true}
 
 // walLog is the store's stream; f is the open stream.
 type walLog struct {
@@ -111,8 +113,11 @@ func openWAL(dir string, apply func(walRecord) error) (*walLog, error) {
 	return &walLog{f: f}, nil
 }
 
+// append writes rec and waits for it, with nothing else in flight: a
+// failure stops the ordered stream, which takes appends again at once.
 func (w *walLog) append(rec walRecord) error {
 	if err := w.f.Append(rec); err != nil {
+		w.f.Resume()
 		return fmt.Errorf("%w: write-ahead log: %v", ErrUnavailable, err)
 	}
 	return nil
