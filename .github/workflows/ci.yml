@@ -146,6 +146,13 @@ jobs:
                 -map github.com/laiwf94/authz/internal/agents/metrics=github.com/laiwf94/authz/internal/platform/metrics \
                 internal/agents/testdata/toolgate-suite.txt
           go test -race -count=3 -run '^TestMCP(Approval|TwoPersonApproval|Retention)?SurvivesSIGKILL$' ./cmd/authz
+      # The attack corpus (#102): SSRF, path traversal, encoding, Unicode,
+      # tool poisoning, rug pulls, session hijack, login CSRF and token
+      # confusion against sign-in, checks and tool calls, each case run
+      # against the real component and logged with the control that
+      # stopped it; test/attacks. It also runs once in the Test step.
+      - name: Attack corpus
+        run: go test -race -count=1 -v -run '^(TestAttackCorpus|TestCorpusComplete|TestControlsExist)$' ./test/attacks
       # Every _test.go file of the three pre-merge trees must have moved with
       # only its import block and package clause changed, apart from the
       # lines listed in scripts/testbody-allow.txt, and every package must
