@@ -17,7 +17,7 @@ import (
 func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
 	here := s.site(r, rt)
-	sess, err := s.currentSession(r, &here)
+	sess, err := s.currentSession(r, here)
 	if err != nil {
 		renderPage(w, http.StatusOK, "loggedout", map[string]any{"Title": "Signed out"})
 		return
@@ -55,7 +55,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if rd, err := rt.redirects.Validate(r.PostForm.Get("rd")); err == nil {
 		done = rd
 	}
-	sess, err := s.currentSession(r, &here)
+	sess, err := s.currentSession(r, here)
 	if err != nil {
 		// Nothing to end; clearing a stale cookie is harmless.
 		clearCookie(w, here.cookie, here.domain, http.SameSiteLaxMode)
@@ -84,7 +84,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if u := p.oidc.EndSessionURL(r.Context(), p.postLogout); u != "" {
 			done = u
 		}
-	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, &here, p, sess, done) {
+	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, here, p, sess, done) {
 		return
 	}
 	http.Redirect(w, r, done, http.StatusSeeOther)

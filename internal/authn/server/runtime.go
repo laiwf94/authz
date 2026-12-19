@@ -35,6 +35,8 @@ type runtime struct {
 	// clientRings are the key rings of the providers that authenticate
 	// with private_key_jwt, published at /jwks/client.
 	clientRings []*keys.Ring
+	// def is the default site (Server.defaultSite), set by Reload.
+	def *site
 }
 
 type provider struct {

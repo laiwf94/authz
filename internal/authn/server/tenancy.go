@@ -225,12 +225,12 @@ type scopeSite struct {
 
 // site returns where r is served. rt gives the cookie domain and, without
 // tenancy, the public URL.
-func (s *Server) site(r *http.Request, rt *runtime) site {
+func (s *Server) site(r *http.Request, rt *runtime) *site {
 	ss, _ := r.Context().Value(siteKey{}).(*scopeSite)
 	if ss == nil {
 		return s.defaultSite(rt)
 	}
-	st := site{scope: ss.res.Scope, public: ss.res.PublicURL, tag: ss.store.tag, sessions: ss.store.sessions}
+	st := &site{scope: ss.res.Scope, public: ss.res.PublicURL, tag: ss.store.tag, sessions: ss.store.sessions}
 	st.origin = originOf(st.public)
 	host := strings.TrimPrefix(st.origin, "https://")
 	if d := rt.cfg.CookieDomain; d != "" && (host == d || strings.HasSuffix(host, "."+d)) {
@@ -246,9 +246,13 @@ func (s *Server) site(r *http.Request, rt *runtime) site {
 
 // defaultSite is the site of the configuration's public URL with
 // Options.Sessions: every public request without tenancy, and the admin
-// API with it.
-func (s *Server) defaultSite(rt *runtime) site {
-	return site{public: rt.cfg.PublicURL, origin: rt.public.Scheme + "://" + rt.public.Host,
+// API with it. Reload builds it once per runtime, so a request without
+// tenancy allocates nothing for it.
+func (s *Server) defaultSite(rt *runtime) *site {
+	if rt.def != nil {
+		return rt.def
+	}
+	return &site{public: rt.cfg.PublicURL, origin: rt.public.Scheme + "://" + rt.public.Host,
 		cookie: sessionCookieName(rt), domain: rt.cfg.CookieDomain, sessions: s.sessions}
 }
 

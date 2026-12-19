@@ -241,7 +241,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, p.id, a.id, reasonOf(err), err)
 		return
 	}
-	s.setLoginCookie(w, r, &here, st, sameSite)
+	s.setLoginCookie(w, r, here, st, sameSite)
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
@@ -344,7 +344,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	here := s.site(r, rt)
 	pid := r.PathValue("provider")
 	q := r.URL.Query()
-	st, reason := s.takeLoginState(w, r, &here, config.ProviderOIDC, pid, q.Get("state"), http.SameSiteLaxMode)
+	st, reason := s.takeLoginState(w, r, here, config.ProviderOIDC, pid, q.Get("state"), http.SameSiteLaxMode)
 	if st == nil {
 		s.loginFailed(w, r, rt, pid, "", reason, nil)
 		return
@@ -365,7 +365,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, pid, st.App, reasonOf(err), err)
 		return
 	}
-	s.finishLogin(w, r, rt, &here, st, res.Identity, session.Extra{Refresh: res.RefreshToken, SID: res.SessionID,
+	s.finishLogin(w, r, rt, here, st, res.Identity, session.Extra{Refresh: res.RefreshToken, SID: res.SessionID,
 		AuthTime: res.AuthTime, ACR: res.ACR}, http.StatusFound)
 }
 
@@ -387,7 +387,7 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, pid, "", "malformed_response", err)
 		return
 	}
-	st, reason := s.takeLoginState(w, r, &here, config.ProviderSAML, pid, r.PostForm.Get("RelayState"), http.SameSiteNoneMode)
+	st, reason := s.takeLoginState(w, r, here, config.ProviderSAML, pid, r.PostForm.Get("RelayState"), http.SameSiteNoneMode)
 	if st == nil {
 		s.loginFailed(w, r, rt, pid, "", reason, nil)
 		return
@@ -405,7 +405,7 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 	// 303 turns the IdP's POST into a GET of the return URL.
 	// The SessionIndex is kept and indexed like an OpenID Connect sid, so a
 	// LogoutRequest naming it ends this session.
-	s.finishLogin(w, r, rt, &here, st, res.Identity, session.Extra{NotAfter: res.SessionNotOnOrAfter, SID: res.SessionIndex,
+	s.finishLogin(w, r, rt, here, st, res.Identity, session.Extra{NotAfter: res.SessionNotOnOrAfter, SID: res.SessionIndex,
 		AuthTime: res.AuthnInstant, ACR: res.AuthnContextClassRef}, http.StatusSeeOther)
 }
 

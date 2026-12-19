@@ -167,13 +167,13 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 	if a.bearer != nil {
 		if c, present := readAccessCredential(r); present {
 			c.cert = s.forwardedCert(r, a)
-			s.forwardBearer(w, r, rt, &here, a, &m, c, requestFor(r, orig))
+			s.forwardBearer(w, r, rt, here, a, &m, c, requestFor(r, orig))
 			return
 		}
 	}
 	_, ssp := trace.Start(r.Context(), "authn.session")
 	sessStart := time.Now()
-	sess, err := s.liveSession(r, rt, &here)
+	sess, err := s.liveSession(r, rt, here)
 	s.stages.session.Since(sessStart, false)
 	if ssp != nil {
 		ssp.SetBool("authn.signed_in", err == nil)
@@ -231,7 +231,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			}
 		}
 		if policy.IsStepUp(reason) {
-			s.stepUp(w, r, rt, &here, a, &m, sess, orig, redirect, d.StepUp, reason, attrs)
+			s.stepUp(w, r, rt, here, a, &m, sess, orig, redirect, d.StepUp, reason, attrs)
 			return
 		}
 		if reason == policy.CheckUnavailable {
@@ -500,15 +500,15 @@ type upstreamClaims struct {
 // lifetime has passed.
 func (s *Server) upstreamToken(rt *runtime, issuer string, sess *session.Session, appID string) (string, error) {
 	id := &sess.Identity
-	return s.cachedUpstream(rt, issuer, sess.ID+"\x00"+appID, sess.ExpiresAt, upstreamClaims{Audience: appID, Subject: id.Subject,
+	return s.cachedUpstream(rt, issuer, issuer+"\x00"+sess.ID+"\x00"+appID, sess.ExpiresAt, upstreamClaims{Audience: appID, Subject: id.Subject,
 		Email: id.Email, Name: id.Name, Groups: id.Groups, Provider: id.Provider, SessionID: sess.ID})
 }
 
 // cachedUpstream signs c, valid for the upstream token lifetime but not
-// past notAfter, or returns the token signed for key by issuer until half
-// its lifetime has passed. It sets the issuer and the time claims.
+// past notAfter, or returns the token signed for key until half its
+// lifetime has passed. It sets the issuer and the time claims; key must
+// start with the issuer, so scopes never share a cached token.
 func (s *Server) cachedUpstream(rt *runtime, issuer, key string, notAfter time.Time, c upstreamClaims) (string, error) {
-	key = issuer + "\x00" + key
 	now := s.now()
 	sg := s.upstreamKeys().signer
 	s.tokenMu.Lock()

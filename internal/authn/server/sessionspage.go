@@ -31,7 +31,7 @@ const pageTime = "2 Jan 2006 15:04 UTC"
 func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
 	here := s.site(r, rt)
-	sess, err := s.liveSession(r, rt, &here)
+	sess, err := s.liveSession(r, rt, here)
 	if err != nil {
 		s.errorPage(w, r, http.StatusUnauthorized, "You are not signed in",
 			"Sign in to an application first, then come back to see your sessions.", "")
@@ -79,7 +79,7 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "bad form")
 		return
 	}
-	sess, err := s.liveSession(r, rt, &here)
+	sess, err := s.liveSession(r, rt, here)
 	if err != nil {
 		writeError(w, r, http.StatusUnauthorized, "unauthenticated", "not signed in")
 		return

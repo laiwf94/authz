@@ -444,7 +444,7 @@ func (s *Server) allowBearer(w http.ResponseWriter, r *http.Request, rt *runtime
 func (s *Server) bearerUpstreamToken(rt *runtime, issuer, raw string, at *oidc.AccessToken, appID string) (string, error) {
 	sum := sha256.Sum256([]byte(raw))
 	id := &at.Identity
-	return s.cachedUpstream(rt, issuer, "at\x00"+hex.EncodeToString(sum[:])+"\x00"+appID, at.Expiry, upstreamClaims{
+	return s.cachedUpstream(rt, issuer, issuer+"\x00at\x00"+hex.EncodeToString(sum[:])+"\x00"+appID, at.Expiry, upstreamClaims{
 		Audience: appID, Subject: id.Subject, Email: id.Email, Name: id.Name, Groups: id.Groups,
 		Provider: id.Provider, ClientID: id.ClientID, Scope: strings.Join(id.Scopes, " ")})
 }

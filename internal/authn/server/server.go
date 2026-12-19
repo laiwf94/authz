@@ -216,6 +216,7 @@ func (s *Server) Reload(ctx context.Context) error {
 			if s.tenants != nil {
 				s.tenants.setTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
 			}
+			rt.def = s.defaultSite(rt)
 			s.rt.Store(rt)
 			s.audit(ctx, audit.Envelope{Action: "config.load"},
 				audit.ConfigLoaded{Providers: len(rt.providers), Apps: len(rt.apps)},

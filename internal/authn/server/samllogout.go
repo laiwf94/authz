@@ -78,7 +78,7 @@ func (s *Server) handleSAMLLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runtime, p *provider, in *saml.Inbound) {
 	req := in.Request
 	here := s.site(r, rt)
-	cur, _ := s.currentSession(r, &here)
+	cur, _ := s.currentSession(r, here)
 	var ended []session.Ended
 	var perr error
 	if len(req.SessionIndexes) == 0 {
@@ -124,7 +124,7 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runti
 // provider's LogoutResponse.
 func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, p *provider, in *saml.Inbound) {
 	here := s.site(r, s.rt.Load())
-	st, reason := s.takeLoginState(w, r, &here, kindSAMLLogout, p.id, in.RelayState, http.SameSiteNoneMode)
+	st, reason := s.takeLoginState(w, r, here, kindSAMLLogout, p.id, in.RelayState, http.SameSiteNoneMode)
 	if st == nil {
 		s.samlLogoutRejected(w, r, p.id, reason, errors.New("no pending logout for this RelayState"))
 		return
