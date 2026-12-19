@@ -229,9 +229,16 @@ type Store struct {
 	base  storage.Revision
 	based bool
 	ownKV bool
+	// kvLast is the MVCC revision of the store's newest published commit
+	// to the scope, which last wrote its time row (0: none). pending holds
+	// the newest change of every relationship an in-flight write changes,
+	// which later writes are judged on (see commit.go).
+	kvLast  storage.Revision
+	pending map[Relationship]pendingChange
 	// inflight holds, in revision order, the writes queued on the
-	// write-ahead log whose outcome is not published yet; barrier, while
-	// set, keeps new writes waiting for it to close (see commit.go).
+	// write-ahead log or the MVCC whose outcome is not published yet;
+	// barrier, while set, keeps new writes waiting for it to close (see
+	// commit.go).
 	inflight []*inflightWrite
 	barrier  chan struct{}
 }
@@ -1246,12 +1253,18 @@ func (s *Store) ReadStored(rev Revision, f Filter, after string, limit int) ([]S
 }
 
 // scanLocked calls fn with each relationship matching f in the snapshot at
-// rev, committed at t, until fn returns false.
+// rev, committed at t, until fn returns false. A rev past the head is the
+// newest numbered revision, which in-flight writes make.
 func (s *Store) scanLocked(rev Revision, t int64, f Filter, fn func(Stored) bool) error {
 	if s.kv != nil {
-		return s.kvScan(rev, t, filterPrefix(f), f.matches, func(r Relationship, v version) bool {
+		stored := func(r Relationship, v version) bool {
 			return fn(Stored{Relationship: r, ExpiresAt: expiryTime(v.expires), Caveat: v.caveat.caveat()})
-		})
+		}
+		if rev > s.head {
+			// After the newest numbered revision, for a write's judgment.
+			return s.kvScanLatest(t, f, stored)
+		}
+		return s.kvScan(rev, t, filterPrefix(f), f.matches, stored)
 	}
 	objs := s.byType[f.ResourceType]
 	visit := func(subs map[string]*entry) bool {
@@ -1287,7 +1300,7 @@ func (s *Store) anyLocked(rev Revision, t int64, f Filter) (bool, error) {
 // numbered revision and has not expired by commit time t.
 func (s *Store) liveVersionLocked(r Relationship, t int64) (version, bool, error) {
 	if s.kv != nil {
-		return s.kvLive(r, t)
+		return s.kvLiveLocked(r, t)
 	}
 	v, ok := s.lookup(r).liveAt(t)
 	return v, ok, nil

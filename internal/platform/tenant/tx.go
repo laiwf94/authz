@@ -202,6 +202,24 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 	return derr
 }
 
+// Require makes the commit of an Update or Enqueue conditional on the
+// row parts in space sp having been last written at revision rev (zero:
+// not existing), judged after every commit numbered before it, in place of
+// what a Get of the row read. It lets a caller that knows of commits not
+// yet published, its own, condition on them. A read-only transaction
+// fails with ErrReadOnly.
+func (tx *Tx) Require(sp storage.Space, rev storage.Revision, parts ...string) error {
+	if !tx.writable && !tx.done {
+		return ErrReadOnly
+	}
+	k, err := tx.rowKey(sp, parts)
+	if err != nil {
+		return err
+	}
+	tx.reads[string(k)] = rev
+	return nil
+}
+
 // Put sets the row parts in space sp to value.
 func (tx *Tx) Put(sp storage.Space, value []byte, parts ...string) error {
 	if !tx.writable && !tx.done {
@@ -367,36 +385,65 @@ func (s *Store) ViewAt(scope Scope, rev storage.Revision, fn func(*Tx) error) er
 
 // Update runs fn in a transaction on scope and commits its writes when it
 // returns nil, together with checks that the scope is still enabled and
-// that every row fn read with Get is unchanged. If another commit got in
-// first, fn runs again on a new transaction, up to the store's retries; it
-// must not have effects outside the Tx. Update returns the commit's
-// revision, or the revision read when fn wrote nothing.
+// that every row fn read with Get, or named with Require, is unchanged.
+// If another commit got in first, fn runs again on a new transaction, up
+// to the store's retries; it must not have effects outside the Tx. Update
+// returns the commit's revision, or the revision read when fn wrote
+// nothing.
 func (s *Store) Update(scope Scope, fn func(*Tx) error) (storage.Revision, error) {
+	rev, wait, err := s.Enqueue(scope, fn)
+	if err != nil {
+		return 0, err
+	}
+	if err := wait(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// Enqueue is Update in two halves, on an MVCC that is a
+// storage.Pipeliner: it numbers the commit's revision and returns it with
+// wait, which must be called exactly once and returns once the revision is
+// published or failed. Conditions are judged after every commit numbered
+// before it, published or not, so a caller that enqueues under a lock of
+// its own can wait for the disk outside it. On any other MVCC the commit
+// is made at once and wait returns nil. When fn writes nothing, the
+// revision is the one read and wait returns nil.
+func (s *Store) Enqueue(scope Scope, fn func(*Tx) error) (storage.Revision, func() error, error) {
+	p, pipelined := s.m.(storage.Pipeliner)
 	for attempt := 0; ; attempt++ {
 		tx, conds, err := s.open(scope, true)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		err = fn(tx)
 		tx.done = true
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if tx.b.Len() == 0 {
-			return tx.r.Revision(), nil
+			return tx.r.Revision(), noWait, nil
 		}
 		for k, rev := range tx.reads {
 			conds = append(conds, storage.Condition{Key: []byte(k), Kind: storage.ModRevisionIs, Revision: rev})
 		}
-		rev, err := s.m.Commit(&tx.b, conds...)
+		var rev storage.Revision
+		wait := noWait
+		if pipelined {
+			rev, wait, err = p.Enqueue(&tx.b, conds...)
+		} else {
+			rev, err = s.m.Commit(&tx.b, conds...)
+		}
 		if err == nil {
-			return rev, nil
+			return rev, wait, nil
 		}
 		if !errors.Is(err, storage.ErrConflict) || attempt >= s.retries {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 }
+
+func noWait() error { return nil }
 
 // Usable reports whether scope exists and is enabled at the head: nil, or
 // an error wrapping ErrInvalid, ErrNotFound or ErrDisabled. It costs what

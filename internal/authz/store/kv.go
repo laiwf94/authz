@@ -224,6 +224,7 @@ func (s *Store) openKV(ts *tenant.Store, scope tenant.Scope) error {
 			s.base = tx.Revision()
 		}
 		last = max(mod, s.base)
+		s.kvLast = mod
 		return nil
 	})
 	if err != nil {
@@ -305,9 +306,41 @@ func (s *Store) kvView(rev Revision, fn func(*tenant.Tx) error) error {
 
 // kvCommit commits the changes, the schema source when src is not nil,
 // and commit time t as one tenant transaction, and returns the store
-// revision it committed.
+// revision it committed. Nothing may be in flight.
 func (s *Store) kvCommit(t int64, changes []Change, src *string) (Revision, error) {
-	mrev, err := s.ts.Update(s.scope, func(tx *tenant.Tx) error {
+	rev, wait, err := s.kvEnqueue(t, changes, src)
+	if err != nil {
+		return 0, storageErr(err)
+	}
+	if err := wait(); err != nil {
+		return 0, storageErr(err)
+	}
+	s.kvPublished(rev)
+	return rev, nil
+}
+
+// kvEnqueue numbers the next revision on the MVCC, after the newest
+// numbered one, and queues its commit of the changes, the schema source
+// when src is not nil, and commit time t, as one tenant transaction.
+// wait, which must be called exactly once without s.mu, reports whether
+// it reached the disk.
+//
+// The commit is conditioned on the scope's time row having been last
+// written by the newest commit the store numbered, in flight or published:
+// the store judged the write on exactly the rows those commits leave. A
+// commit of another writer of the scope fails it, and so does the failure
+// of an in-flight commit it was judged after, once the MVCC has taken that
+// one back. Errors are the MVCC's: one wrapping storage.ErrConflict means
+// the write must be judged again once the in-flight writes settle.
+func (s *Store) kvEnqueue(t int64, changes []Change, src *string) (Revision, func() error, error) {
+	after := s.kvLast
+	if n := len(s.inflight); n > 0 {
+		after = storage.Revision(s.inflight[n-1].rev) + s.base
+	}
+	mrev, wait, err := s.ts.Enqueue(s.scope, func(tx *tenant.Tx) error {
+		if err := tx.Require(storage.SpaceSchemas, after, timeRow...); err != nil {
+			return err
+		}
 		for _, c := range changes {
 			var err error
 			if c.Op == OpDelete {
@@ -332,17 +365,112 @@ func (s *Store) kvCommit(t int64, changes []Change, src *string) (Revision, erro
 		return tx.Put(storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, uint64(t)), timeRow...)
 	})
 	if err != nil {
-		return 0, storageErr(err)
+		return 0, nil, err
 	}
-	if mrev <= storage.Revision(s.head)+s.base {
-		return 0, fmt.Errorf("%w: storage committed revision %d, not after the head %d", ErrUnavailable, mrev, storage.Revision(s.head)+s.base)
+	if last := storage.Revision(s.lastLocked()) + s.base; mrev <= last {
+		// The condition makes this impossible; never publish it.
+		werr := wait()
+		return 0, nil, fmt.Errorf("storage committed revision %d, not after the newest numbered %d (%v)", mrev, last, werr)
 	}
-	s.based = true
-	return Revision(mrev - s.base), nil
+	return Revision(mrev - s.base), wait, nil
 }
 
-// kvLive returns r's version when it exists, unexpired, for a write
-// committed at t.
+// kvPublished records that rev, a commit of the store, is published: the
+// scope records its base and its time row was last written at rev.
+func (s *Store) kvPublished(rev Revision) {
+	s.based = true
+	s.kvLast = storage.Revision(rev) + s.base
+}
+
+// kvPending returns r's change in the newest in-flight write that changes
+// it: the version it opened at its revision, or ok false for a delete.
+// found is false when no in-flight write changes r.
+func (s *Store) kvPending(r Relationship) (v version, ok, found bool) {
+	p, found := s.pending[r]
+	if !found {
+		return version{}, false, false
+	}
+	if p.op == OpDelete {
+		return version{}, false, true
+	}
+	return version{created: p.rev, expires: p.expires, caveat: p.cav}, true, true
+}
+
+// pendingChange is the newest in-flight change of a relationship on an
+// MVCC store.
+type pendingChange struct {
+	rev     Revision
+	op      Op
+	expires int64
+	cav     *caveatVal
+}
+
+// kvQueue adds the changes of in-flight revision rev to the pending
+// changes, which the store judges later writes on, as the index holds an
+// in-flight write's versions for the write-ahead log.
+func (s *Store) kvQueue(rev Revision, changes []Change) {
+	if s.pending == nil {
+		s.pending = make(map[Relationship]pendingChange, len(changes))
+	}
+	for _, c := range changes {
+		s.pending[c.Relationship] = pendingChange{rev: rev, op: c.Op, expires: expiryNano(c.ExpiresAt), cav: c.cav}
+	}
+}
+
+// kvUnqueue drops the pending changes of revision rev, now published or
+// failed, that no later in-flight write replaced.
+func (s *Store) kvUnqueue(rev Revision, changes []Change) {
+	for _, c := range changes {
+		if p, ok := s.pending[c.Relationship]; ok && p.rev == rev {
+			delete(s.pending, c.Relationship)
+		}
+	}
+}
+
+// kvLiveLocked returns r's version when it exists, unexpired, for a write
+// committed at t after the newest numbered revision: its newest in-flight
+// change, or else what the MVCC holds at the head.
+func (s *Store) kvLiveLocked(r Relationship, t int64) (version, bool, error) {
+	if v, ok, found := s.kvPending(r); found {
+		if !ok || (v.expires != 0 && t >= v.expires) {
+			return version{}, false, nil
+		}
+		return v, true, nil
+	}
+	return s.kvLive(r, t)
+}
+
+// kvScanLatest is kvScan after the newest numbered revision: the head's
+// rows that no in-flight write changes, then the relationships in-flight
+// writes leave in place that match f, in no particular order.
+func (s *Store) kvScanLatest(t int64, f Filter, fn func(Relationship, version) bool) error {
+	stopped := false
+	err := s.kvScan(s.head, t, filterPrefix(f), func(r Relationship) bool {
+		_, changed := s.pending[r]
+		return !changed && f.matches(r)
+	}, func(r Relationship, v version) bool {
+		if !fn(r, v) {
+			stopped = true
+			return false
+		}
+		return true
+	})
+	if err != nil || stopped {
+		return err
+	}
+	for r, p := range s.pending {
+		if p.op == OpDelete || !f.matches(r) || (p.expires != 0 && t >= p.expires) {
+			continue
+		}
+		if !fn(r, version{created: p.rev, expires: p.expires, caveat: p.cav}) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// kvLive returns r's version when it exists at the head, unexpired, for
+// a write committed at t.
 func (s *Store) kvLive(r Relationship, t int64) (v version, ok bool, err error) {
 	err = s.kvView(s.head, func(tx *tenant.Tx) error {
 		val, mod, found, err := tx.GetRevision(storage.SpaceRelationships, relParts(r)...)

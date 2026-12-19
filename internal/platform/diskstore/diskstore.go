@@ -146,6 +146,9 @@ type Options struct {
 	// DisableAutoCompaction stops background compactions, and commits no
 	// longer wait on level 0; CompactAll still compacts.
 	DisableAutoCompaction bool
+	// LogFile opens the log files; nil opens them on the file system. A
+	// seam for tests that hold or fail the log's writes and fsyncs.
+	LogFile func(path string, flag int) (wal.File, error)
 }
 
 func (o Options) withDefaults() Options {
@@ -375,9 +378,13 @@ type Store struct {
 	cdone chan struct{}
 }
 
-var _ storage.MVCC = (*Store)(nil)
+var _ storage.Pipeliner = (*Store)(nil)
 
 func (s *Store) walOptions() wal.Options[record] {
+	open := openLog
+	if s.opts.LogFile != nil {
+		open = s.opts.LogFile
+	}
 	return wal.Options[record]{
 		Codec:     codec{},
 		Sync:      s.opts.Sync,
@@ -387,7 +394,7 @@ func (s *Store) walOptions() wal.Options[record] {
 		// A commit numbers its revision when it enqueues its record:
 		// a record that fails must take every record behind it with it.
 		Ordered:  true,
-		OpenFile: openLog,
+		OpenFile: open,
 	}
 }
 
@@ -778,12 +785,29 @@ func (s *Store) Snapshot(rev storage.Revision) (storage.Reader, error) {
 // back to its head (see settleLocked), so the log never holds a revision
 // whose predecessor is missing and a failed revision is never read.
 func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Revision, error) {
-	if err := b.Validate(); err != nil {
+	rev, wait, err := s.Enqueue(b, conds...)
+	if err != nil {
 		return 0, err
+	}
+	if err := wait(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// Enqueue is the first half of Commit: it checks the conditions, numbers
+// the revision, enqueues the log record and inserts the versions, under
+// writeMu. wait is the second: it waits for the log, publishes the
+// revision in order and rotates a full memtable. A caller that enqueues
+// under a lock of its own gets its revisions in that lock's order and
+// shares fsyncs with the commits that arrive while it waits outside it.
+func (s *Store) Enqueue(b *storage.Batch, conds ...storage.Condition) (storage.Revision, func() error, error) {
+	if err := b.Validate(); err != nil {
+		return 0, nil, err
 	}
 	for _, c := range conds {
 		if err := c.Validate(); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 	muts := b.Effective()
@@ -792,12 +816,18 @@ func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Re
 	rev, m, c, err := s.enqueue(muts, conds)
 	s.writeMu.Unlock()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	if err := s.publish(rev, readyCommit{m, muts}, c.Wait()); err != nil {
-		return 0, fmt.Errorf("diskstore: write-ahead log: %w", err)
-	}
+	return rev, func() error { return s.finish(rev, m, muts, c) }, nil
+}
 
+// finish waits for the log record of rev, which enqueue queued, publishes
+// rev once every earlier revision is, and rotates the memtable when it is
+// full.
+func (s *Store) finish(rev storage.Revision, m *memtable, muts []storage.Mutation, c *wal.Commit) error {
+	if err := s.publish(rev, readyCommit{m, muts}, c.Wait()); err != nil {
+		return fmt.Errorf("diskstore: write-ahead log: %w", err)
+	}
 	if m.size.Load() >= s.opts.MemtableSize {
 		s.writeMu.Lock()
 		s.mu.RLock()
@@ -810,7 +840,7 @@ func (s *Store) Commit(b *storage.Batch, conds ...storage.Condition) (storage.Re
 		}
 		s.writeMu.Unlock()
 	}
-	return rev, nil
+	return nil
 }
 
 // enqueue checks conds, numbers the next revision, enqueues its log record

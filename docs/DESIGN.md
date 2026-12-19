@@ -596,11 +596,47 @@ vCPU, the same disk (µs per write, before → after):
 | 64 | 95 | 11 | 0.060 |
 | 256 | 83 | 11 | 0.051 |
 
-Checks are unaffected, because reads take a shared lock. A store on an
-MVCC (`GRANTD_STORAGE=disk`) still judges and commits each write under the
-lock, because its existence checks and preconditions read the MVCC at the
-head; the disk store's own group commit (above) covers concurrent commits
-of other writers to the same store.
+Checks are unaffected, because reads take a shared lock.
+
+A store on an MVCC (`GRANTD_STORAGE=disk`) leaves the lock before the
+fsync the same way, through the disk store's commit queue. The disk store
+implements `storage.Pipeliner`: `Enqueue` checks a commit's conditions
+after every commit numbered before it, published or not, numbers it and
+queues it, and the `wait` it returns waits for the log and publishes in
+order (`Commit` is the two together). `tenant.Store.Enqueue` is `Update`
+split the same way, and `Tx.Require` conditions a commit on a row's
+revision as the caller knows it. Under the store lock a write is judged on
+the rows at the head with the newest change of every relationship an
+in-flight write changes on top (the counterpart of the versions an
+in-flight write puts into the index), numbered by the disk store, which
+gives revisions in lock order, and the writer waits for the disk outside
+the lock. Every commit is conditioned on the scope's time row having been
+last written by the newest commit the store numbered. When an in-flight
+commit fails, the disk store fails every commit behind it and takes them
+back; a write judged on them then fails that condition, waits until the
+in-flight writes have settled and is judged again on what is left. The
+same condition refuses a commit to the scope by another writer instead of
+overwriting it unseen. A memory store (`internal/platform/storage/memstore`)
+is not a `Pipeliner` and still commits under the lock: there is no disk to
+wait for.
+
+`BenchmarkWriteParallelStorage`, one-relationship writes on a disk store
+that fsyncs every commit, 4 vCPU, the same disk (µs per write, before →
+after):
+
+| writers | before | after | fsyncs/write |
+|---|---|---|---|
+| 4 | 132 | 52 | 0.43 |
+| 16 | 126 | 23 | 0.16 |
+| 64 | 126 | 19 | 0.11 |
+| 256 | 118 | 19 | 0.11 |
+
+The tests hold a disk store's fsync while 16 writes queue behind it (two
+groups, two fsyncs), judge creates, preconditions and filter deletes on
+in-flight writes, fail a group under writes that depend on it, and run 16
+writers while log writes and fsyncs fail at random (3 seeds), checking
+consecutive revisions, no create acknowledged twice and the same state
+after a restart (`internal/authz/store/kv_group_test.go`).
 
 ### Schema changes and dry runs
 

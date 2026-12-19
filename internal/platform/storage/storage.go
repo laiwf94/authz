@@ -297,6 +297,22 @@ type MVCC interface {
 	Close() error
 }
 
+// Pipeliner is an MVCC whose commits can be numbered apart from waiting
+// for them to be durable, so a caller that orders its commits under a
+// lock of its own need not hold it across the disk.
+type Pipeliner interface {
+	MVCC
+	// Enqueue checks conds after every commit numbered before it,
+	// published or not, numbers b's revision and queues it. wait, which
+	// must be called exactly once and not while holding a lock the
+	// store's other committers need, returns once the revision is
+	// published, or with the error that failed it. Commits numbered
+	// after a failed one fail too, so a revision is never published
+	// without its predecessors; a commit whose conditions were judged on
+	// a failed commit's writes is judged again, after it is gone.
+	Enqueue(b *Batch, conds ...Condition) (rev Revision, wait func() error, err error)
+}
+
 // KV is a single-version view: reads always see the newest state.
 type KV interface {
 	Get(key []byte) (it Item, ok bool, err error)

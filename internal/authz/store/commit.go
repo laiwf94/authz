@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
 )
 
@@ -41,12 +42,26 @@ import (
 // never judged against unpublished relationships nor a relationship write
 // against a schema that may not commit.
 //
-// A store kept in memory or on an MVCC (Options.Storage) commits under
-// s.mu as before: the first has no disk to wait for, and the second judges
-// its writes on what the MVCC holds at the head.
+// A store on an MVCC (Options.Storage) does the same through the MVCC's
+// own commit queue (storage.Pipeliner, internal/platform/diskstore):
+// under s.mu a write is judged on the rows at the head with the newest
+// in-flight change of each relationship on top (s.pending, the MVCC's
+// counterpart of the versions an in-flight write puts in the index), and
+// numbered by the MVCC, which judges its conditions after every commit
+// numbered before it, so revisions follow s.mu. The commit is conditioned
+// on the scope's time row having been last written by the newest commit
+// the store numbered (kvEnqueue): when an in-flight commit fails, the
+// MVCC fails every commit behind it and takes them back, and a write
+// judged on them then fails its condition, waits for the in-flight
+// writes to settle and is judged again. Revisions of other writers of the
+// MVCC leave gaps between the store's. An MVCC that is not a Pipeliner
+// (internal/platform/storage/memstore) commits at once under s.mu.
+//
+// A store kept only in memory commits under s.mu: it has no disk to wait
+// for.
 
-// inflightWrite is a write numbered and queued on the log whose outcome
-// has not been published yet.
+// inflightWrite is a write numbered and queued on the log or the MVCC
+// whose outcome has not been published yet.
 type inflightWrite struct {
 	rev     Revision
 	t       int64
@@ -82,7 +97,7 @@ func (s *Store) lastTimeLocked() int64 {
 // published. It is called with s.mu held and returns with it released.
 // errRequeue means the write was not queued and must be judged again.
 func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
-	if s.wal == nil {
+	if s.wal == nil && s.kv == nil {
 		defer s.mu.Unlock()
 		prev := s.head
 		rev, err := s.persistLocked(t, changes, nil)
@@ -93,29 +108,33 @@ func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
 		s.commitLocked(prev, rev)
 		return rev, nil
 	}
-	rev := s.lastLocked() + 1
-	for i := range changes {
-		changes[i].Revision = rev
-	}
-	c, err := s.wal.f.Enqueue(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes})
+	rev, wait, err := s.enqueueLocked(t, changes)
 	if err != nil {
-		if errors.Is(err, wal.ErrAborted) && len(s.inflight) > 0 {
-			// A group failed and the writes behind it have not been
-			// taken back yet: once they are, the log takes writes again.
+		if s.mustRejudge(err) && len(s.inflight) > 0 {
+			// The write was judged on in-flight writes that failed, or
+			// a group failed and the writes behind it have not been
+			// taken back yet: once they are, judge it again.
 			if _, ok := s.settleUnlock(); ok {
-				return 0, fmt.Errorf("%w: write-ahead log: %v", ErrUnavailable, err)
+				return 0, s.queueErr(err)
 			}
 			return 0, errRequeue
 		}
 		s.mu.Unlock()
-		return 0, fmt.Errorf("%w: write-ahead log: %v", ErrUnavailable, err)
+		return 0, s.queueErr(err)
 	}
-	s.indexChanges(rev, changes)
+	for i := range changes {
+		changes[i].Revision = rev
+	}
+	if s.kv != nil {
+		s.kvQueue(rev, changes)
+	} else {
+		s.indexChanges(rev, changes)
+	}
 	w := &inflightWrite{rev: rev, t: t, changes: changes, settled: make(chan struct{})}
 	s.inflight = append(s.inflight, w)
 	s.mu.Unlock()
 
-	werr := c.Wait()
+	werr := wait()
 	s.mu.Lock()
 	if !w.done {
 		w.done, w.err = true, werr
@@ -124,9 +143,49 @@ func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
 	s.mu.Unlock()
 	<-w.settled
 	if w.err != nil {
-		return 0, fmt.Errorf("%w: write-ahead log: %w", ErrUnavailable, w.err)
+		return 0, s.queueErr(w.err)
 	}
 	return rev, nil
+}
+
+// enqueueLocked numbers changes, judged at commit time t, as the
+// revision after the newest numbered one and queues them on the log or
+// the MVCC. wait reports whether they reached the disk.
+func (s *Store) enqueueLocked(t int64, changes []Change) (Revision, func() error, error) {
+	if s.kv != nil {
+		return s.kvEnqueue(t, changes, nil)
+	}
+	rev := s.lastLocked() + 1
+	for i := range changes {
+		changes[i].Revision = rev
+	}
+	c, err := s.wal.f.Enqueue(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes})
+	if err != nil {
+		return 0, nil, err
+	}
+	return rev, c.Wait, nil
+}
+
+// mustRejudge says whether a write queued with err may succeed when
+// judged again once the in-flight writes settle: the log refused it
+// because an earlier group failed, or the MVCC found the scope's last
+// commit is no longer the one the write was judged after.
+func (s *Store) mustRejudge(err error) bool {
+	if s.kv != nil {
+		return errors.Is(err, storage.ErrConflict)
+	}
+	return errors.Is(err, wal.ErrAborted)
+}
+
+// queueErr is the store's error for a write the log or the MVCC failed.
+func (s *Store) queueErr(err error) error {
+	if s.kv != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return err
+		}
+		return storageErr(err)
+	}
+	return fmt.Errorf("%w: write-ahead log: %w", ErrUnavailable, err)
 }
 
 // publishLocked publishes the in-flight writes at the front of the list
@@ -147,7 +206,13 @@ func (s *Store) publishLocked() {
 		prev := s.head
 		s.setTimeLocked(w.rev, w.t)
 		s.head = w.rev
-		s.changes = append(s.changes, w.changes...)
+		if s.kv != nil {
+			// The MVCC holds the changes and their feed.
+			s.kvUnqueue(w.rev, w.changes)
+			s.kvPublished(w.rev)
+		} else {
+			s.changes = append(s.changes, w.changes...)
+		}
 		s.commitLocked(prev, w.rev)
 		close(w.settled)
 	}
@@ -157,12 +222,17 @@ func (s *Store) publishLocked() {
 // with err. The ordered log has failed all of them: the ones in the
 // failed group and the ones queued behind it. Their changes leave the
 // index newest first, and the log takes writes again from the failed
-// write's revision.
+// write's revision. On an MVCC, which fails and takes back the commits
+// behind a failed one itself, only their pending changes go.
 func (s *Store) abortLocked(err error) {
 	aborted := fmt.Errorf("%w: %w", wal.ErrAborted, err)
 	for i := len(s.inflight) - 1; i >= 0; i-- {
 		w := s.inflight[i]
-		s.unindexChanges(w.rev, w.changes)
+		if s.kv != nil {
+			s.kvUnqueue(w.rev, w.changes)
+		} else {
+			s.unindexChanges(w.rev, w.changes)
+		}
 		if !w.done || w.err == nil {
 			w.done, w.err = true, aborted
 		}
