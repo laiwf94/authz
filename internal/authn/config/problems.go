@@ -280,6 +280,11 @@ func (s *schema) value(t reflect.Type, path string) (v any, keep bool, err error
 			return s.mismatch(tok, path, "an object")
 		}
 		return s.object(t, path)
+	case t.Kind() == reflect.Map && t.Key().Kind() == reflect.String:
+		if tok != json.Delim('{') {
+			return s.mismatch(tok, path, "an object")
+		}
+		return s.mapping(t, path)
 	}
 	panic("config: no schema rule for " + t.String())
 }
@@ -319,6 +324,40 @@ func (s *schema) object(t reflect.Type, path string) (any, bool, error) {
 			continue
 		}
 		v, ok, err := s.value(ft, kp)
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			out[key] = v
+		}
+	}
+	if _, err := s.token(); err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+// mapping reads an object whose keys are names chosen by the author, such
+// as host names, each with a value of t's element type.
+func (s *schema) mapping(t reflect.Type, path string) (any, bool, error) {
+	out := map[string]any{}
+	for s.dec.More() {
+		keyOff := s.start()
+		tok, err := s.token()
+		if err != nil {
+			return nil, false, err
+		}
+		key := tok.(string)
+		kp := keyPath(path, key)
+		s.c.pos[kp] = keyOff
+		if _, dup := out[key]; dup {
+			s.c.Errorf(kp, "duplicate key %q", key)
+			if err := s.skip(); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		v, ok, err := s.value(t.Elem(), kp)
 		if err != nil {
 			return nil, false, err
 		}

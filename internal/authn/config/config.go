@@ -87,6 +87,8 @@ type Config struct {
 	UpstreamTokenTTL Duration   `json:"upstream_token_ttl"`
 	Providers        []Provider `json:"providers"`
 	Apps             []App      `json:"apps"`
+	// Tenancy serves the gateway per tenant; see Tenancy.
+	Tenancy Tenancy `json:"tenancy"`
 
 	// Filled in by Load.
 	Public *url.URL `json:"-"`
@@ -586,6 +588,7 @@ func (c *Config) validate(getenv func(string) string, pc *Result) {
 		}
 	}
 
+	c.validateTenancy(pc)
 	providers := c.validateProviders(getenv, pc)
 	used, appHostsOK := c.validateApps(providers, pc)
 	for i, p := range c.Providers {

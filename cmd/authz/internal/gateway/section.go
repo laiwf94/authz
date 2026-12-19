@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
@@ -44,6 +47,10 @@ type Settings struct {
 	CookieKeys pcfg.Secret `json:"cookie_keys"`
 	// SessionFile is WICKET_SESSION_FILE.
 	SessionFile string `json:"session_file"`
+	// DataDir is WICKET_DATA_DIR: the directory holding the tenant
+	// registry and every tenant's sessions in a disk store. Exclusive with
+	// session_file. Empty keeps them in memory.
+	DataDir string `json:"data_dir"`
 	// SigningKeys is WICKET_SIGNING_KEYS: PEM files with P-256 keys.
 	SigningKeys []string `json:"signing_keys"`
 	// KeysFile is WICKET_KEYS_FILE: the process's ring file
@@ -105,6 +112,7 @@ type Settings struct {
 	UpstreamTokenTTL pcfg.Duration     `json:"upstream_token_ttl"`
 	Providers        []config.Provider `json:"providers"`
 	Apps             []config.App      `json:"apps"`
+	Tenancy          config.Tenancy    `json:"tenancy"`
 }
 
 // SessionTimeouts is wicket's "session" member.
@@ -122,7 +130,7 @@ func (s *Settings) File() []byte {
 		Session:   s.Session,
 		ClockSkew: s.ClockSkew, RedirectHosts: s.RedirectHosts, UpstreamTokenTTL: s.UpstreamTokenTTL,
 		Providers: s.Providers, Apps: s.Apps,
-	})
+	}.withTenancy(s.Tenancy))
 	if err != nil {
 		panic("gateway: encoding the wicket document: " + err.Error())
 	}
@@ -139,6 +147,15 @@ type wicketFile struct {
 	UpstreamTokenTTL pcfg.Duration     `json:"upstream_token_ttl"`
 	Providers        []config.Provider `json:"providers,omitempty"`
 	Apps             []config.App      `json:"apps,omitempty"`
+	Tenancy          *config.Tenancy   `json:"tenancy,omitempty"`
+}
+
+// withTenancy is f with the tenancy section, when it is set.
+func (f wicketFile) withTenancy(t config.Tenancy) wicketFile {
+	if t.Enabled() {
+		f.Tenancy = &t
+	}
+	return f
 }
 
 // SectionOptions configure the gateway section's checks.
@@ -242,6 +259,7 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
 
 	checkHTTP(s, c)
+	checkStorage(s, c)
 
 	// Wicket's own checks, offline or online, with their paths moved under
 	// the section: $.providers[0].issuer is $.gateway.providers[0].issuer.
@@ -253,6 +271,27 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 		} else {
 			c.Errorf(path, "%s", p.Message)
 		}
+	}
+}
+
+// checkStorage applies the rules of data_dir: a directory, and not with
+// session_file, as tenancy is not either.
+func checkStorage(s *Settings, c *pcfg.Checker) {
+	if s.DataDir != "" {
+		if fi, err := os.Stat(s.DataDir); err == nil && !fi.IsDir() {
+			c.Errorf(c.Field("data_dir"), "%s exists and is not a directory", s.DataDir)
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.Errorf(c.Field("data_dir"), "%v", err)
+		}
+	}
+	if s.SessionFile == "" {
+		return
+	}
+	switch {
+	case s.DataDir != "":
+		c.Errorf(c.Field("session_file"), "set data_dir or session_file, not both: data_dir holds the sessions")
+	case s.Tenancy.Enabled():
+		c.Errorf(c.Field("session_file"), "cannot hold the sessions of tenants; use data_dir with tenancy")
 	}
 }
 

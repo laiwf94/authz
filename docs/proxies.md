@@ -89,6 +89,11 @@ The main image (the root `Dockerfile`) contains the same binary, so
   `client_auth: "private_key_jwt"` and are published at `/jwks/client`
   (see docs/OPERATIONS.md): `WICKET_CLIENT_ROTATE_EVERY` (default 168h)
   and `WICKET_CLIENT_OVERLAP` (default 1h).
+  One more serves the gateway per tenant: `WICKET_DATA_DIR` names the
+  directory of a disk store holding the tenant registry and every
+  tenant's sessions, in place of `WICKET_SESSION_FILE` (see "Tenancy in
+  the gateway" in docs/DESIGN.md). Without a `tenancy` section in the
+  config file the gateway keeps one tenant, `default`, there.
 - **The endpoints, cookies and headers** are the same. That includes the
   `__Host-wicket` cookie, so signed-in users stay signed in across the
   upgrade, and sessions in an existing `WICKET_SESSION_FILE` are kept.

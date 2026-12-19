@@ -47,7 +47,7 @@ func Schema(getenv func(string) string) *pcfg.Schema {
 // section, the same one loadSettings builds from the WICKET_ variables. It
 // has no configPath: the wicket members are in the section.
 func sectionSettings(s *Settings) (settings, error) {
-	st := settings{addr: s.Addr, adminAddr: s.AdminAddr, adminToken: s.AdminToken.Value(), sessionFile: s.SessionFile,
+	st := settings{addr: s.Addr, adminAddr: s.AdminAddr, adminToken: s.AdminToken.Value(), sessionFile: s.SessionFile, dataDir: s.DataDir,
 		auditLog: s.AuditLog, auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), signingKeys: slices.Clone(s.SigningKeys), loginRate: s.LoginRate}
 	st.keysFile, st.cookiePol, st.signingPol, st.clientPol = s.KeysFile, s.cookiePolicy(), s.signingPolicy(), s.clientPolicy()
 	if s.KeysFile == "" || s.CookieKeys.IsSet() {
@@ -132,7 +132,7 @@ func wicketVars(getenv func(string) string) []string {
 		}
 	}
 	for _, k := range []string{"WICKET_CONFIG", "WICKET_COOKIE_KEYS", "WICKET_ADDR", "WICKET_ADMIN_ADDR", "WICKET_ADMIN_TOKEN",
-		"WICKET_SESSION_FILE", "WICKET_SIGNING_KEYS", "WICKET_TRUSTED_PROXIES", "WICKET_LOGIN_RATE", "WICKET_LOG_LEVEL",
+		"WICKET_SESSION_FILE", "WICKET_DATA_DIR", "WICKET_SIGNING_KEYS", "WICKET_TRUSTED_PROXIES", "WICKET_LOGIN_RATE", "WICKET_LOG_LEVEL",
 		"WICKET_AUDIT_LOG", "WICKET_AUDIT_ROTATE_BYTES", "WICKET_AUDIT_ROTATE_AGE", "WICKET_TLS_CERT", "WICKET_TLS_KEY", "WICKET_TLS_CLIENT_CA", "WICKET_DRAIN_DELAY", "WICKET_DRAIN_TIMEOUT",
 		"WICKET_KEYS_FILE", "WICKET_COOKIE_ROTATE_EVERY", "WICKET_COOKIE_OVERLAP", "WICKET_SIGNING_ROTATE_EVERY", "WICKET_SIGNING_OVERLAP"} {
 		if getenv(k) != "" && !slices.Contains(out, k) {
@@ -309,6 +309,9 @@ func restartOnly(a, b settings) []string {
 	}
 	if a.sessionFile != b.sessionFile {
 		out = append(out, "session_file")
+	}
+	if a.dataDir != b.dataDir {
+		out = append(out, "data_dir")
 	}
 	if !slices.Equal(a.signingKeys, b.signingKeys) {
 		out = append(out, "signing_keys")

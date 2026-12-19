@@ -19,6 +19,9 @@
 //	                        must be a loopback address unless WICKET_ADMIN_TOKEN is set
 //	WICKET_ADMIN_TOKEN      bearer token for the admin API, at least 16 characters
 //	WICKET_SESSION_FILE     append-only session log; empty keeps sessions in memory only
+//	WICKET_DATA_DIR         directory of the disk store holding the tenant registry and every
+//	                        tenant's sessions, instead of WICKET_SESSION_FILE (needed to keep
+//	                        sessions with a tenancy section; empty keeps them in memory)
 //	WICKET_SIGNING_KEYS     comma-separated PEM files with P-256 keys for upstream tokens; the
 //	                        first signs, all are published; empty generates a key per process
 //	WICKET_KEYS_FILE        the process's key ring file, instead of the two key lists: cookies
@@ -85,7 +88,6 @@ import (
 	"github.com/laiwf94/authz/cmd/authz/internal/part"
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/server"
-	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
 	"github.com/laiwf94/authz/internal/platform/httpserver"
@@ -131,6 +133,9 @@ else comes from the environment:
                           must be loopback unless WICKET_ADMIN_TOKEN is set
   WICKET_ADMIN_TOKEN      admin API bearer token, at least 16 characters
   WICKET_SESSION_FILE     append-only session log; empty keeps sessions in memory only
+  WICKET_DATA_DIR         directory of the disk store holding the tenant registry and every
+                          tenant's sessions, instead of WICKET_SESSION_FILE (needed to keep
+                          sessions with a tenancy section; empty keeps them in memory)
   WICKET_SIGNING_KEYS     comma-separated PEM files with P-256 keys for upstream tokens
   WICKET_KEYS_FILE        the process's key ring file, instead of the two key lists: cookies
                           are sealed from its "session" ring and upstream tokens signed from
@@ -266,6 +271,7 @@ type settings struct {
 	adminToken  string
 	cookieKeys  [][]byte
 	sessionFile string
+	dataDir     string // WICKET_DATA_DIR: the tenant registry and sessions in a disk store
 	auditLog    string
 	auditRot    audit.Rotation // WICKET_AUDIT_ROTATE_BYTES and _AGE
 	signingKeys []string
@@ -333,6 +339,10 @@ func loadSettings(getenv func(string) string) (settings, error) {
 		}
 	}
 	s.sessionFile = getenv("WICKET_SESSION_FILE")
+	s.dataDir = getenv("WICKET_DATA_DIR")
+	if s.sessionFile != "" && s.dataDir != "" {
+		return s, errors.New("set WICKET_DATA_DIR or WICKET_SESSION_FILE, not both: the data directory holds the sessions")
+	}
 	s.auditLog = getenv("WICKET_AUDIT_LOG")
 	var err error
 	if s.auditRot, err = audit.RotationFromEnv(getenv, "WICKET_AUDIT_ROTATE_BYTES", "WICKET_AUDIT_ROTATE_AGE"); err != nil {
@@ -545,12 +555,14 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			log.Warn("key rotation: "+w, "keys_file", st.keysFile)
 		}
 	}
-	sessions, err := session.Open(session.Options{Path: st.sessionFile, IdleTimeout: time.Duration(cfg.Session.IdleTimeout),
-		AbsoluteTimeout: time.Duration(cfg.Session.AbsoluteTimeout), Now: now})
+	// Sessions are kept in the log of session_file (or memory), or, with
+	// data_dir or a tenancy section, per tenant in a storage.MVCC.
+	stored, err := openSessionStorage(st, cfg, now, log)
 	if err != nil {
 		return err
 	}
-	defer sessions.Close()
+	defer stored.close()
+	sessions := stored.sessions
 	// A malformed signing key stops the subcommand even without a log of
 	// its own to sign: the key is the platform's.
 	signing, err := part.AuditSigningFromEnv(getenv)
@@ -580,14 +592,29 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 				first = false
 				return cfg, nil
 			}
-			return load()
+			next, err := load()
+			if err == nil {
+				if restart := tenancyChanges(cfg, next); len(restart) > 0 {
+					log.Warn("configuration changes apply when authz gateway restarts", "members", restart)
+				}
+			}
+			return next, err
 		},
+		Tenancy:  stored.tenancy,
 		Sessions: sessions, Keys: cookies, Upstream: upstream, ClientKeys: clientKeys, Logger: log, Metrics: reg,
 		AdminToken: st.adminToken, TrustedProxies: st.trusted, LoginRate: st.loginRate, Now: now,
 		Audit: auditLog, Engine: h.Engine,
 	})
 	if err != nil {
 		return err
+	}
+	// The stores of the tenants served are closed before the gateway's
+	// own and the MVCC under them.
+	defer srv.Close()
+	if stored.tenancy != nil {
+		rd, _ := stored.tenancy.Resolver.Default()
+		log.Info("serving per tenant", "default_tenant", rd.String(), "host_suffix", cfg.Tenancy.HostSuffix,
+			"hosts", len(cfg.Tenancy.Hosts), "path_prefix", cfg.Tenancy.PathPrefix, "login_hint_domains", len(cfg.Tenancy.LoginHintDomains))
 	}
 	if h.Engines == nil {
 		for _, a := range cfg.Apps {
@@ -637,7 +664,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	}
 	addrs := g.Addrs()
 	log.Info("listening", "addr", addrs[0], "admin_addr", addrs[1],
-		"persistent_sessions", st.sessionFile != "", "sessions", sessions.Len())
+		"persistent_sessions", st.sessionFile != "" || st.dataDir != "", "sessions", sessions.Len())
 	if ready != nil {
 		ready(addrs[0], addrs[1])
 	}

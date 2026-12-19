@@ -3573,6 +3573,59 @@ session cookie, its seal purposes and its session store.
 through real TLS listeners and the fake identity provider, with two
 tenants, an organization and the default tenant over one tenant registry.
 
+### Tenancy in the gateway
+
+`authz gateway` turns this on from a `tenancy` member of the wicket
+configuration (#91), checked by `authz gateway check` with the
+resolver's own rules, each problem at the setting it concerns:
+
+```json
+"tenancy": {"host_suffix": "login.example.com", "path_prefix": "/t",
+            "hosts": {"login.acme.com": "acme", "eng.acme.com": "acme/eng"},
+            "login_hint_domains": {"acme.com": "acme"},
+            "default_tenant": "default", "require_tenant": false,
+            "tenants": [{"id": "acme", "display_name": "Acme",
+                         "organizations": [{"id": "eng"}]}]}
+```
+
+- **Resolution.** `host_suffix`, `hosts`, `path_prefix` and
+  `login_hint_domains` (read on `/login`) are the resolver's sources; at
+  least one is required. A path prefix may not hide one of the gateway's
+  own routes (`/t` is fine, `/login/t` is not), and a listed host may not
+  be `public_url`'s, which serves the default tenant. Requests that name
+  no tenant are served in `default_tenant` (`default` when empty), or
+  refused with 404 `tenant_required` under `require_tenant`.
+- **Registry.** The tenants and organizations listed are registered at
+  start-up: each missing one is created, each listed one gets the file's
+  display name and disabled flag, and scopes the registry holds that the
+  file does not list are kept. The default tenant is always registered
+  and cannot be disabled. A host or login hint domain naming a scope the
+  file does not list is a warning, as its requests are refused until the
+  registry holds it.
+- **Storage.** `data_dir` (`WICKET_DATA_DIR`) is a disk store
+  (internal/platform/diskstore) holding the registry
+  (`storage.SpaceTenants`) and every scope's sessions
+  (`storage.SpaceSessions`), the default tenant's included; its `LOCK`
+  keeps a second gateway out. It replaces `session_file`: the two are
+  refused together, and a session file cannot hold tenants' sessions, so
+  `session_file` with `tenancy` is refused too. Without `data_dir` the
+  registry and sessions are in memory (memstore). `data_dir` without
+  `tenancy` keeps the default tenant's sessions there and serves no other
+  scope.
+- **Reloads.** The resolver is built once, so a reload that changes the
+  `tenancy` member, or `public_url` while tenancy is on, keeps the running
+  one and logs `configuration changes apply when authz gateway restarts`
+  with the members; the rest of the reload applies.
+- **Admin API and SAML.** The admin API still works on the default
+  tenant's sessions, and SAML providers are served at `public_url` for
+  the default tenant (a warning in `check`); both take a tenant in the
+  next step of #91.
+
+`TestTenancyStorage`, `TestSessionStorageModes` and `TestRunTenancy`
+(cmd/authz/internal/gateway) run this against a real disk store across
+restarts and through the gateway's listeners; `TestTenancyProblems`
+(internal/authn/config) covers every check.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit
