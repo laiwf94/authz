@@ -149,7 +149,7 @@ func TestSampleMemory(t *testing.T) {
 	if n := len(rep.Samples); n < 4 || n > 18 {
 		t.Errorf("%d samples in 80ms at 5ms", n)
 	}
-	if rep.Samples[0].Current != 10 || rep.Samples[0].At > 20*time.Millisecond {
+	if rep.Samples[0].Current != 10 {
 		t.Errorf("first sample %+v", rep.Samples[0])
 	}
 	for i := 1; i < len(rep.Samples); i++ {
@@ -159,6 +159,18 @@ func TestSampleMemory(t *testing.T) {
 	}
 	if rep.Current.Min != 10 || rep.Current.Max != 10 || rep.Anon.Last != 1 {
 		t.Errorf("summaries %+v %+v", rep.Current, rep.Anon)
+	}
+
+	// The first reading comes at once, not after the first tick: a run
+	// whose interval and duration are an hour, cancelled at its first
+	// reading, has exactly that one (#282).
+	ctx, stop = context.WithCancel(context.Background())
+	sampled = func(Sample) { stop() }
+	rep, err = SampleMemory(ctx, dir, time.Hour, time.Hour)
+	sampled = nil
+	stop()
+	if err != nil || len(rep.Samples) != 1 || rep.Samples[0].Current != 10 {
+		t.Fatalf("first reading: %+v, %v", rep.Samples, err)
 	}
 	v2Cgroup(t, dir, 30, 3)
 
