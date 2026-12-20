@@ -246,12 +246,18 @@ required when `WICKET_ADMIN_TOKEN` is set):
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /admin/sessions[?subject=&limit=]` | List live sessions. |
-| `DELETE /admin/sessions/{id}` | Revoke one session. |
-| `POST /admin/sessions/revoke` `{"subject","provider"}` | Revoke all of a user's sessions. |
+| `GET /admin/sessions[?subject=&limit=&tenant=]` | List live sessions. |
+| `DELETE /admin/sessions/{id}[?tenant=]` | Revoke one session. |
+| `POST /admin/sessions/revoke` `{"subject","provider","tenant"}` | Revoke all of a user's sessions. |
 | `POST /admin/reload` | Reload the config file; on any error the running one stays (also on `SIGHUP`). |
-| `POST /admin/explain` `{"url","method","session", "identity" or "access_token"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
+| `POST /admin/explain` `{"url","method","session", "identity" or "access_token","tenant"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
 | `GET /metrics` | Prometheus metrics. |
+
+With tenancy on, `tenant` (`acme` or `acme/eng`) makes a call work on
+that tenant's or organization's sessions, and explain answers at its
+address; without it, a call works on the default tenant's. A tenant that
+is missing, disabled or cannot be opened is refused with 404
+`tenant_not_found`, 403 `tenant_disabled` or 503 `tenant_unavailable`.
 
 Errors are `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 Browser-facing failures render a page with the request ID instead; the

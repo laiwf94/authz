@@ -293,6 +293,49 @@ func (rv *Resolver) Resolve(r *http.Request) (Resolution, string, error) {
 	return res, path, nil
 }
 
+// Address is where scope sc is served when no request names it, such as
+// for an admin call that takes a tenant: the default tenant at PublicURL;
+// another scope at the first (in byte order) of Hosts that names it, else
+// at "<tenant>.<HostSuffix>" for a whole tenant, else under PathPrefix,
+// else, as a scope only a login hint reaches, at PublicURL. Its Source is
+// how a request at that address would resolve. Like Resolve it checks the
+// scope with Usable, so an error wraps ErrInvalid, ErrNotFound,
+// ErrDisabled or Usable's own.
+func (rv *Resolver) Address(sc Scope) (Resolution, error) {
+	if err := sc.Validate(); err != nil {
+		return Resolution{}, err
+	}
+	if rv.usable != nil {
+		if err := rv.usable(sc); err != nil {
+			return Resolution{}, err
+		}
+	}
+	res := Resolution{Scope: sc, Source: SourceDefault, PublicURL: rv.base, Cookie: rv.cookieName(sc)}
+	if rv.hasDefault && sc == rv.def {
+		return res, nil
+	}
+	host := ""
+	for h, hs := range rv.hosts {
+		if hs == sc && (host == "" || h < host) {
+			host = h
+		}
+	}
+	switch {
+	case host != "":
+		res.Source, res.PublicURL = SourceHost, "https://"+host+rv.basePath
+	case rv.suffix != "" && !sc.IsOrg():
+		res.Source, res.PublicURL = SourceHost, "https://"+sc.Tenant+rv.suffix+rv.basePath
+	case rv.prefix != "":
+		res.Source, res.PublicURL = SourcePath, rv.base+rv.prefix+sc.Tenant
+		if sc.IsOrg() {
+			res.PublicURL += orgSegment + sc.Org
+		}
+	default:
+		res.Source = SourceLoginHint
+	}
+	return res, nil
+}
+
 // cookieName is the cookie name of scope sc.
 func (rv *Resolver) cookieName(sc Scope) string {
 	switch {

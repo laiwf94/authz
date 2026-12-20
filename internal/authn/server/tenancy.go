@@ -32,7 +32,9 @@ const TenantCookieBase = "wicket"
 type Tenancy struct {
 	// Resolver names each request's scope. Its CookieName must be
 	// TenantCookieBase and its public URL the configuration's public_url.
-	// The admin API is not resolved: it works on Options.Sessions.
+	// The admin API is not resolved from its requests: a call that names
+	// a tenant works in that scope (Resolver.Address), any other on
+	// Options.Sessions.
 	Resolver *tenant.Resolver
 	// Sessions opens the session store of a scope other than the
 	// resolver's default tenant, whose store is Options.Sessions. It is
@@ -327,4 +329,51 @@ func auditTenant(ctx context.Context) string {
 		return ss.res.Scope.String()
 	}
 	return ""
+}
+
+// adminScope is the request and site an admin call works in: the scope
+// its tenant parameter names ("tenant" or "tenant/org"), or, when name is
+// empty, the configuration's public URL with Options.Sessions, as without
+// tenancy. The request carries the scope, so the call's audit records and
+// log lines name the tenant. A scope that cannot be served is refused the
+// way a public request to it is: 404 tenant_not_found, 403
+// tenant_disabled, or 503 tenant_unavailable; a tenant on a gateway
+// without tenancy, or one that is not a scope, is 400 invalid_argument.
+// ok is false once the refusal is written.
+func (s *Server) adminScope(w http.ResponseWriter, r *http.Request, rt *runtime, name string) (_ *http.Request, _ *site, ok bool) {
+	if name == "" {
+		return r, s.defaultSite(rt), true
+	}
+	if s.tenants == nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_argument", "this gateway serves no tenants; leave tenant out")
+		return nil, nil, false
+	}
+	if len(name) > 2*tenant.MaxIDLen+1 {
+		writeError(w, r, http.StatusBadRequest, "invalid_argument", "tenant is too long")
+		return nil, nil, false
+	}
+	sc, err := tenant.ParseScope(name)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_argument", `tenant must be "tenant" or "tenant/organization" in lowercase letters, digits and inner hyphens`)
+		return nil, nil, false
+	}
+	res, err := s.opts.Tenancy.Resolver.Address(sc)
+	var e *scopeStore
+	if err == nil {
+		e, err = s.tenants.get(sc)
+	}
+	if err != nil {
+		status, reason := tenant.RefusalOf(err)
+		if errors.Is(err, errTenantSessions) {
+			status, reason = http.StatusServiceUnavailable, "tenant_unavailable"
+		}
+		if status >= http.StatusInternalServerError {
+			s.log.ErrorContext(r.Context(), "tenant unavailable", "request_id", requestIDFrom(r.Context()), "tenant", sc.String(), "error", err.Error())
+		}
+		writeError(w, r, status, reason, tenantRefusalText(reason))
+		return nil, nil, false
+	}
+	r = r.WithContext(tenant.WithResolution(r.Context(), res))
+	r = r.WithContext(withSite(r, &scopeSite{res: res, store: e}))
+	return r, s.site(r, rt), true
 }

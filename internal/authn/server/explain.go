@@ -45,11 +45,17 @@ type explainRequest struct {
 	// Bearer credential on an app with bearer.audiences (#85).
 	AccessToken string `json:"access_token"`
 	TraceNodes  int    `json:"trace_nodes"`
+	// Tenant names the scope, "tenant" or "tenant/org", the request is
+	// made in: its sessions and its public URL, for login links. Without
+	// it, the configuration's.
+	Tenant string `json:"tenant"`
 }
 
 // explainResponse says what forward-auth would answer and why.
 type explainResponse struct {
-	App string `json:"app,omitempty"`
+	// Tenant is the scope the request was decided in, when one was named.
+	Tenant string `json:"tenant,omitempty"`
+	App    string `json:"app,omitempty"`
 	// Method and Path are what the rules were matched against.
 	Method string `json:"method"`
 	Path   string `json:"path,omitempty"`
@@ -117,7 +123,11 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
 	}
-	orig, q, msg := s.explainInput(&req)
+	r, here, ok := s.adminScope(w, r, s.rt.Load(), req.Tenant)
+	if !ok {
+		return
+	}
+	orig, q, msg := s.explainInput(&req, here.sessions)
 	if msg != "" {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", msg)
 		return
@@ -130,12 +140,17 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 	if nodes == 0 {
 		nodes = DefaultExplainTraceNodes
 	}
-	writeJSON(w, http.StatusOK, s.explain(r, orig, req.App, req.Method, q, req.AccessToken, nodes))
+	out := s.explain(r, orig, req.App, req.Method, q, req.AccessToken, nodes)
+	if req.Tenant != "" {
+		out.Tenant = here.scope.String()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
-// explainInput checks an explain request and builds who it asks for.
-// A session that is not live gives a requester with no identity.
-func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string) {
+// explainInput checks an explain request and builds who it asks for, with
+// a session looked up in sessions, the store of the request's scope. A
+// session that is not live gives a requester with no identity.
+func (s *Server) explainInput(req *explainRequest, sessions *session.Store) (*url.URL, requester, string) {
 	var q requester
 	if req.URL == "" || len(req.URL) > maxExplainURL {
 		return nil, q, "url is required, at most 4096 bytes"
@@ -177,8 +192,8 @@ func (s *Server) explainInput(req *explainRequest) (*url.URL, requester, string)
 		if !sessionIDRe.MatchString(req.Session) {
 			return nil, q, "session must be 32 hex characters"
 		}
-		if sess, ok := s.sessions.Get(req.Session); ok {
-			q = sessionRequester(sess, s.sessions)
+		if sess, ok := sessions.Get(req.Session); ok {
+			q = sessionRequester(sess, sessions)
 		}
 	case req.Identity != nil:
 		id := req.Identity
@@ -233,9 +248,12 @@ func checkTokenIdentity(id *policy.Identity) string {
 // explain decides a request the way forwardAuth does and says why. Keep
 // the two in step: TestExplainAgreesWithForwardAuth and
 // TestExplainAgreesWithForwardAuthForTokens compare them. accessToken is
-// a Bearer credential to verify ("" for none).
+// a Bearer credential to verify ("" for none). Login links are at the
+// public URL of r's site: the scope adminScope put in r, or the
+// configuration's.
 func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q requester, accessToken string, nodes int) *explainResponse {
 	rt := s.rt.Load()
+	public := s.site(r, rt).public
 	if q.session != "" && q.id != nil && tenantRemoved(rt, &session.Session{Identity: *q.id}) {
 		// Forward-auth ends such a session and answers as signed out.
 		q = requester{}
@@ -300,7 +318,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 			stepRule = out.Rule
 		}
 		out.Status, out.Decision, out.Reason = http.StatusUnauthorized, "unauthenticated", policy.DeniedNoSubject
-		out.LoginURL = stepUpLoginURL(rt.cfg.PublicURL, a.id, rd, "", stepRule)
+		out.LoginURL = stepUpLoginURL(public, a.id, rd, "", stepRule)
 		return out
 	}
 	d := s.decide(r.Context(), a, &m, q, nodes)
@@ -318,7 +336,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		out.Status, out.Decision = http.StatusOK, "allowed"
 	case policy.IsStepUp(d.Reason):
 		out.Status, out.Decision = http.StatusUnauthorized, "step_up"
-		out.LoginURL = stepUpLoginURL(rt.cfg.PublicURL, a.id, rd, q.id.Provider, out.Rule)
+		out.LoginURL = stepUpLoginURL(public, a.id, rd, q.id.Provider, out.Rule)
 	case d.Reason == policy.CheckUnavailable:
 		out.Status, out.Decision = http.StatusServiceUnavailable, "unavailable"
 	default:

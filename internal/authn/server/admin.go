@@ -14,9 +14,13 @@ import (
 
 var sessionIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// handleListSessions: GET /admin/sessions[?subject=...&limit=...]
+// handleListSessions: GET /admin/sessions[?subject=...&limit=...&tenant=...]
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	r, here, ok := s.adminScope(w, r, s.rt.Load(), q.Get("tenant"))
+	if !ok {
+		return
+	}
 	limit := adminListLimit
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -31,7 +35,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "subject is too long")
 		return
 	}
-	list := s.sessions.List(subject, limit)
+	list := here.sessions.List(subject, limit)
 	if list == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}})
 		return
@@ -39,14 +43,18 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 }
 
-// handleRevokeSession: DELETE /admin/sessions/{id}
+// handleRevokeSession: DELETE /admin/sessions/{id}[?tenant=...]
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !sessionIDRe.MatchString(id) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "session id must be 32 hex characters")
 		return
 	}
-	found, err := s.sessions.Revoke(id)
+	r, here, ok := s.adminScope(w, r, s.rt.Load(), r.URL.Query().Get("tenant"))
+	if !ok {
+		return
+	}
+	found, err := here.sessions.Revoke(id)
 	if !found {
 		writeError(w, r, http.StatusNotFound, "not_found", "no such live session")
 		return
@@ -62,11 +70,12 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleRevokeSubject: POST /admin/sessions/revoke {"subject": "...", "provider": "..."}
+// handleRevokeSubject: POST /admin/sessions/revoke {"subject": "...", "provider": "...", "tenant": "..."}
 func (s *Server) handleRevokeSubject(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Subject  string `json:"subject"`
 		Provider string `json:"provider"`
+		Tenant   string `json:"tenant"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", err.Error())
@@ -76,7 +85,11 @@ func (s *Server) handleRevokeSubject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "subject is required (at most 512 bytes)")
 		return
 	}
-	n, err := s.sessions.RevokeSubject(req.Provider, req.Subject)
+	r, here, ok := s.adminScope(w, r, s.rt.Load(), req.Tenant)
+	if !ok {
+		return
+	}
+	n, err := here.sessions.RevokeSubject(req.Provider, req.Subject)
 	if n > 0 {
 		s.audit(r.Context(), audit.Envelope{Actor: "admin", Subject: req.Subject, Action: "session.revoke"},
 			audit.SessionRevoked{Provider: req.Provider, Count: n, By: "admin"},

@@ -3655,15 +3655,35 @@ resolver's own rules, each problem at the setting it concerns:
   `tenancy` member, or `public_url` while tenancy is on, keeps the running
   one and logs `configuration changes apply when authz gateway restarts`
   with the members; the rest of the reload applies.
-- **Admin API and SAML.** The admin API still works on the default
-  tenant's sessions, and SAML providers are served at `public_url` for
-  the default tenant (a warning in `check`); both take a tenant in the
-  next step of #91.
+- **Admin API.** `GET /admin/sessions` and `DELETE /admin/sessions/{id}`
+  take `?tenant=`, and `POST /admin/sessions/revoke` and
+  `POST /admin/explain` a `tenant` member, written `tenant` or
+  `tenant/org`. The call then works on that scope's session store,
+  opened as a first public request opens it, and its audit records and
+  log lines carry `tenant`; a session of another scope is 404 there.
+  Without `tenant` a call works on the configuration's own sessions, as
+  before. A scope that cannot be served is refused as its public
+  requests are (404 `tenant_not_found`, 403 `tenant_disabled`, 503
+  `tenant_unavailable`), never answered from the default tenant, and a
+  `tenant` on a gateway without tenancy is 400 rather than ignored.
+  Explain decides at the scope's address, so its `login_url` is the one
+  forward-auth there sends. That address comes from
+  `tenant.Resolver.Address`: the default tenant at `public_url`, any
+  other scope at the first of `hosts` naming it (in byte order), else
+  `<tenant>.<host_suffix>`, else under `path_prefix`, else at
+  `public_url`, where only a login hint reaches it. A request to that
+  address resolves to the same scope, URL and cookie
+  (`TestAddress`).
+- **SAML.** SAML providers are still served at `public_url` for the
+  default tenant (a warning in `check`); per-tenant service providers
+  are the next step of #91.
 
 `TestTenancyStorage`, `TestSessionStorageModes` and `TestRunTenancy`
 (cmd/authz/internal/gateway) run this against a real disk store across
 restarts and through the gateway's listeners; `TestTenancyProblems`
-(internal/authn/config) covers every check.
+(internal/authn/config) covers every check. `TestTenancyAdminSessions`,
+`TestTenancyAdminRefusals` and `TestTenancyAdminExplain`
+(internal/authn/server) cover the admin API in each scope.
 
 ## Event stream (internal/platform/events)
 

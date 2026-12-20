@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -380,5 +381,94 @@ func BenchmarkResolve(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestAddress (#91): a scope named without a request is served at the
+// address its own requests use: a request to that address resolves to the
+// same scope, public URL and cookie. Each kind of resolver configuration
+// gives its own address, and a scope that is not usable is refused as
+// Resolve refuses it.
+func TestAddress(t *testing.T) {
+	s := resolverStore(t)
+	full := resolverOptions(s)
+	pathOnly := full
+	pathOnly.HostSuffix, pathOnly.Hosts = "", nil
+	hintOnly := pathOnly
+	hintOnly.PathPrefix = ""
+	cases := []struct {
+		name   string
+		o      tenant.ResolverOptions
+		scope  tenant.Scope
+		source tenant.Source
+		public string
+	}{
+		{"default", full, tenant.In(tenant.Default), tenant.SourceDefault, "https://login.example.com/sso"},
+		{"listed host", full, tenant.In("globex"), tenant.SourceHost, "https://auth.globex.test/sso"},
+		{"host suffix", full, tenant.In("acme"), tenant.SourceHost, "https://acme.login.example.com/sso"},
+		{"organization host", full, tenant.InOrg("acme", "eng"), tenant.SourceHost, "https://eng.acme.test/sso"},
+		{"path", pathOnly, tenant.In("acme"), tenant.SourcePath, "https://login.example.com/sso/t/acme"},
+		{"organization path", pathOnly, tenant.InOrg("acme", "eng"), tenant.SourcePath, "https://login.example.com/sso/t/acme/o/eng"},
+		{"default with a path prefix", pathOnly, tenant.In(tenant.Default), tenant.SourceDefault, "https://login.example.com/sso"},
+		{"login hint only", hintOnly, tenant.InOrg("acme", "eng"), tenant.SourceLoginHint, "https://login.example.com/sso"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rv, err := tenant.NewResolver(c.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := rv.Address(c.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Scope != c.scope || res.Source != c.source || res.PublicURL != c.public {
+				t.Fatalf("Address(%s) = %+v", c.scope, res)
+			}
+			if c.source == tenant.SourceLoginHint {
+				return // only a login hint at /login reaches it
+			}
+			// The handler sees paths below the public URL's /sso, which
+			// the proxy in front of it takes off.
+			u, _ := url.Parse(res.PublicURL)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Host, req.URL.Path = u.Host, strings.TrimPrefix(u.Path, "/sso")+"/login"
+			got, path, err := rv.Resolve(req)
+			if err != nil || path != "/login" {
+				t.Fatalf("a request to %s: %v, path %q", res.PublicURL, err, path)
+			}
+			if got != res {
+				t.Fatalf("a request to %s resolves to %+v, Address gave %+v", res.PublicURL, got, res)
+			}
+		})
+	}
+
+	rv, err := tenant.NewResolver(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first listed host in byte order wins, whatever the map's order.
+	two := full
+	two.Hosts = map[string]string{"z.globex.test": "globex", "a.globex.test": "globex", "m.globex.test": "globex"}
+	rv2, err := tenant.NewResolver(two)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if res, _ := rv2.Address(tenant.In("globex")); res.PublicURL != "https://a.globex.test/sso" {
+			t.Fatalf("several hosts: %s", res.PublicURL)
+		}
+	}
+	for sc, want := range map[tenant.Scope]error{
+		tenant.In("nope"):            tenant.ErrNotFound,
+		tenant.In("initech"):         tenant.ErrDisabled,
+		tenant.InOrg("acme", "ops"):  tenant.ErrDisabled,
+		tenant.InOrg("acme", "nope"): tenant.ErrNotFound,
+		tenant.In("Acme"):            tenant.ErrInvalid,
+		{Tenant: "acme", Org: "-x"}:  tenant.ErrInvalid,
+	} {
+		if _, err := rv.Address(sc); !errors.Is(err, want) {
+			t.Errorf("Address(%s): %v, want %v", sc, err, want)
+		}
 	}
 }
