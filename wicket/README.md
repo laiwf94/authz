@@ -259,6 +259,13 @@ address; without it, a call works on the default tenant's. A tenant that
 is missing, disabled or cannot be opened is refused with 404
 `tenant_not_found`, 403 `tenant_disabled` or 503 `tenant_unavailable`.
 
+Each tenant's address is a SAML service provider of its own: at
+`https://login.example.com/t/acme` the partner provider's entity ID is
+`https://login.example.com/t/acme/saml/partner/metadata`, with its ACS
+and SLO beside it, and that metadata URL is what to register for acme at
+the identity provider. A configured `entity_id` applies at `public_url`
+only. A response or logout message for one tenant is refused at another.
+
 Errors are `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 Browser-facing failures render a page with the request ID instead; the
 details go only to the audit log.

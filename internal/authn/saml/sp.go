@@ -58,9 +58,45 @@ type Config struct {
 type SP struct {
 	cfg Config
 	// md is the identity provider's metadata in use: cfg.IdP at first,
-	// then each copy a refresh accepts (metadata.go).
-	md      atomic.Pointer[IdPMetadata]
+	// then each copy a refresh accepts (metadata.go). Every view At
+	// returns shares it, so one refresh serves them all.
+	md      *atomic.Pointer[IdPMetadata]
 	refresh *refresher // nil: the metadata is never refreshed
+}
+
+// Endpoints are the addresses that make a service provider: its entity ID
+// and its AssertionConsumerService and SingleLogoutService URLs. One
+// identity provider can serve several, as it does a gateway serving each
+// tenant at an address of its own.
+type Endpoints struct {
+	EntityID string
+	ACSURL   string
+	// SLOURL is "" for a view without single logout.
+	SLOURL string
+}
+
+// Endpoints returns the SP's own addresses.
+func (sp *SP) Endpoints() Endpoints {
+	return Endpoints{EntityID: sp.cfg.EntityID, ACSURL: sp.cfg.ACSURL, SLOURL: sp.cfg.SLOURL}
+}
+
+// At returns the service provider at other addresses: requests and
+// metadata name ep, and only responses and logout messages addressed to
+// ep, with ep.EntityID as their audience, are accepted. The view shares
+// everything else with sp: the identity provider's metadata and its
+// refresh, the SP key, the attribute mapping and the replay cache, so an
+// assertion or logout message accepted by one view is a replay at every
+// other. ep.EntityID and ep.ACSURL are required.
+func (sp *SP) At(ep Endpoints) (*SP, error) {
+	if ep.EntityID == "" || ep.ACSURL == "" {
+		return nil, errors.New("saml: entity id and ACS URL are required")
+	}
+	if ep == sp.Endpoints() {
+		return sp, nil
+	}
+	v := *sp
+	v.cfg.EntityID, v.cfg.ACSURL, v.cfg.SLOURL = ep.EntityID, ep.ACSURL, ep.SLOURL
+	return &v, nil
 }
 
 // New validates the configuration.
@@ -95,7 +131,7 @@ func New(cfg Config) (*SP, error) {
 	if cfg.Replay == nil {
 		cfg.Replay = NewReplayCache(0, cfg.Now)
 	}
-	sp := &SP{cfg: cfg}
+	sp := &SP{cfg: cfg, md: new(atomic.Pointer[IdPMetadata])}
 	if cfg.Refresh != nil {
 		r, err := newRefresher(*cfg.Refresh, cfg.IdP, cfg.Now())
 		if err != nil {

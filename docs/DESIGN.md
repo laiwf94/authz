@@ -3644,14 +3644,28 @@ session cookie, its seal purposes and its session store.
   `wicket_tenant_refusals_total{reason}`; `/healthz` answers at any
   address. Audit records and their log lines of a scope other than the
   default tenant carry `tenant` (`tenant` or `tenant/org`).
-- **SAML.** A SAML service provider's entity ID, ACS and SLO addresses
-  are the configuration's `public_url`, so SAML logins are served at the
-  default tenant's address only; one started or answered at another
-  scope's address is refused with `saml_not_served_for_tenant`.
-  Per-tenant SAML comes with per-tenant providers.
+- **SAML.** Every scope is a SAML service provider of its own. At the
+  configuration's `public_url` a provider's service provider is the one
+  `buildSAML` made, with the configured `entity_id` if any; at any other
+  scope's address `site.samlSP` gives a view of it (`saml.SP.At`) whose
+  entity ID is `<address>/saml/<id>/metadata` and whose ACS and SLO are
+  `<address>/saml/<id>/acs` and `/slo`. `/saml/<id>/metadata` publishes
+  the scope's own; AuthnRequests and logout messages name it; and a
+  response or logout message is accepted only at the ACS or SLO it is
+  addressed to, with that scope's entity ID as its audience, so one made
+  for one tenant is refused at every other (`wrong_destination`,
+  `wrong_audience`) besides finding no login state there. The identity
+  provider registers each scope it serves as a service provider. The
+  views share the provider's IdP metadata and its refresh, its key, its
+  attribute mapping and its replay cache, so an assertion accepted at one
+  address is a replay at every other, and cost one small struct per SAML
+  request; nothing is kept per tenant. Single logout ends sessions in the
+  scope's store only. Per-tenant identity providers come with per-tenant
+  configuration objects.
 
 `TestTenancyLogin`, `TestTenancyIsolation`, `TestTenancySessionsPage`,
-`TestTenancyRefusals` and `TestTenancyRevalidationAndSweep` run these
+`TestTenancyRefusals`, `TestTenancyRevalidationAndSweep`,
+`TestTenancySAML` and `TestTenancySAMLSignOut` run these
 through real TLS listeners and the fake identity provider, with two
 tenants, an organization and the default tenant over one tenant registry.
 
@@ -3717,9 +3731,10 @@ resolver's own rules, each problem at the setting it concerns:
   `public_url`, where only a login hint reaches it. A request to that
   address resolves to the same scope, URL and cookie
   (`TestAddress`).
-- **SAML.** SAML providers are still served at `public_url` for the
-  default tenant (a warning in `check`); per-tenant service providers
-  are the next step of #91.
+- **SAML.** Each scope's address serves its own service provider (see
+  Serving the sign-on gateway per tenant); `check` warns that a configured `entity_id` names
+  the default tenant's only. `TestAtEndpoints`, `TestAtLogout` and
+  `TestAtSharesMetadataRefresh` (internal/authn/saml) cover the views.
 
 `TestTenancyStorage`, `TestSessionStorageModes` and `TestRunTenancy`
 (cmd/authz/internal/gateway) run this against a real disk store across

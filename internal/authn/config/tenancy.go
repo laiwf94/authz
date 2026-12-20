@@ -188,9 +188,12 @@ func (c *Config) validateTenancy(pc *Result) {
 	for _, d := range sortedKeys(t.LoginHintDomains) {
 		ref(keyPath(base+".login_hint_domains", d), t.LoginHintDomains[d])
 	}
+	// Each scope is a SAML service provider at its own address; a
+	// configured entity ID is public_url's alone.
 	for i, p := range c.Providers {
-		if p.Type == ProviderSAML {
-			pc.Warnf(indexPath("$.providers", i), "SAML providers are served at public_url only, for the default tenant")
+		if p.Type == ProviderSAML && p.EntityID != "" {
+			pc.Warnf(indexPath("$.providers", i)+".entity_id",
+				"names the default tenant's service provider at public_url only; at another tenant's address the entity ID is <address>/saml/%s/metadata", p.ID)
 		}
 	}
 }

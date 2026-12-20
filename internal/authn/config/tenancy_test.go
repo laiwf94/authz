@@ -107,20 +107,27 @@ func TestTenancyProblems(t *testing.T) {
 		})
 	}
 
-	// A SAML provider stays at public_url, for the default tenant.
+	// A configured entity ID is the default tenant's only; without one
+	// there is nothing to say.
 	saml := `{
   "public_url": "https://auth.example.com",
   "tenancy": {"path_prefix": "/t"},
   "providers": [{"id": "s", "type": "saml", "idp_metadata_file": "x", "entity_id": "https://auth.example.com/saml"}],
   "apps": [{"id": "app", "hosts": ["app.example.com"], "providers": ["s"], "allow": {"groups": ["eng"]}}]
 }`
-	found := false
-	for _, p := range checkDoc(t, saml) {
-		if p.Path == "$.providers[0]" && p.Severity == SeverityWarning && strings.Contains(p.Message, "for the default tenant") {
-			found = true
+	samlWarning := func(doc string) bool {
+		for _, p := range checkDoc(t, doc) {
+			if p.Path == "$.providers[0].entity_id" && p.Severity == SeverityWarning &&
+				strings.Contains(p.Message, "default tenant's service provider") && strings.Contains(p.Message, "/saml/s/metadata") {
+				return true
+			}
 		}
+		return false
 	}
-	if !found {
-		t.Fatalf("no SAML warning: %s", dump(checkDoc(t, saml)))
+	if !samlWarning(saml) {
+		t.Fatalf("no entity_id warning: %s", dump(checkDoc(t, saml)))
+	}
+	if derived := strings.Replace(saml, `, "entity_id": "https://auth.example.com/saml"`, "", 1); samlWarning(derived) {
+		t.Fatalf("a warning without entity_id: %s", dump(checkDoc(t, derived)))
 	}
 }

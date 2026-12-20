@@ -77,6 +77,20 @@ func (i *IdP) sloBindings() []string {
 	return append([]string(nil), i.slo...)
 }
 
+// AddServiceProvider registers another SAML service provider, as a
+// gateway serving each tenant at its own address is registered once per
+// tenant. It reports false, and changes nothing, when one with that
+// entity ID exists. Call it before the IdP serves requests from it.
+func (i *IdP) AddServiceProvider(sp ServiceProvider) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.serviceProvider(sp.EntityID) != nil {
+		return false
+	}
+	i.cfg.ServiceProviders = append(i.cfg.ServiceProviders, sp)
+	return true
+}
+
 // SetSAMLLogout registers a service provider's SingleLogoutService and the
 // certificate its logout messages must be signed with. It reports whether
 // the service provider is registered.

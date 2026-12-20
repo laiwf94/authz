@@ -61,23 +61,31 @@ func (s *Server) handleSAMLLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	in, err := p.saml.ReadLogout(r.Method, r.URL.RawQuery, r.PostForm)
+	here := s.site(r, rt)
+	sp, err := here.samlSP(rt, p)
+	if err != nil {
+		s.samlLogoutRejected(w, r, pid, reasonOf(err), err)
+		return
+	}
+	// Each scope's service provider reads only messages sent to its own
+	// SingleLogoutService, so a logout for one tenant never ends another's
+	// sessions.
+	in, err := sp.ReadLogout(r.Method, r.URL.RawQuery, r.PostForm)
 	if err != nil {
 		s.samlLogoutRejected(w, r, pid, reasonOf(err), err)
 		return
 	}
 	if in.Request != nil {
-		s.samlIdPLogout(w, r, rt, p, in)
+		s.samlIdPLogout(w, r, here, sp, p, in)
 		return
 	}
-	s.samlLogoutAnswered(w, r, p, in)
+	s.samlLogoutAnswered(w, r, here, p, in)
 }
 
 // samlIdPLogout ends the sessions an IdP-initiated LogoutRequest names and
 // answers it.
-func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runtime, p *provider, in *saml.Inbound) {
+func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, here *site, sp *saml.SP, p *provider, in *saml.Inbound) {
 	req := in.Request
-	here := s.site(r, rt)
 	cur, _ := s.currentSession(r, here)
 	var ended []session.Ended
 	var perr error
@@ -108,7 +116,7 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runti
 	}
 	// Success whether or not a session matched: the identity provider asked
 	// for none of this principal's sessions here to remain, and none do.
-	msg, err := p.saml.NewLogoutResponse(req.ID, saml.StatusSuccess, in.RelayState, in.Binding)
+	msg, err := sp.NewLogoutResponse(req.ID, saml.StatusSuccess, in.RelayState, in.Binding)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "building a SAML LogoutResponse", "request_id", requestIDFrom(r.Context()),
 			"provider", p.id, "error", err.Error())
@@ -122,8 +130,7 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, rt *runti
 
 // samlLogoutAnswered finishes an SP-initiated logout with the identity
 // provider's LogoutResponse.
-func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, p *provider, in *saml.Inbound) {
-	here := s.site(r, s.rt.Load())
+func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, here *site, p *provider, in *saml.Inbound) {
 	st, reason := s.takeLoginState(w, r, here, kindSAMLLogout, p.id, in.RelayState, http.SameSiteNoneMode)
 	if st == nil {
 		s.samlLogoutRejected(w, r, p.id, reason, errors.New("no pending logout for this RelayState"))
@@ -150,13 +157,17 @@ func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, p *p
 // LogoutRequest for the session that just ended here. It reports false
 // (having written nothing) when the provider has no single logout or the
 // request can't be built; the caller then finishes locally.
-func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, here *site, p *provider, sess *session.Session, done string) bool {
+func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, p *provider, sess *session.Session, done string) bool {
 	if p.saml == nil || !p.saml.LogoutEnabled() {
 		return false
 	}
 	st := &loginState{Kind: kindSAMLLogout, Provider: p.id, Return: done, State: oidc.RandomToken(),
 		RequestID: saml.NewRequestID(), Expires: s.now().Add(loginTTL).Unix()}
-	msg, err := p.saml.NewLogoutRequest(st.RequestID, sess.Identity.Subject, sess.SID(), st.State)
+	sp, err := here.samlSP(rt, p)
+	var msg *saml.Message
+	if err == nil {
+		msg, err = sp.NewLogoutRequest(st.RequestID, sess.Identity.Subject, sess.SID(), st.State)
+	}
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "building a SAML LogoutRequest", "request_id", requestIDFrom(r.Context()),
 			"provider", p.id, "error", err.Error())

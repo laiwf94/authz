@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -194,8 +195,28 @@ type site struct {
 func (st *site) purpose(p string) string { return p + st.tag }
 
 // tenanted says the site is a scope other than the configuration's own
-// public URL, which SAML providers are not served under yet.
+// public URL.
 func (st *site) tenanted(rt *runtime) bool { return st.public != rt.cfg.PublicURL }
+
+// samlSP is SAML provider p's service provider at this site. At the
+// configuration's public URL it is the provider's own, whose entity ID
+// may be configured; at any other scope's address its entity ID is that
+// address's metadata URL, <public>/saml/<id>/metadata, and its ACS and
+// SLO are <public>/saml/<id>/acs and /slo, so the identity provider knows
+// each scope as a service provider of its own and a response or logout
+// message for one scope is refused at every other. All of them share the
+// provider's IdP metadata, key and replay cache.
+func (st *site) samlSP(rt *runtime, p *provider) (*saml.SP, error) {
+	if !st.tenanted(rt) {
+		return p.saml, nil
+	}
+	base := st.public + "/saml/" + p.id
+	ep := saml.Endpoints{EntityID: base + "/metadata", ACSURL: base + "/acs"}
+	if p.saml.Endpoints().SLOURL != "" {
+		ep.SLOURL = base + "/slo"
+	}
+	return p.saml.At(ep)
+}
 
 // callbackURL is the OpenID Connect redirect_uri of provider pid at this
 // site, or "" for the one the provider was configured with.

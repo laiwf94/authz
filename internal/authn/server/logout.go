@@ -84,7 +84,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if u := p.oidc.EndSessionURL(r.Context(), p.postLogout); u != "" {
 			done = u
 		}
-	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, here, p, sess, done) {
+	} else if p != nil && p.kind == config.ProviderSAML && s.startSAMLLogout(w, r, rt, here, p, sess, done) {
 		return
 	}
 	http.Redirect(w, r, done, http.StatusSeeOther)

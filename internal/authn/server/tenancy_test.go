@@ -72,6 +72,20 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 		PostLogoutRedirectURIs: []string{public + "/logged-out"}}) {
 		t.Fatal("AddClient")
 	}
+	// The partner SAML provider's service provider at each scope's address.
+	for _, p := range append([]string{""}, tenantSites...) {
+		sp := fakeidp.ServiceProvider{EntityID: public + p + "/saml/partner/metadata", ACSURL: public + p + "/saml/partner/acs",
+			SignAssertion: true, SignResponse: true, SingleLogoutURL: public + p + "/saml/partner/slo", LogoutCert: h.spCert}
+		if o.encrypt {
+			sp.EncryptCert = h.spCert
+		}
+		if o.signRequests {
+			sp.RequestCert = h.spCert
+		}
+		if !h.idp.AddServiceProvider(sp) {
+			t.Fatal("AddServiceProvider")
+		}
+	}
 	th := &tenantHarness{harness: h, opened: map[tenant.Scope]*session.Store{}}
 	ts, err := tenant.New(memstore.New(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions}})
 	if err != nil {
@@ -397,7 +411,7 @@ func TestTenancySessionsPage(t *testing.T) {
 // TestTenancyRefusals (#91): a request naming a missing or disabled
 // tenant is refused, never served as the default tenant; a store that
 // fails to open refuses with 503 and is tried again; /healthz answers at
-// any address; SAML is refused at a tenant's address.
+// any address.
 func TestTenancyRefusals(t *testing.T) {
 	h := newTenantHarness(t, harnessOpts{})
 	c := h.noRedirect()
@@ -451,18 +465,6 @@ func TestTenancyRefusals(t *testing.T) {
 	h.openMu.Unlock()
 	if code, _ := get(h.public + "/t/acme/login?app=whoami&provider=corp"); code != http.StatusFound {
 		t.Fatalf("after the store opens: %d", code)
-	}
-
-	// SAML providers are served at the configuration's address only.
-	b := h.browser()
-	resp, _ := b.get(h.public + "/t/acme/login?app=whoami&provider=partner")
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("SAML login at a tenant: %d", resp.StatusCode)
-	}
-	h.expectAudit("login_failed", reasonSAMLTenant)
-	resp, _ = b.post(h.public+"/t/acme/saml/partner/acs", url.Values{"SAMLResponse": {"x"}, "RelayState": {"y"}})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("SAML ACS at a tenant: %d", resp.StatusCode)
 	}
 }
 

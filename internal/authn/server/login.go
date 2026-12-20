@@ -218,11 +218,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case config.ProviderSAML:
-		if here.tenanted(rt) {
-			// The service provider's entity ID, ACS and SLO addresses are
-			// the configuration's public URL; per-tenant SAML comes with
-			// per-tenant providers.
-			err = errSAMLTenant
+		var sp *saml.SP
+		if sp, err = here.samlSP(rt, p); err != nil {
 			break
 		}
 		// The IdP answers with a cross-site POST, which carries only
@@ -235,7 +232,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if su != nil {
 			o = saml.AuthnOptions{ForceAuthn: su.MaxAge > 0, ClassRefs: su.ACRValues}
 		}
-		target, err = p.saml.AuthnRequestURLWith(st.RequestID, st.State, o)
+		target, err = sp.AuthnRequestURLWith(st.RequestID, st.State, o)
 	}
 	if err != nil {
 		s.loginFailed(w, r, rt, p.id, a.id, reasonOf(err), err)
@@ -244,12 +241,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.setLoginCookie(w, r, here, st, sameSite)
 	http.Redirect(w, r, target, http.StatusFound)
 }
-
-// errSAMLTenant is a SAML login at a tenant's own address.
-var errSAMLTenant = errors.New("SAML providers are served at the configuration's public_url only")
-
-// reasonSAMLTenant is errSAMLTenant's audited reason.
-const reasonSAMLTenant = "saml_not_served_for_tenant"
 
 // loginURL is the login address under base, a site's public URL.
 func loginURL(base, appID, rd, providerID string) string {
@@ -294,8 +285,6 @@ func reasonOf(err error) string {
 		return "session_store_unavailable"
 	case errors.Is(err, session.ErrExpired):
 		return "idp_session_ended"
-	case errors.Is(err, errSAMLTenant):
-		return reasonSAMLTenant
 	}
 	return "internal_error"
 }
@@ -374,10 +363,6 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 	rt := s.rt.Load()
 	here := s.site(r, rt)
 	pid := r.PathValue("provider")
-	if here.tenanted(rt) {
-		s.loginFailed(w, r, rt, pid, "", reasonSAMLTenant, errSAMLTenant)
-		return
-	}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		s.loginFailed(w, r, rt, pid, "", "malformed_response", errors.New("ACS needs a form POST"))
 		return
@@ -397,7 +382,12 @@ func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, pid, st.App, "provider_removed", nil)
 		return
 	}
-	res, err := p.saml.ParseResponse(r.PostForm.Get("SAMLResponse"), st.RequestID)
+	sp, err := here.samlSP(rt, p)
+	if err != nil {
+		s.loginFailed(w, r, rt, pid, st.App, reasonOf(err), err)
+		return
+	}
+	res, err := sp.ParseResponse(r.PostForm.Get("SAMLResponse"), st.RequestID)
 	if err != nil {
 		s.loginFailed(w, r, rt, pid, st.App, reasonOf(err), err)
 		return
@@ -509,13 +499,21 @@ func (s *Server) liveSession(r *http.Request, rt *runtime, here *site) (*session
 
 var errTenantRemoved = errors.New("the session's tenant is no longer in the provider's allow-list")
 
+// handleSAMLMetadata serves GET /saml/{provider}/metadata: the service
+// provider of the scope the request resolved to, so each tenant's address
+// publishes its own entity ID, ACS and SLO.
 func (s *Server) handleSAMLMetadata(w http.ResponseWriter, r *http.Request) {
-	p := s.rt.Load().providers[r.PathValue("provider")]
+	rt := s.rt.Load()
+	p := rt.providers[r.PathValue("provider")]
 	if p == nil || p.saml == nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "no such SAML provider")
 		return
 	}
-	md, err := p.saml.Metadata()
+	sp, err := s.site(r, rt).samlSP(rt, p)
+	var md []byte
+	if err == nil {
+		md, err = sp.Metadata()
+	}
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
 		return
