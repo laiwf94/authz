@@ -21,7 +21,11 @@
 // before Append returns, SyncInterval fsyncs in the background at a fixed
 // interval, and SyncNever leaves it to explicit Sync calls and Close. Replace
 // atomically swaps the whole file for a snapshot (write a temporary file,
-// fsync, rename, fsync the directory), which is how callers compact.
+// fsync, rename, fsync the directory), which is how callers compact at
+// start-up. Mark and Checkpoint compact while writes continue: the snapshot
+// and the commits queued after the mark go into a new file without holding
+// the stream, which is switched in at the end in one short step
+// (checkpoint.go).
 //
 // Appends go through a commit queue (group commit): concurrent writers that
 // arrive while one write and fsync is in progress are written together by
@@ -233,6 +237,10 @@ type Stream[T any] struct {
 	closed  bool
 	group   []byte // the leader's buffer for a group of several commits
 	stats   Stats
+
+	// replacing serializes Replace and Checkpoint, which both build the
+	// stream's next file at path + ".tmp".
+	replacing sync.Mutex
 
 	q *commitQueue
 
@@ -526,17 +534,19 @@ func (c *Commit) Wait() error {
 // commitQueue holds commits waiting to be written. It knows nothing of the
 // record type; write is the stream's group append.
 type commitQueue struct {
-	mu      sync.Mutex
-	cond    sync.Cond
-	pending []*Commit
-	leading bool
-	next    uint64
-	ordered bool
-	stopped error // ordered: why Enqueue fails until Resume
-	write   func(batch []*Commit) error
+	mu        sync.Mutex
+	cond      sync.Cond
+	pending   []*Commit
+	leading   bool
+	leadFirst uint64 // the position of the group being written, while leading
+	next      uint64
+	ordered   bool
+	stopped   error // ordered: why Enqueue fails until Resume
+	mark      *Mark // the checkpoint mark in force, if any (checkpoint.go)
+	write     func(batch []*Commit, m *Mark) error
 }
 
-func newCommitQueue(next uint64, ordered bool, write func([]*Commit) error) *commitQueue {
+func newCommitQueue(next uint64, ordered bool, write func([]*Commit, *Mark) error) *commitQueue {
 	q := &commitQueue{next: next, ordered: ordered, write: write}
 	q.cond.L = &q.mu
 	return q
@@ -559,10 +569,17 @@ func (q *commitQueue) enqueue(b []byte, n int, durable bool) (*Commit, error) {
 func (q *commitQueue) lead() {
 	batch := q.pending
 	q.pending = nil
-	q.leading = true
+	q.leading, q.leadFirst = true, batch[0].seq
+	// A mark taken while the group is written is after all of it, so
+	// only a mark in force now can learn where its tail starts here.
+	m := q.mark
 	q.mu.Unlock()
-	err := q.write(batch)
+	err := q.write(batch, m)
 	q.mu.Lock()
+	if err != nil && q.mark != nil && batch[0].seq < q.mark.pos {
+		// A commit a checkpoint's snapshot covers is not in the file.
+		q.mark.fail(fmt.Errorf("a commit before the mark failed: %w", err))
+	}
 	for _, c := range batch {
 		c.done, c.err, c.b = true, err, nil
 	}
@@ -598,7 +615,7 @@ func (q *commitQueue) drain() {
 
 // writeGroup appends a group of commits with one write and at most one
 // fsync. The file and the counters change only if all of it succeeds.
-func (s *Stream[T]) writeGroup(batch []*Commit) error {
+func (s *Stream[T]) writeGroup(batch []*Commit, m *Mark) (err error) {
 	durable, size, recs := false, 0, 0
 	for _, c := range batch {
 		durable = durable || c.durable
@@ -607,6 +624,13 @@ func (s *Stream[T]) writeGroup(batch []*Commit) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m != nil {
+		defer func() {
+			if err == nil {
+				m.written(batch, s.size-int64(size), s.records-recs)
+			}
+		}()
+	}
 	if err := s.usable(); err != nil {
 		return err
 	}
@@ -648,6 +672,9 @@ type Stats struct {
 	Commits uint64 // appends and commits written
 	Groups  uint64 // writes they were grouped into
 	Syncs   uint64 // fsyncs of the file: by groups, Sync, the interval and Close
+	// Checkpoints counts the online checkpoints that switched the stream
+	// to a new file (Checkpoint).
+	Checkpoints uint64
 }
 
 // Stats returns the stream's counters.
@@ -735,9 +762,18 @@ func (s *Stream[T]) Replace(recs []T) error {
 	if err != nil {
 		return err
 	}
+	s.replacing.Lock()
+	defer s.replacing.Unlock()
 	s.q.drain()
+	s.q.mu.Lock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m := s.q.mark; m != nil {
+		// The file the mark points into is going away. A mark taken
+		// from here on points into the new one.
+		m.fail(errors.New("the stream was replaced"))
+	}
+	s.q.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}

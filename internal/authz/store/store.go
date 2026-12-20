@@ -241,6 +241,8 @@ type Store struct {
 	// commit.go).
 	inflight []*inflightWrite
 	barrier  chan struct{}
+	// The online checkpoints of the log (checkpoint.go).
+	cp checkpointer
 }
 
 // Options configures a Store.
@@ -251,6 +253,13 @@ type Options struct {
 	// relationships with an expiry stop being visible; nil is the wall
 	// clock.
 	Clock clock.Clock
+	// CheckpointBytes is the size the write-ahead log in Dir may reach
+	// before the store compacts it online into a checkpoint while writes
+	// continue (see checkpoint.go); 0 means DefaultCheckpointBytes and a
+	// negative value never. The log may also grow to twice the size of
+	// the last checkpoint first, so a large state is not checkpointed
+	// over and over.
+	CheckpointBytes int64
 	// Storage, when set, holds the relationships and the schema, with
 	// their history, in Scope's rows of its authz key spaces (Spaces;
 	// NewTenants makes such a store) instead of memory and the log in
@@ -336,11 +345,20 @@ func Open(opts Options) (*Store, error) {
 	s.times = []int64{headTime}
 	s.changes = nil
 	s.gcExpiredLocked()
+	s.cp.start(opts.CheckpointBytes, w.f.Size())
 	return s, nil
 }
 
 // Close releases the write-ahead log. It does not close Options.Storage.
 func (s *Store) Close() error {
+	err := s.closeLog()
+	// A checkpoint the log's growth started finishes, or fails on the
+	// closed log, before Close returns.
+	s.cp.wg.Wait()
+	return err
+}
+
+func (s *Store) closeLog() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.quiesceLocked()()
@@ -1388,18 +1406,30 @@ func (s *Store) WaitForRevision(ctx context.Context, after Revision) error {
 // liveLocked returns, in text order, the relationships open at the head
 // that have not expired by commit time t, with their expiry and caveat.
 func (s *Store) liveLocked(t int64) []Stored {
+	out := s.openAtLocked(s.head, t)
+	sortStored(out)
+	return out
+}
+
+// openAtLocked returns, in no particular order, the relationships a
+// snapshot at rev with commit time t sees in the index, which holds the
+// versions of in-flight writes as well as published ones.
+func (s *Store) openAtLocked(rev Revision, t int64) []Stored {
 	var out []Stored
 	for _, objs := range s.byType {
 		for _, subs := range objs {
 			for _, e := range subs {
-				if v, ok := e.visibleAt(s.head, t); ok {
+				if v, ok := e.visibleAt(rev, t); ok {
 					out = append(out, e.stored(v))
 				}
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
 	return out
+}
+
+func sortStored(out []Stored) {
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
 }
 
 // replay applies one recovered log record. It runs during Open, before the

@@ -93,7 +93,11 @@ func (d *simDisk) open(path string, flag int) (File, error) {
 	if _, ok := d.durable[path]; !ok && flag&os.O_TRUNC == 0 {
 		d.durable[path] = sf // the stream's own file, created by the workload's first Open
 	}
-	d.byName[path] = sf
+	if flag&(os.O_WRONLY|os.O_RDWR) != 0 {
+		// A read-only handle (a checkpoint reading the tail) is not what
+		// the name links to.
+		d.byName[path] = sf
+	}
 	return sf, nil
 }
 
@@ -209,6 +213,8 @@ func (w *workload) run(t *testing.T, ops int) {
 	}
 	for i := range ops {
 		switch {
+		case i%11 == 10:
+			w.checkpoint(t, next)
 		case i%9 == 8:
 			if check("replace", w.s.Replace(w.acked)) {
 				w.durable = len(w.acked)
@@ -233,6 +239,39 @@ func (w *workload) run(t *testing.T, ops int) {
 				w.ack(w.policy == SyncAlways, r)
 			}
 		}
+	}
+}
+
+// checkpoint takes a mark, appends two records after it and checkpoints
+// with the records acknowledged before the mark as the snapshot, so the
+// stream holds the same records afterwards whether it succeeds or not.
+func (w *workload) checkpoint(t *testing.T, next func() event) {
+	m, err := w.s.Mark()
+	if err != nil {
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("mark: unexpected error %v", err)
+		}
+		w.heal(t)
+		return
+	}
+	snap := append([]event(nil), w.acked...)
+	for range 2 {
+		r := next()
+		if err := w.s.Append(r); err != nil {
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("append after mark: unexpected error %v", err)
+			}
+			break
+		}
+		w.ack(w.policy == SyncAlways, r)
+	}
+	switch err := w.s.Checkpoint(m, snap); {
+	case err == nil:
+		w.durable = len(w.acked)
+	case errors.Is(err, ErrUnavailable), errors.Is(err, syscall.EIO), errors.Is(err, syscall.ENOSPC):
+		w.heal(t)
+	default:
+		t.Fatalf("checkpoint: unexpected error %v", err)
 	}
 }
 
@@ -298,6 +337,9 @@ func sweepRun(t *testing.T, policy SyncPolicy, kind faultKind, at, run int) (wri
 	}
 	w := &workload{policy: policy, s: s}
 	w.run(t, sweepOps)
+	if at == 0 && s.Stats().Checkpoints != uint64(sweepOps/11) {
+		t.Fatalf("baseline run: %d checkpoints, want %d", s.Stats().Checkpoints, sweepOps/11)
+	}
 	// Crash: the handle is dropped without Close, so nothing more is
 	// written or fsynced.
 	s.mu.Lock()

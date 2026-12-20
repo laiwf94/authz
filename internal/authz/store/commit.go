@@ -216,6 +216,7 @@ func (s *Store) publishLocked() {
 		s.commitLocked(prev, w.rev)
 		close(w.settled)
 	}
+	s.maybeCheckpointLocked()
 }
 
 // abortLocked fails every in-flight write after the oldest one failed

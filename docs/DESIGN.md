@@ -512,6 +512,45 @@ On start the log is replayed:
   temporary file, fsynced, and atomically renamed over the log, so recovery
   time stays proportional to live data, not to history.
 
+A store that runs for long also compacts its log while it serves (#92).
+When the log reaches `Options.CheckpointBytes` (64 MiB by default, or
+twice its size after the last checkpoint if that is larger; negative turns
+it off), the next published write starts a checkpoint in the background,
+and `Store.Checkpoint` runs one on demand:
+
+1. Under the store's read lock, which keeps writes from being numbered but
+   not reads from running, the store takes a mark on the log
+   (`wal.Stream.Mark`, which needs only the commit queue's lock, never a
+   group's fsync) and collects the relationships open at the newest
+   numbered revision. In-flight writes are in the index as versions after
+   the head, so the snapshot holds exactly the writes queued before the
+   mark, published or not.
+2. Without the lock, the checkpoint record is encoded and written into
+   `grantd.wal.tmp` while writers keep appending to the log.
+3. The log copies every write queued since the mark from the old file
+   behind the record, in rounds, until less than 256 KiB is left (at most
+   8 rounds), and fsyncs the new file.
+4. Holding the stream, which keeps groups from being written for that
+   moment, it copies the last writes, fsyncs again, renames the new file
+   over the log, fsyncs the directory and appends to the new file.
+
+A crash leaves the old file or the new one, and both replay to the same
+state: the checkpoint at its revision and the writes after it. Writers
+wait only for step 4, bounded by what they wrote during the fsync of
+step 3. If a write the snapshot holds fails, the log abandons the
+checkpoint (`wal.ErrCheckpoint`) and keeps its file, the store takes the
+write back as usual, and the next checkpoint starts after the log grows by
+another `CheckpointBytes`. `Store.CheckpointStats` counts them, with the
+last one's revision, size and duration. The wal tests check that the tail
+written before and during a checkpoint is kept in order, that writers
+commit while the snapshot is being written, that the copy rounds are
+bounded however fast writers append, that a failed covered commit or any
+failed step before the rename leaves the old file and a working stream,
+and run checkpoints through the fault sweep's power-cut model; the store
+tests checkpoint over and over under 8 writers and restart to the same
+state, and checkpoint around an in-flight write that succeeds and one
+that fails.
+
 If an append fails half way, the partial bytes are truncated away. If even that
 fails, the log refuses all further writes (HTTP 503) rather than appending after
 garbage.

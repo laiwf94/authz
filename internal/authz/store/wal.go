@@ -126,6 +126,12 @@ func (w *walLog) append(rec walRecord) error {
 // checkpoint atomically replaces the log with a single record holding the
 // full current state.
 func (w *walLog) checkpoint(head Revision, t int64, schemaSrc string, live []Stored) error {
+	return w.f.Replace([]walRecord{checkpointRecord(head, t, schemaSrc, live)})
+}
+
+// checkpointRecord is the record holding the state at head: its commit
+// time, the schema and the relationships open at it.
+func checkpointRecord(head Revision, t int64, schemaSrc string, live []Stored) walRecord {
 	rec := walRecord{Rev: head, Time: t, Type: recCheckpoint, Schema: schemaSrc}
 	for _, st := range live {
 		if st.Caveat != nil {
@@ -136,7 +142,7 @@ func (w *walLog) checkpoint(head Revision, t int64, schemaSrc string, live []Sto
 			rec.Expiring = append(rec.Expiring, expiringRel{Relationship: st.Relationship, ExpiresAt: st.ExpiresAt.UnixNano()})
 		}
 	}
-	return w.f.Replace([]walRecord{rec})
+	return rec
 }
 
 func (w *walLog) close() error { return w.f.Close() }
