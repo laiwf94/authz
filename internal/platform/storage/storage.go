@@ -247,14 +247,26 @@ func (c Condition) Validate() error {
 	return nil
 }
 
-// Failed is the error a commit returns when a condition does not hold. It
-// wraps ErrConflict.
-func (c Condition) Failed() error {
-	if c.Kind == ModRevisionIs {
-		return fmt.Errorf("%w: key %q: %s %d", ErrConflict, c.Key, c.Kind, c.Revision)
-	}
-	return fmt.Errorf("%w: key %q %s", ErrConflict, c.Key, c.Kind)
+// Failed is the error a commit returns when a condition does not hold: a
+// *ConflictError, which wraps ErrConflict.
+func (c Condition) Failed() error { return &ConflictError{Condition: c} }
+
+// ConflictError is a commit's failed condition. It wraps ErrConflict, and
+// tells a caller that adds conditions of its own (see Idempotent) which
+// one failed.
+type ConflictError struct {
+	Condition Condition
 }
+
+func (e *ConflictError) Error() string {
+	c := e.Condition
+	if c.Kind == ModRevisionIs {
+		return fmt.Sprintf("%v: key %q: %s %d", ErrConflict, c.Key, c.Kind, c.Revision)
+	}
+	return fmt.Sprintf("%v: key %q %s", ErrConflict, c.Key, c.Kind)
+}
+
+func (e *ConflictError) Unwrap() error { return ErrConflict }
 
 // Change is one committed batch, as Changes returns it: the effective
 // mutations in key order.

@@ -19,6 +19,9 @@ const (
 	// SpaceEvents holds event subscriptions and their delivery queues
 	// (internal/platform/events).
 	SpaceEvents Space = 0x03
+	// SpaceIdempotency holds idempotency records: which revision a
+	// retried write's key committed (see Idempotent).
+	SpaceIdempotency Space = 0x04
 
 	// SpaceRelationships holds authz relationships.
 	SpaceRelationships Space = 0x10
@@ -42,6 +45,7 @@ var spaceNames = map[Space]string{
 	SpaceMeta:          "meta",
 	SpaceTenants:       "tenants",
 	SpaceEvents:        "events",
+	SpaceIdempotency:   "idempotency",
 	SpaceRelationships: "relationships",
 	SpaceSchemas:       "schemas",
 	SpaceSessions:      "sessions",

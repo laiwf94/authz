@@ -677,6 +677,49 @@ writers while log writes and fsyncs fail at random (3 seeds), checking
 consecutive revisions, no create acknowledged twice and the same state
 after a restart (`internal/authz/store/kv_group_test.go`).
 
+### Idempotency keys
+
+A client whose write timed out cannot tell whether it committed. With an
+idempotency key it can retry and find out. `storage.Idempotent` names a
+write by a key, the scope the key is unique in (a tenant and an API, so
+callers' keys never meet) and a fingerprint of the request
+(`storage.FingerprintBatch` hashes a batch's effective writes and
+conditions with SHA-256). The commit that first uses the key also writes
+its record, in the same batch, at `SpaceIdempotency` (0x04), scope, key:
+the value is a format byte and the fingerprint, and the record's
+`ModRevision` is the revision the write got, so nothing is stored that the
+commit does not already give.
+
+`Prepare` reads the record at the head: a live one answers the retry with
+its revision and nothing is written (`ErrIdempotencyMismatch` when the
+fingerprint differs); otherwise it returns the record to add and a
+condition, judged before the caller's own, that the record is still what
+it read (absent, or the expired record it replaces). Of two attempts with
+one key exactly one commits. The other fails that condition, and
+`Resolve` turns the failure into the winner's revision once it is
+published, or `ErrIdempotencyInProgress` (which also wraps
+`ErrConflict`) while it is still in flight on a `Pipeliner`, or has failed
+after it was judged. Failed conditions are now `*storage.ConflictError`, so
+`Resolve` can tell the record's condition from the caller's. A retry whose
+first attempt also changed what its own conditions check (a create of a
+row that now exists) is answered as a retry, not a conflict, because the
+record's condition is judged first and a live record wins.
+`CommitOnce` does all of this on any MVCC and waits for an in-flight
+attempt, polling the head until its context ends; `EnqueueOnce` is the
+`Pipeliner` half that a caller holding its own lock uses, and refuses an
+in-flight retry at once instead of waiting under that lock.
+
+Records last as long as the retention window: a record whose revision is
+below the store's `MinRevision` has expired, a retry with its key is a new
+write, and `PruneIdempotency` deletes expired records in batches of 1,024,
+each on the condition that it was not used again meanwhile. A failed
+first attempt takes its record with it (the disk store drops every commit
+of a failed group), so its retry commits once, at the revision the failure
+freed (`internal/platform/diskstore/idempotency_test.go`). The tests also
+run 32 concurrent attempts per key for 20 keys on both stores (one write
+each, every other attempt answered with its revision), compact past
+records and prune them under a limit, and replay a key after a restart.
+
 ### Schema changes and dry runs
 
 `PUT /v1/schema` refuses a schema that any stored relationship would no
