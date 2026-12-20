@@ -22,6 +22,8 @@ import (
 //	"n" id              -> next sequence number, dropped count (8 bytes each)
 //	"a" id              -> last acknowledged sequence number (8 bytes)
 //	"q" id <seq uint64> -> the queued event as JSON
+//	"c" id              -> dead letters held, dead letters discarded (8 bytes each)
+//	"d" id <seq uint64> -> a dead letter as JSON, by its queue sequence number
 var versionKey = storage.SpaceEvents.Key("v")
 
 func subKey(id string) []byte  { return storage.SpaceEvents.Key("s", id) }
@@ -49,8 +51,8 @@ func parseKey(k []byte) (kind, id string, seq uint64, err error) {
 		return "", "", 0, fmt.Errorf("%w: key %q: %v", ErrCorrupt, k, err)
 	}
 	switch kind {
-	case "s", "n", "a":
-	case "q":
+	case "s", "n", "a", "c":
+	case "q", "d":
 		if seq, rest, err = storage.ReadUint64(rest); err != nil {
 			return "", "", 0, fmt.Errorf("%w: key %q: %v", ErrCorrupt, k, err)
 		}
@@ -319,6 +321,7 @@ func (b *Bus) Create(ctx context.Context, s Subscription) error {
 		batch.Put(subKey(s.ID), encodeSub(&s))
 		batch.Put(nextKey(s.ID), nextValue(1, 0))
 		batch.Put(ackKey(s.ID), u64(0))
+		batch.Delete(deadCountKey(s.ID))
 		if err := bumpVersion(r, &batch); err != nil {
 			return err
 		}
@@ -375,7 +378,7 @@ func (b *Bus) Delete(ctx context.Context, id string) error {
 			return fmt.Errorf("%w: %s", ErrNotFound, id)
 		}
 		var batch storage.Batch
-		batch.Delete(subKey(id)).Delete(nextKey(id)).Delete(ackKey(id))
+		batch.Delete(subKey(id)).Delete(nextKey(id)).Delete(ackKey(id)).Delete(deadCountKey(id))
 		if err := bumpVersion(r, &batch); err != nil {
 			return err
 		}
@@ -407,11 +410,19 @@ func find(rt *routing, id string) (*Matcher, bool) {
 	return rt.matchers[i], true
 }
 
-// sweepQueue removes the queue entries of id while it has no subscription,
-// in commits of at most chunk keys, each conditioned on the subscription
-// still being absent.
+// sweepQueue removes the queue entries and dead letters of id while it
+// has no subscription, in commits of at most chunk keys, each conditioned
+// on the subscription still being absent.
 func (b *Bus) sweepQueue(ctx context.Context, id string) error {
-	rg := storage.SpaceEvents.Range("q", id)
+	for _, kind := range []string{"q", "d"} {
+		if err := b.sweepRange(ctx, id, storage.SpaceEvents.Range(kind, id)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Bus) sweepRange(ctx context.Context, id string, rg storage.Range) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -455,7 +466,7 @@ func (b *Bus) sweep() error {
 	}); err != nil {
 		return err
 	}
-	for _, kind := range []string{"n", "a", "q"} {
+	for _, kind := range []string{"n", "a", "c", "q", "d"} {
 		rg := storage.SpaceEvents.Range(kind)
 		for {
 			var first []byte
@@ -473,7 +484,7 @@ func (b *Bus) sweep() error {
 				return err
 			}
 			if !live[id] {
-				if kind == "q" {
+				if kind == "q" || kind == "d" {
 					err = b.sweepQueue(context.Background(), id)
 				} else {
 					var batch storage.Batch
@@ -643,6 +654,10 @@ type QueueStats struct {
 	Pending uint64
 	// Dropped counts events not queued because the queue was full.
 	Dropped uint64
+	// DeadLetters is how many dead letters the subscription holds, and
+	// DeadDiscarded how many were removed to make room for newer ones.
+	DeadLetters   uint64
+	DeadDiscarded uint64
 	// Revision is the revision the counters were read at.
 	Revision storage.Revision
 }
@@ -657,7 +672,12 @@ func (b *Bus) Stats(id string) (QueueStats, error) {
 	if err != nil {
 		return QueueStats{}, err
 	}
-	return QueueStats{Queued: q.next - 1, Acked: q.acked, Pending: q.pending(), Dropped: q.dropped, Revision: r.Revision()}, nil
+	dc, err := readDeadCount(r, id)
+	if err != nil {
+		return QueueStats{}, err
+	}
+	return QueueStats{Queued: q.next - 1, Acked: q.acked, Pending: q.pending(), Dropped: q.dropped,
+		DeadLetters: dc.held, DeadDiscarded: dc.discarded, Revision: r.Revision()}, nil
 }
 
 func (b *Bus) liveQueue(r storage.Reader, id string) (queue, error) {

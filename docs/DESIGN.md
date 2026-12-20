@@ -3742,6 +3742,72 @@ short fuzz gate, checks that any stored event that decodes encodes back to
 the same bytes, and that a match agrees with every selector and the
 filter.
 
+### Webhook delivery and dead letters
+
+`events.Sender` (`webhook.go`) delivers the queues. It reads the
+subscription set every second and keeps one worker per enabled
+subscription, starting, stopping and restarting workers as subscriptions
+are created, disabled, changed or deleted; a disabled subscription's queue
+is kept and waits. A worker reads its queue in order and POSTs one event at
+a time, so a receiver sees each subscription's events in queue order, and
+acknowledges an event only once the receiver has answered 2xx. A sender
+that stops (or loses the store to another node) while a POST is in flight
+leaves it unacknowledged, and the next sender sends it again: delivery is
+at least once, and the `webhook-id` header, the event ID, is the same on
+every try and replay so a receiver can drop repeats. The body is
+`{"subscription": id, "sequence": n, "event": {...}}`, so a receiver can
+also check the order it is handed events in.
+
+Deliveries are signed as Standard Webhooks signs, the same scheme as the
+approval notifications: `webhook-id`, `webhook-timestamp` and
+`webhook-signature: v1,<base64 HMAC-SHA256 of id.timestamp.body>`, one
+signature per secret, current first, so a rotation has no gap.
+`VerifyWebhook` checks the signature over the raw body in constant time
+and refuses a timestamp more than five minutes away. Secrets come from a
+function of the subscription; `DeriveSecrets` gives each subscription its
+own, the HMAC of its ID under each of the operator's master keys, so a
+subscriber holds a secret that signs only its own deliveries and no
+secret is stored in the event space.
+
+A try that fails with a network error, a timeout, 408, 425, 429 or a 5xx
+is tried again after an exponential backoff with jitter (1 s doubling to
+5 min by default, `Retry-After` honoured up to the ceiling), up to 8
+tries. Any other answer, a redirect included (they are never followed:
+the signed body would go somewhere nobody configured), a connection the
+egress guard refuses (loopback, metadata, private ranges unless allowed),
+or the last failed try moves the event into the subscription's dead
+letters, and the worker goes on with the next event, so one bad event
+cannot hold a queue up for good. Two more key kinds hold them:
+
+| Key (after `SpaceEvents`) | Value |
+| --- | --- |
+| `c` id | dead letters held and dead letters discarded, 8 bytes each; absent until one fails |
+| `d` id seq | the dead letter as JSON: the event, its old sequence number, tries, last status, error and time |
+
+`Bus.DeadLetter` moves only the head of a queue, and does it in one commit
+with the acknowledgement, conditioned on the `a` and `c` records: two
+consumers giving up on the same event leave one dead letter, and one that
+another has already acknowledged is left alone. A subscription holds at
+most 10,000; the next one removes the oldest in the same commit and counts
+it in `DeadDiscarded`. `DeadLetters` lists them, `Replay` and `ReplayAll`
+move them back to the end of the queue with new sequence numbers and
+their event IDs (up to the queue's bound; what does not fit stays), and
+`Discard` removes them. Deleting a subscription removes its dead letters
+with its queue, and `Open` and `Create` sweep what a crash left. The
+console page that lists and replays them comes with the console shell.
+
+Tests run a real receiver that verifies every signature over the raw
+body, on a `memstore` and a `diskstore` across restarts: delivery in order
+from before and after the sender starts, retries on 503, 429 and 408 with
+one webhook-id, dead letters for a 400 (one try) and a 502 (every try)
+while later events are delivered, then replay after the receiver is fixed;
+a redirect that is not followed; the egress guard refusing loopback; a
+refused connection retried; an unacknowledged delivery sent again by the
+next sender; workers following disable, endpoint change and delete;
+delivery waiting for a missing or short secret; and two senders on two
+buses over one store, where every event arrives in order and a repeat is
+only ever one already delivered.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

@@ -229,7 +229,7 @@ func countKeys(t testing.TB, m storage.MVCC, id string) int {
 		t.Fatal(err)
 	}
 	n := 0
-	for _, k := range []string{"s", "n", "a", "q"} {
+	for _, k := range []string{"s", "n", "a", "c", "q", "d"} {
 		if err := r.Scan(storage.SpaceEvents.Range(k, id), func(storage.Item) bool { n++; return true }); err != nil {
 			t.Fatal(err)
 		}

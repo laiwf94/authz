@@ -42,6 +42,16 @@
 // stops matching at once, and then removes its queue in commits of at most
 // a thousand keys; Open and Create finish a removal a crash interrupted.
 //
+// # Delivery
+//
+// A Sender delivers every enabled subscription's queue to its endpoint as
+// signed webhooks (see SignWebhook and VerifyWebhook), in order, with
+// retries and backoff, through the egress guard and without following
+// redirects. An event the receiver refuses for good, or that runs out of
+// tries, becomes a dead letter (Bus.DeadLetter) and the queue moves on;
+// Bus.DeadLetters lists them, Bus.Replay queues them again and Bus.Discard
+// removes them.
+//
 // The bus never compacts the MVCC: the store's owner does, as for every
 // other key space.
 package events
