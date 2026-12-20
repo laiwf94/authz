@@ -24,6 +24,7 @@ import (
 //	"q" id <seq uint64> -> the queued event as JSON
 //	"c" id              -> dead letters held, dead letters discarded (8 bytes each)
 //	"d" id <seq uint64> -> a dead letter as JSON, by its queue sequence number
+//	"p" source          -> a producer's cursor, as PublishAt last moved it
 var versionKey = storage.SpaceEvents.Key("v")
 
 func subKey(id string) []byte  { return storage.SpaceEvents.Key("s", id) }
@@ -51,7 +52,7 @@ func parseKey(k []byte) (kind, id string, seq uint64, err error) {
 		return "", "", 0, fmt.Errorf("%w: key %q: %v", ErrCorrupt, k, err)
 	}
 	switch kind {
-	case "s", "n", "a", "c":
+	case "s", "n", "a", "c", "p":
 	case "q", "d":
 		if seq, rest, err = storage.ReadUint64(rest); err != nil {
 			return "", "", 0, fmt.Errorf("%w: key %q: %v", ErrCorrupt, k, err)
@@ -559,6 +560,11 @@ type Receipt struct {
 // were published. Publish fills an empty ID and a zero time; it does not
 // change the caller's events.
 func (b *Bus) Publish(ctx context.Context, evs ...Event) (Receipt, error) {
+	return b.publish(ctx, nil, evs)
+}
+
+// publish is Publish, moving cur in the same commit when it is set.
+func (b *Bus) publish(ctx context.Context, cur *cursorMove, evs []Event) (Receipt, error) {
 	now := b.clk.Now()
 	prepared := make([]Event, len(evs))
 	for i, e := range evs {
@@ -573,6 +579,13 @@ func (b *Bus) Publish(ctx context.Context, evs ...Event) (Receipt, error) {
 	var rc Receipt
 	err := b.retry(ctx, func(r storage.Reader) error {
 		rc = Receipt{Revision: r.Revision()}
+		var cmod storage.Revision
+		if cur != nil {
+			var err error
+			if cmod, err = cur.check(r); err != nil {
+				return err
+			}
+		}
 		rt, err := b.current(r)
 		if err != nil {
 			return err
@@ -617,11 +630,15 @@ func (b *Bus) Publish(ctx context.Context, evs ...Event) (Receipt, error) {
 				rc.Queued++
 			}
 		}
-		if len(touched) == 0 {
+		if len(touched) == 0 && (cur == nil || cur.still()) {
 			return nil
 		}
-		conds := make([]storage.Condition, 0, len(touched)+1)
+		conds := make([]storage.Condition, 0, len(touched)+2)
 		conds = append(conds, storage.Condition{Key: versionKey, Kind: storage.ModRevisionIs, Revision: rt.version})
+		if cur != nil {
+			batch.Put(cur.key, cur.to)
+			conds = append(conds, storage.Condition{Key: cur.key, Kind: storage.ModRevisionIs, Revision: cmod})
+		}
 		for _, id := range touched {
 			q := queues[id]
 			batch.Put(nextKey(id), nextValue(q.next, q.dropped))

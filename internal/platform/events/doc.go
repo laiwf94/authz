@@ -52,6 +52,15 @@
 // Bus.DeadLetters lists them, Bus.Replay queues them again and Bus.Discard
 // removes them.
 //
+// # Producer cursors
+//
+// A producer that follows a feed of its own (the relationship change
+// feed) keeps its position in it as a cursor in the bus and publishes
+// with Bus.PublishAt, which moves the cursor in the commit that queues the
+// events, on the condition that it has not moved since the producer read
+// it. Each item of the feed is then queued exactly once, across restarts
+// and however many copies of the producer run (see cursor.go).
+//
 // The bus never compacts the MVCC: the store's owner does, as for every
 // other key space.
 package events

@@ -3886,6 +3886,67 @@ delivery waiting for a missing or short secret; and two senders on two
 buses over one store, where every event arrives in order and a repeat is
 only ever one already delivered.
 
+### Relationship changes as events
+
+`api.Bridge` (`internal/authz/api/events.go`) follows one store's change
+feed, the one `/v1/watch` serves, and publishes each relationship change
+to the bus with track `authz` and the tenant and organization of the
+store's scope: `relationship.written` for a touch or create,
+`relationship.deleted` for a delete. The subject is the resource
+(`doc:readme`), the time the revision's commit time, and the data the
+consistency token of the change's revision, the change's index among the
+`count` changes of that revision, the op, the relationship as text and in
+parts (so a filter can say `data.relation == "owner"`), its expiry and
+its caveat with its context (at most 4 KiB, so an event stays far under
+the 64 KiB limit). A consumer that has handled the last change of a
+revision (index `count - 1`) resumes `/v1/watch` with its token and gets
+exactly the changes after it, and can check or read at least as fresh as
+any change it was told about. Event IDs are a hash of the source, the
+revision, the index and the change, so a change always has the same ID.
+
+The bridge's position is a producer cursor in the bus, one more key kind:
+
+| Key (after `SpaceEvents`) | Value |
+| --- | --- |
+| `p` source | the producer's cursor, its own bytes (at most 256) |
+
+`Bus.PublishAt(source, from, to, events...)` queues the events and moves
+the cursor from `from` to `to` in one commit, conditioned on the cursor
+still being at `from`; when another producer has moved it, nothing is
+queued and the call returns `ErrCursorMoved`. A bridge's source is
+`authz.relationships/<tenant>[/<org>]` and its cursor a revision and how
+many of that revision's changes are queued, so a crash between reading
+the feed and publishing loses nothing and repeats nothing, any number of
+bridges (replicas, a new leader) over one feed queue each change exactly
+once and in the feed's order, and a long revision (a delete by filter of
+thousands) goes out in commits of at most 256 events or about 1 MiB,
+resuming mid-revision after a restart. A bridge with no cursor starts at
+the store's head. Schema writes move the cursor without events, so the
+retention window does not pass an idle bridge by.
+
+When the changes after the cursor are no longer kept (the bridge was down
+for longer than the store's retention), or the store does not have the
+cursor's revision (it was replaced by an empty one), the bridge publishes
+`relationship.resync` with the reason (`expired` or `reset`) and the token
+of the oldest revision the store keeps, and carries on from there; the
+consumer reads what it mirrors at that token (`at_exact_snapshot`) and
+applies the events that follow. `Bridge.Run` follows the feed with the
+store's `WaitForRevision`, so a commit is published as soon as it is
+visible, and retries after a failure with a backoff from 1 s to 30 s.
+
+Tests follow writes, deletes, an expiry, a caveat and schema writes, and
+resume `/v1/watch` from every revision's token; run three bridges at once
+on three buses, each restarted every few syncs with batches of two,
+against four writers, and compare the queue with the feed change for
+change; restart a bridge part way through a ten-change revision; let the
+retention window pass a stopped bridge and rebuild the relationships from
+the resync token plus the events; replace the store; give a bridge per
+scope over stores sharing one MVCC with the bus, with a tenant
+subscription and a filtered organization subscription; and fail the bus
+under `Run`. `PublishAt` is tested on a `memstore` and a `diskstore`
+across a restart, and with six producers on six buses racing to publish
+one feed of 300 items.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,
