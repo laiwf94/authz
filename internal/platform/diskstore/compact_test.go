@@ -914,25 +914,28 @@ func TestCloseDuringCompaction(t *testing.T) {
 	}
 	s.Flush()
 	segs := seqs(t, dir, "seg")
+	// The compaction's first output file holds it until Close has begun,
+	// so it is running, with every entry still to merge, when the store
+	// closes. Waiting for the .tmp file to appear instead let a busy
+	// machine see it only after the merge had passed its last check for
+	// Close (one per 1,024 entries), and the compaction then finished.
+	reached := make(chan struct{})
+	var once sync.Once
+	orig := createFile
+	createFile = func(path string) (*os.File, error) {
+		f, err := orig(path)
+		if filepath.Ext(path) == ".tmp" && filepath.Dir(path) == dir {
+			once.Do(func() {
+				close(reached)
+				<-s.quit
+			})
+		}
+		return f, err
+	}
+	defer func() { createFile = orig }()
 	done := make(chan error)
 	go func() { done <- s.CompactAll() }()
-	for {
-		ents, _ := os.ReadDir(dir)
-		tmp := false
-		for _, e := range ents {
-			if filepath.Ext(e.Name()) == ".tmp" {
-				tmp = true
-			}
-		}
-		if tmp {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Skipf("CompactAll finished first: %v", err)
-		default:
-		}
-	}
+	<-reached
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
