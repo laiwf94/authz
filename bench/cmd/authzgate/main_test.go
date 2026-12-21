@@ -30,8 +30,10 @@ func module(t *testing.T, n int) string {
 // 35 ms), so a burst on a shared runner is averaged out, and its floor is
 // 300%: the A/A cases compare runs taken at different times while other
 // test packages load the machine, which moved identical code 80% at 2,000
-// iterations (#269). The slow tree is ten times slower, well past the
-// threshold of four times the base.
+// iterations (#269). The slow tree is fifty times slower, so it stays past
+// the threshold of four times the base even when the baseline was taken
+// under load: a base measured 2.5 times slow left a ten times slower tree
+// at +296% (#284).
 const thresholds = `{
   "settings": {"baseline_runs": 5, "compare_rounds": 5, "band_k": 3, "alpha": 0.01, "benchtime": "10000x", "serve": {}},
   "metrics": [
@@ -99,7 +101,7 @@ func TestGate(t *testing.T) {
 		t.Fatalf("check, same code: exit %d\n%s", code, out)
 	}
 	report := filepath.Join(dir, "check.json")
-	code, out = runGate(t, "check", "-thresholds", file, "-dir", module(t, 20000), "-o", report)
+	code, out = runGate(t, "check", "-thresholds", file, "-dir", module(t, 100000), "-o", report)
 	if code != 1 || !strings.Contains(out, "REGRESSION work ns/op") || !strings.Contains(out, "FAIL: 1 of 2 metrics") {
 		t.Fatalf("check, slow code: exit %d\n%s", code, out)
 	}
@@ -120,7 +122,7 @@ func TestGate(t *testing.T) {
 
 	// compare: both trees on this machine, whatever the class.
 	report = filepath.Join(dir, "compare.json")
-	code, out = runGate(t, "compare", "-thresholds", file, "-base", base, "-head", module(t, 20000), "-o", report)
+	code, out = runGate(t, "compare", "-thresholds", file, "-base", base, "-head", module(t, 100000), "-o", report)
 	if code != 1 || !strings.Contains(out, "regression") || !strings.Contains(out, "compare on Other CPU") && !strings.Contains(out, "Other CPU") {
 		t.Fatalf("compare, slow head: exit %d\n%s", code, out)
 	}
