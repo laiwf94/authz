@@ -57,7 +57,7 @@ func TestTenancyStorage(t *testing.T) {
 		map[string]any{"id": "acme", "display_name": "Acme", "organizations": []any{map[string]any{"id": "eng"}}},
 		map[string]any{"id": "globex", "disabled": true, "organizations": []any{map[string]any{"id": "ops", "disabled": true}}},
 	}}
-	ss, err := openSessionStorage(st, tenancyConfig(t, ten), nil, quiet)
+	ss, err := openSessionStorage(st, tenancyConfig(t, ten), nil, nil, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestTenancyStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A second gateway cannot open the same data directory.
-	if _, err := openSessionStorage(st, tenancyConfig(t, ten), nil, quiet); err == nil {
+	if _, err := openSessionStorage(st, tenancyConfig(t, ten), nil, nil, quiet); err == nil {
 		t.Fatal("data directory opened twice")
 	}
 	acme.Close()
@@ -107,7 +107,7 @@ func TestTenancyStorage(t *testing.T) {
 	// and the registry holds what the file says, keeping what it no
 	// longer lists.
 	ten["tenants"] = []any{map[string]any{"id": "acme", "display_name": "Acme Corp"}, map[string]any{"id": "globex"}}
-	ss, err = openSessionStorage(st, tenancyConfig(t, ten), nil, quiet)
+	ss, err = openSessionStorage(st, tenancyConfig(t, ten), nil, nil, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestTenancyStorage(t *testing.T) {
 func TestSessionStorageModes(t *testing.T) {
 	dir := t.TempDir()
 	plain := tenancyConfig(t, nil)
-	ss, err := openSessionStorage(settings{sessionFile: filepath.Join(dir, "s.log")}, plain, nil, quiet)
+	ss, err := openSessionStorage(settings{sessionFile: filepath.Join(dir, "s.log")}, plain, nil, nil, quiet)
 	if err != nil || ss.tenants != nil || ss.tenancy != nil || ss.closeStore != nil {
 		t.Fatalf("%+v %v", ss, err)
 	}
@@ -158,7 +158,7 @@ func TestSessionStorageModes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ss, err = openSessionStorage(settings{dataDir: filepath.Join(dir, "d")}, plain, nil, quiet)
+	ss, err = openSessionStorage(settings{dataDir: filepath.Join(dir, "d")}, plain, nil, nil, quiet)
 	if err != nil || ss.tenants == nil || ss.tenancy != nil {
 		t.Fatalf("%+v %v", ss, err)
 	}
@@ -168,7 +168,7 @@ func TestSessionStorageModes(t *testing.T) {
 	ss.close()
 
 	ten := map[string]any{"host_suffix": "login.example.com", "default_tenant": "main", "require_tenant": true}
-	ss, err = openSessionStorage(settings{}, tenancyConfig(t, ten), nil, quiet)
+	ss, err = openSessionStorage(settings{}, tenancyConfig(t, ten), nil, nil, quiet)
 	if err != nil || ss.tenancy == nil || ss.def != tenant.In("main") {
 		t.Fatalf("%+v %v", ss, err)
 	}
@@ -184,12 +184,12 @@ func TestSessionStorageModes(t *testing.T) {
 		"file and dir":     {sessionFile: filepath.Join(dir, "s.log"), dataDir: filepath.Join(dir, "d2")},
 		"file and tenancy": {sessionFile: filepath.Join(dir, "s.log")},
 	} {
-		if _, err := openSessionStorage(st, tenancyConfig(t, map[string]any{"path_prefix": "/t"}), nil, quiet); err == nil {
+		if _, err := openSessionStorage(st, tenancyConfig(t, map[string]any{"path_prefix": "/t"}), nil, nil, quiet); err == nil {
 			t.Errorf("%s: opened", name)
 		}
 	}
 	os.WriteFile(filepath.Join(dir, "file"), nil, 0o600)
-	if _, err := openSessionStorage(settings{dataDir: filepath.Join(dir, "file")}, plain, nil, quiet); err == nil {
+	if _, err := openSessionStorage(settings{dataDir: filepath.Join(dir, "file")}, plain, nil, nil, quiet); err == nil {
 		t.Fatal("data directory on a file opened")
 	}
 	if _, err := loadSettings(env(map[string]string{"WICKET_CONFIG": "/c.json", "WICKET_COOKIE_KEYS": cookieKey,

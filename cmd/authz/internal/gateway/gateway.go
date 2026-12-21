@@ -557,7 +557,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	}
 	// Sessions are kept in the log of session_file (or memory), or, with
 	// data_dir or a tenancy section, per tenant in a storage.MVCC.
-	stored, err := openSessionStorage(st, cfg, now, log)
+	stored, err := openSessionStorage(st, cfg, getenv, now, log)
 	if err != nil {
 		return err
 	}

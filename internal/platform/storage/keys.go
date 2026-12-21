@@ -32,6 +32,9 @@ const (
 	SpaceSessions Space = 0x20
 	// SpaceDirectory holds the authn user and group directory.
 	SpaceDirectory Space = 0x21
+	// SpaceConfig holds each tenant's own authn configuration objects:
+	// its identity providers and apps (internal/authn/tenantconfig).
+	SpaceConfig Space = 0x22
 
 	// SpaceApprovals holds agents' tool-call approvals.
 	SpaceApprovals Space = 0x30
@@ -50,6 +53,7 @@ var spaceNames = map[Space]string{
 	SpaceSchemas:       "schemas",
 	SpaceSessions:      "sessions",
 	SpaceDirectory:     "directory",
+	SpaceConfig:        "config",
 	SpaceApprovals:     "approvals",
 	SpacePins:          "pins",
 	SpaceAudit:         "audit",

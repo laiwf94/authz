@@ -10,6 +10,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/server"
 	"github.com/laiwf94/authz/internal/authn/session"
+	"github.com/laiwf94/authz/internal/authn/tenantconfig"
 	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
@@ -28,6 +29,9 @@ type sessionStorage struct {
 	tenancy *server.Tenancy
 	// tenants is the registry; nil without data_dir and tenancy.
 	tenants *tenant.Store
+	// objects are the tenants' own providers and apps, in the same
+	// MVCC; nil when tenants is.
+	objects *tenantconfig.Store
 	// def is the scope of sessions in tenants.
 	def tenant.Scope
 	// closeStore closes the MVCC; nil without one.
@@ -45,9 +49,11 @@ func (ss *sessionStorage) close() error {
 }
 
 // openSessionStorage opens where st and cfg say the sessions are kept,
-// registers the tenants of cfg's tenancy section, and builds the server's
-// Tenancy from it.
-func openSessionStorage(st settings, cfg *config.Config, now func() time.Time, log *slog.Logger) (*sessionStorage, error) {
+// registers the tenants of cfg's tenancy section with the providers and
+// apps they seed, and builds the server's Tenancy from it. getenv
+// resolves the client_secret_env of the providers tenants keep in the
+// store when they are checked; nil treats every variable as empty.
+func openSessionStorage(st settings, cfg *config.Config, getenv func(string) string, now func() time.Time, log *slog.Logger) (*sessionStorage, error) {
 	timeouts := session.Options{IdleTimeout: time.Duration(cfg.Session.IdleTimeout),
 		AbsoluteTimeout: time.Duration(cfg.Session.AbsoluteTimeout), Now: now}
 	ten := &cfg.Tenancy
@@ -82,7 +88,7 @@ func openSessionStorage(st settings, cfg *config.Config, now func() time.Time, l
 		ms := memstore.New()
 		m, closeStore = ms, ms.Close
 	}
-	ss, err := openTenancy(m, ten, cfg.PublicURL, timeouts)
+	ss, err := openTenancy(m, cfg, getenv, timeouts)
 	if err != nil {
 		return nil, errors.Join(err, closeStore())
 	}
@@ -90,17 +96,23 @@ func openSessionStorage(st settings, cfg *config.Config, now func() time.Time, l
 	return ss, nil
 }
 
-// openTenancy registers ten's tenants in m and opens the default tenant's
+// openTenancy registers the tenants of cfg's tenancy section in m, with
+// the providers and apps each one seeds, and opens the default tenant's
 // sessions in it.
-func openTenancy(m storage.MVCC, ten *config.Tenancy, publicURL string, timeouts session.Options) (*sessionStorage, error) {
-	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions}})
+func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string, timeouts session.Options) (*sessionStorage, error) {
+	ten, publicURL := &cfg.Tenancy, cfg.PublicURL
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig}})
 	if err != nil {
 		return nil, err
 	}
-	if err := seedTenants(ts, ten); err != nil {
+	objs, err := tenantconfig.New(ts, getenv)
+	if err != nil {
 		return nil, err
 	}
-	ss := &sessionStorage{tenants: ts, def: tenant.In(ten.Default())}
+	if err := seedTenants(ts, objs, cfg); err != nil {
+		return nil, err
+	}
+	ss := &sessionStorage{tenants: ts, objects: objs, def: tenant.In(ten.Default())}
 	o := timeouts
 	o.Storage, o.Scope = ts, ss.def
 	if ss.sessions, err = session.Open(o); err != nil {
@@ -125,22 +137,24 @@ func openTenancy(m storage.MVCC, ten *config.Tenancy, publicURL string, timeouts
 }
 
 // seedTenants registers the default tenant and the tenants and
-// organizations ten lists: each one missing is created, and each listed
-// one gets the file's display name and disabled flag. Scopes the registry
-// holds that ten does not list are left as they are.
-func seedTenants(ts *tenant.Store, ten *config.Tenancy) error {
-	if _, err := ts.EnsureTenant(ten.Default()); err != nil {
+// organizations cfg's tenancy section lists: each one missing is created,
+// and each listed one gets the file's display name and disabled flag.
+// Scopes the registry holds that the file does not list are left as they
+// are. The providers and apps a tenant lists are stored as its own
+// (tenantconfig.Store.Seed), checked against cfg.
+func seedTenants(ts *tenant.Store, objs *tenantconfig.Store, cfg *config.Config) error {
+	if _, err := ts.EnsureTenant(cfg.Tenancy.Default()); err != nil {
 		return fmt.Errorf("default tenant: %w", err)
 	}
-	for _, t := range ten.Tenants {
-		if err := seedTenant(ts, t); err != nil {
+	for _, t := range cfg.Tenancy.Tenants {
+		if err := seedTenant(ts, objs, cfg, t); err != nil {
 			return fmt.Errorf("tenant %s: %w", t.ID, err)
 		}
 	}
 	return nil
 }
 
-func seedTenant(ts *tenant.Store, t config.TenantSeed) error {
+func seedTenant(ts *tenant.Store, objs *tenantconfig.Store, cfg *config.Config, t config.TenantSeed) error {
 	cur, err := ts.Tenant(t.ID)
 	switch {
 	case errors.Is(err, tenant.ErrNotFound):
@@ -153,6 +167,13 @@ func seedTenant(ts *tenant.Store, t config.TenantSeed) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Objects are stored while the tenant is enabled; it is disabled
+	// last.
+	if len(t.Providers) > 0 || len(t.Apps) > 0 {
+		if _, err := objs.Seed(cfg, t.ID, tenantconfig.Objects{Providers: t.Providers, Apps: t.Apps}); err != nil {
+			return err
+		}
 	}
 	// Organizations are created while the tenant is enabled; it is
 	// disabled last.

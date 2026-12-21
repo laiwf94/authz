@@ -3757,6 +3757,65 @@ restarts and through the gateway's listeners; `TestTenancyProblems`
 `TestTenancyAdminRefusals` and `TestTenancyAdminExplain`
 (internal/authn/server) cover the admin API in each scope.
 
+### Tenants' own configuration objects
+
+A tenant's identity providers and apps (with the access rules they hold)
+can live in the platform store instead of the file (#91), in
+`storage.SpaceConfig` (0x22) under the tenant's scope, kept by
+internal/authn/tenantconfig:
+
+```
+SpaceConfig <tenant> "" "provider" <id>  -> config.Provider as JSON, as written
+SpaceConfig <tenant> "" "app" <id>       -> config.App as JSON, as written
+SpaceConfig <tenant> "" "seq"            -> writes committed, decimal
+```
+
+- **Composition.** A tenant with providers of its own is served with them
+  in place of the file's providers, and one with apps of its own with
+  them in place of the file's apps; the file fills in the other list and
+  everything else (public URL, timeouts, keys). Its organizations are
+  served with the tenant's objects. `config.Config.Scoped` composes the
+  two and checks the result with every rule a file is checked with, by
+  encoding the composed configuration and running `config.Check` on it, so
+  there is one set of rules. `Store.Config` gives a scope's configuration:
+  the file itself, the same pointer, when the tenant has nothing of its
+  own, so the default tenant and tenants without objects cost nothing.
+- **Writes.** `PutProvider`, `PutApp`, `DeleteProvider` and `DeleteApp`
+  check the tenant's objects after the change, composed with the file, and
+  refuse with `ErrInvalid` wrapping the `config.Problems`: a provider an
+  app of the tenant accepts cannot be deleted, and an app cannot take a
+  host another of the tenant's apps holds. Removing a tenant's last app
+  (or provider) serves it with the file's again, which must compose too.
+  Every write reads and moves the tenant's `seq` row, so writes to one
+  tenant commit one after another, each checked against what the one
+  before left: a provider removed while an app switches to it cannot both
+  commit (`TestConcurrentWrites`). Objects are stored as written and
+  normalized when composed; client secrets are never stored, only
+  `client_secret_env` or `client_secret_file`.
+- **Seeding.** `providers` and `apps` in a `tenancy.tenants` entry are
+  stored for that tenant when the gateway starts (`Store.Seed`): each
+  listed object replaces the stored one with its ID, objects the file does
+  not list are kept, and a start with the same file writes nothing. The
+  seed is one commit, checked as every write is, before a disabled
+  tenant is disabled; a seed that does not compose with what the store
+  holds stops the gateway from starting, naming the tenant and the
+  problem. `authz gateway check` checks each tenant's seeded objects
+  composed with the file once the rest of the file has no errors, a
+  problem in a seeded object at that object
+  (`$.tenancy.tenants[0].apps[0].hosts[1]`) and an error they cause in
+  the file's settings at that setting, naming the tenant.
+- **File changes.** A change to the file can leave stored objects that no
+  longer compose (a file app naming a provider the tenant's own providers
+  lack); `Store.Config` then answers `ErrInvalid` for that tenant only.
+
+`TestObjects`, `TestObjectsRefused`, `TestConfigAfterFileChange`,
+`TestSeed` (on a disk store across a restart), `TestConcurrentWrites`,
+`TestIsolation` and `TestCorruptRows` (internal/authn/tenantconfig),
+`TestScoped` and `TestTenantObjectProblems` (internal/authn/config) and
+`TestTenantObjectsSeeded` (cmd/authz/internal/gateway) cover this.
+Serving each tenant's requests with its own configuration, and an admin
+API for the objects, are the next tasks.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit

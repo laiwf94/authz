@@ -51,6 +51,14 @@ type TenantSeed struct {
 	DisplayName   string    `json:"display_name"`
 	Disabled      bool      `json:"disabled"`
 	Organizations []OrgSeed `json:"organizations"`
+	// Providers and Apps seed the tenant's own configuration objects
+	// (internal/authn/tenantconfig): each one listed is stored when the
+	// gateway starts, replacing the stored object with its ID, and stored
+	// objects the file does not list are kept. A tenant with providers of
+	// its own is served with them in place of the file's providers, and
+	// one with apps of its own with them in place of the file's apps.
+	Providers []Provider `json:"providers"`
+	Apps      []App      `json:"apps"`
 }
 
 // OrgSeed is an organization of a TenantSeed.

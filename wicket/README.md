@@ -266,6 +266,15 @@ and SLO beside it, and that metadata URL is what to register for acme at
 the identity provider. A configured `entity_id` applies at `public_url`
 only. A response or logout message for one tenant is refused at another.
 
+A tenant can keep identity providers and apps of its own in the gateway's
+store (`data_dir`). The file seeds them: `providers` and `apps` in a
+`tenancy.tenants` entry, written as the top-level ones, are stored for
+that tenant when the gateway starts, replacing stored objects with the
+same ID and keeping the rest. `authz gateway check` checks them composed
+with the file; the gateway refuses to start when they do not compose with
+what the store already holds. Serving each tenant with its own objects
+comes next (#91).
+
 Errors are `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 Browser-facing failures render a page with the request ID instead; the
 details go only to the audit log.

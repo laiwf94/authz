@@ -492,6 +492,7 @@ func Check(b []byte, getenv func(string) string) *Result {
 		getenv = func(string) string { return "" }
 	}
 	cfg.validate(getenv, r)
+	cfg.validateTenantObjects(getenv, r)
 	r.Config = &cfg
 	r.Sort()
 	return r
