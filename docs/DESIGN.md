@@ -575,6 +575,20 @@ offset** of the resulting log, truncates a copy there and recovers it. The
 recovered state must equal the state after some prefix of the acknowledged
 writes.
 
+`TestCrashAtEveryByteAcrossGroupCommits` does the same while the log is
+busy: 4 writers make 64 relationship writes on a disk whose fsync takes a
+millisecond, so they share group commits, while checkpoints run on demand
+and when the log passes 4 KiB. Every write, open and switch of the log's
+files is traced, and the store is crashed at every byte of the trace:
+the directory holds exactly the bytes written before the cut, in the files
+that held them, under the names they had then. That cuts through the
+middle of group writes, through a checkpoint's new file, and between its
+last byte and the rename. Each of the 20,000 to 25,000 crashes must open
+with a head at least the newest write acknowledged before the cut, and
+with exactly the relationships the writes up to that head leave. Renaming
+a checkpoint's file before copying the last writes behind it fails the
+test.
+
 ### Delete by filter
 
 `POST /v1/relationships/delete` removes every relationship matching a
