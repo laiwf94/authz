@@ -213,8 +213,12 @@ type SenderConfig struct {
 	// "delivered", "retried" (one failed try that will be tried again) or
 	// "dead_lettered".
 	OnResult func(subscription, result string)
-	Log      *slog.Logger
-	Clock    clock.Clock
+	// OnTry, when set, is told each POST's round trip: the subscription,
+	// the receiver's status (0 when there was no answer) and how long the
+	// try took, from sending the request to reading the reply.
+	OnTry func(subscription string, status int, took time.Duration)
+	Log   *slog.Logger
+	Clock clock.Clock
 	// transport replaces the guarded transport, for tests of the worker.
 	transport http.RoundTripper
 }
@@ -278,6 +282,9 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 	}
 	if cfg.OnResult == nil {
 		cfg.OnResult = func(string, string) {}
+	}
+	if cfg.OnTry == nil {
+		cfg.OnTry = func(string, int, time.Duration) {}
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -464,10 +471,12 @@ func (s *Sender) deliver(ctx context.Context, sub Subscription, secrets [][]byte
 		return false
 	}
 	for attempt := 1; ; attempt++ {
+		start := s.cfg.Clock.Now()
 		status, wait, err := s.try(ctx, sub.Endpoint, secrets, d.Event.ID, ev)
 		if ctx.Err() != nil {
 			return false
 		}
+		s.cfg.OnTry(id, status, s.cfg.Clock.Since(start))
 		if err == nil {
 			if err := b.Ack(ctx, id, d.Seq); err != nil {
 				log.Error("webhook delivered but not acknowledged; it will be delivered again", "seq", d.Seq, "error", err.Error())

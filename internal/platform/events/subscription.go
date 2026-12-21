@@ -30,6 +30,9 @@ const (
 	MaxMaxPending = 1_000_000
 	// MaxEndpointLen is the longest endpoint URL.
 	MaxEndpointLen = 2048
+	// MaxMaxLagSeconds is the largest delivery lag bound a subscription
+	// can set: a week.
+	MaxMaxLagSeconds = 7 * 24 * 3600
 )
 
 // Subscription selects events and names where they are delivered. An event
@@ -63,6 +66,10 @@ type Subscription struct {
 	// are waiting is not queued and is counted as dropped. 0 means
 	// DefaultMaxPending.
 	MaxPending int `json:"max_pending,omitempty"`
+	// MaxLagSeconds is how old, in seconds, the oldest event waiting for
+	// delivery may be before a Monitor reports the subscription as lagging.
+	// 0 means the Monitor's own bound.
+	MaxLagSeconds int `json:"max_lag_seconds,omitempty"`
 }
 
 // FilterVars are the variables a filter can use, with their CEL types:
@@ -151,6 +158,9 @@ func (s *Subscription) Validate() error {
 	}
 	if s.MaxPending < 0 || s.MaxPending > MaxMaxPending {
 		return fmt.Errorf("%w: subscription %s: max_pending must be from 1 to %d (0 for %d)", ErrInvalid, s.ID, MaxMaxPending, DefaultMaxPending)
+	}
+	if s.MaxLagSeconds < 0 || s.MaxLagSeconds > MaxMaxLagSeconds {
+		return fmt.Errorf("%w: subscription %s: max_lag_seconds must be from 1 to %d (0 for the monitor's bound)", ErrInvalid, s.ID, MaxMaxLagSeconds)
 	}
 	return nil
 }

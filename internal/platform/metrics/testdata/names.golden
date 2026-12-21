@@ -1,6 +1,17 @@
 # Every metric family the platform registers: name, type and label names
 # (le and overflow aside), then every stage of authz_stage_duration_seconds.
 # go test ./internal/platform/metrics -run TestMetricNames -update rewrites it.
+authz_events_dead_letters gauge subscription
+authz_events_deliveries_total counter result subscription
+authz_events_delivery_duration_seconds histogram
+authz_events_dropped gauge subscription
+authz_events_lag_bound_seconds gauge subscription
+authz_events_lag_exceeded gauge subscription
+authz_events_lag_seconds gauge subscription
+authz_events_monitor_failures_total counter
+authz_events_pending gauge subscription
+authz_events_queued gauge subscription
+authz_events_subscriptions gauge
 authz_metrics_overflow_total counter metric
 authz_stage_duration_seconds histogram outcome stage
 authz_telemetry_export_retries_total counter signal

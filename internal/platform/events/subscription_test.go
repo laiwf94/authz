@@ -16,7 +16,7 @@ func TestSubscriptionValidate(t *testing.T) {
 	good := Subscription{
 		ID: "search-index", Tracks: []string{TrackAuthz, TrackAgents}, Tenants: []string{"acme", "beta/sales"},
 		Types: []string{"relationship.written", "approval.*", "a.b.*"}, Filter: `subject.startsWith("doc:")`,
-		Endpoint: "https://hooks.example.com:8443/in?x=1", MaxPending: 50,
+		Endpoint: "https://hooks.example.com:8443/in?x=1", MaxPending: 50, MaxLagSeconds: MaxMaxLagSeconds,
 	}
 	if _, err := Compile(good); err != nil {
 		t.Fatal(err)
@@ -52,6 +52,8 @@ func TestSubscriptionValidate(t *testing.T) {
 		"long endpoint":     func(s *Subscription) { s.Endpoint = "https://h.example.com/" + strings.Repeat("a", MaxEndpointLen) },
 		"negative pending":  func(s *Subscription) { s.MaxPending = -1 },
 		"huge pending":      func(s *Subscription) { s.MaxPending = MaxMaxPending + 1 },
+		"negative lag":      func(s *Subscription) { s.MaxLagSeconds = -1 },
+		"huge lag":          func(s *Subscription) { s.MaxLagSeconds = MaxMaxLagSeconds + 1 },
 	}
 	for name, change := range cases {
 		s := good

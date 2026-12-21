@@ -182,3 +182,39 @@ groups:
         annotations:
           summary: Series of {{ $labels.metric }} fold into its overflow series.
           description: The family reached its series cap; new label sets are counted together under overflow="true".
+      - alert: AuthzEventsDeliveryLagging
+        expr: |
+          max by (subscription) (authz_events_lag_exceeded) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Event subscription {{ $labels.subscription }} is behind its lag bound.
+          description: The oldest event waiting for this subscription is older than its max_lag_seconds (or the monitor's bound); the receiver is down, refusing deliveries or slower than the events arrive. authz_events_deliveries_total shows retries.
+      - alert: AuthzEventsDropped
+        expr: |
+          max by (subscription) (delta(authz_events_dropped[15m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Events for subscription {{ $labels.subscription }} are dropped because its queue is full.
+          description: The subscription's receiver misses these events for good. Deliver the backlog, or raise max_pending.
+      - alert: AuthzEventsDeadLettered
+        expr: |
+          sum by (subscription) (increase(authz_events_deliveries_total{result="dead_lettered"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Events for subscription {{ $labels.subscription }} became dead letters.
+          description: The receiver refused them for good or they ran out of tries; the subscription's dead letters keep them for replay or discard.
+      - alert: AuthzEventsMonitorFailing
+        expr: |
+          sum(increase(authz_events_monitor_failures_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The event monitor cannot read the subscriptions' queues.
+          description: The lag, pending and dead-letter figures are withdrawn while the store cannot be read; the logs say why.

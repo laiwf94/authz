@@ -52,6 +52,15 @@
 // Bus.DeadLetters lists them, Bus.Replay queues them again and Bus.Discard
 // removes them.
 //
+// # Metrics and lag
+//
+// A Monitor counts the Sender's results and tries, and reads every queue
+// at one revision (Bus.Backlogs) to report its pending, queued, dropped
+// and dead-lettered counts and its lag: the age of the oldest event still
+// waiting. A subscription whose lag passes its MaxLagSeconds, or the
+// Monitor's bound, is logged, handed to OnLag and reported as
+// authz_events_lag_exceeded until it catches up (see monitor.go).
+//
 // # Producer cursors
 //
 // A producer that follows a feed of its own (the relationship change

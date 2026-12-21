@@ -3932,7 +3932,7 @@ A queue holds at most `max_pending` events (10,000 unless set, at most
 1,000,000). An event that matches a full queue is not queued for that
 subscription and its dropped count goes up, so a stalled receiver cannot
 grow the store without bound or hold up the producers; the count is what
-the lag alerts of this week watch. Deleting a subscription removes its
+the `AuthzEventsDropped` alert watches (see "Delivery metrics and lag"). Deleting a subscription removes its
 `s`, `n` and `a` records in one commit, so it stops matching at once, then
 its queue in commits of 1,000 keys conditioned on the subscription still
 being absent; `Open` and `Create` of the same ID finish a removal that a
@@ -4017,6 +4017,73 @@ next sender; workers following disable, endpoint change and delete;
 delivery waiting for a missing or short secret; and two senders on two
 buses over one store, where every event arrives in order and a repeat is
 only ever one already delivered.
+
+### Delivery metrics and lag
+
+`events.Monitor` (`monitor.go`) reports what the stream is doing on the
+metrics registry. The sender's side is counted as it happens: the sender's
+`OnResult` and `OnTry` hooks feed `authz_events_deliveries_total
+{subscription, result}` (delivered, retried, dead_lettered; capped at
+three series per possible subscription) and
+`authz_events_delivery_duration_seconds`, the round trip of every try.
+These count from the process start, as every counter does.
+
+The queues are read from the store. Every 15 s `Monitor.Run` calls
+`Bus.Backlogs`, which reads every subscription's counters, its dead-letter
+count and the head entry of its queue at one revision, and keeps the
+result; a scrape reports it as gauges per subscription:
+`authz_events_pending`, `authz_events_queued` (ever queued),
+`authz_events_dropped`, `authz_events_dead_letters`,
+`authz_events_lag_seconds`, `authz_events_lag_bound_seconds` and
+`authz_events_lag_exceeded`, with `authz_events_subscriptions`. Because
+these come from the store, they hold across restarts and whichever node
+delivers, and a monitor on any node shows the same queue. A deleted
+subscription's series go with it.
+
+Lag is the age of the oldest event still waiting: the scrape time minus
+that event's `Time` (for a relationship change, the time of the commit
+that made it), 0 for an empty queue, and never negative when a producer's
+clock runs ahead. Event age measures what a receiver cares about, how
+stale its view is, and it keeps growing while the head of the queue is
+retried or the sender is down. A count of pending events stays flat when
+nothing new happens. The age is taken at the scrape from the oldest
+event's time, so it grows between reads. It can overstate the lag by at
+most one interval after a delivery the monitor has not read yet.
+
+A subscription lags when its lag is over its bound: its
+`max_lag_seconds` (1 s to a week), or the monitor's `MaxLag` (5 min by
+default). A disabled subscription is held back on purpose and never
+lags. Each read compares every subscription with the one before. One that
+starts or stops lagging is logged (a warning, then an info line when it
+catches up) and handed to `OnLag`, once per change. `authz_events_lag_exceeded`
+follows the same reads, so the log, the callback and the alert agree. A
+read that fails, such as a store error or a corrupt record, withdraws the
+queue gauges until a read works, so a dashboard shows a gap instead of
+stale figures. It also counts `authz_events_monitor_failures_total` and
+does not count as a change of lag.
+
+`deploy/monitoring/alerts.yml` has four rules in the platform group:
+
+| Alert | When |
+| --- | --- |
+| `AuthzEventsDeliveryLagging` | a subscription is over its bound for 5 minutes |
+| `AuthzEventsDropped` | a subscription's dropped count rose in 15 minutes, because its queue was full |
+| `AuthzEventsDeadLettered` | an event became a dead letter in 15 minutes |
+| `AuthzEventsMonitorFailing` | the monitor could not read the queues for 10 minutes |
+
+Tests drive the monitor on a fake clock: bounds of the monitor's own and
+a subscription's own, a disabled subscription and one with nothing queued;
+lag growing between reads; a change reported once each way; lag measured
+from the new head once part of a queue is acknowledged; and a subscription
+deleted while lagging and then created again. A store whose reads fail
+withdraws the figures and then recovers without a second report, and
+damaged head entries and counters return `ErrCorrupt`. One test wires a
+sender to three real receivers (one that accepts, one that answers 503
+twice per event, and one that refuses every second event with 400) and
+checks every counter and the try count against what the receivers saw,
+on a `memstore` and a `diskstore`. It then checks that a new monitor over
+the reopened store reports the same queues and lag, with its own counters
+at zero.
 
 ### Relationship changes as events
 

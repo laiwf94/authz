@@ -23,7 +23,8 @@ const namesGolden = "testdata/names.golden"
 // registerPlatform adds to registerTracks' families the ones internal/platform
 // registers: the stage timings of every stage in stages, the OTLP exporter's
 // counters (internal/platform/telemetry, which imports this package, so its
-// families are listed here and TestMetricNames holds them to its source) and
+// families are listed here and TestMetricNames holds them to its source),
+// the event stream's (internal/platform/events, likewise) and
 // the overflow counter, by overflowing a family.
 func registerPlatform(r *Registry, stages []string) {
 	for _, s := range stages {
@@ -36,6 +37,17 @@ func registerPlatform(r *Registry, stages []string) {
 	r.Counter("authz_telemetry_exports_total", Labels("signal", "traces", "result", "ok"), "OTLP export requests.")
 	r.Counter("authz_telemetry_export_retries_total", Labels("signal", "traces"), "OTLP export retries.")
 	r.Gauge("authz_telemetry_spans_queued", "Spans waiting to be exported.", func() float64 { return 0 })
+	// internal/platform/events, which imports this package: the event
+	// stream's delivery counters and its queues as an events.Monitor reads
+	// them.
+	r.Counter("authz_events_deliveries_total", Labels("subscription", "siem", "result", "delivered"), "Webhook deliveries by subscription and result.")
+	r.Histogram("authz_events_delivery_duration_seconds", "", "Time each webhook delivery try took.").Observe(0)
+	r.Counter("authz_events_monitor_failures_total", "", "Times the event monitor could not read the queues.")
+	r.Gauge("authz_events_subscriptions", "Event subscriptions in the store.", func() float64 { return 1 })
+	for _, n := range []string{"authz_events_pending", "authz_events_queued", "authz_events_dropped", "authz_events_dead_letters",
+		"authz_events_lag_seconds", "authz_events_lag_bound_seconds", "authz_events_lag_exceeded"} {
+		r.GaugeSeries(n, Labels("subscription", "siem"), "Per subscription.")
+	}
 	r.LimitFamily("toolgate_rate_limited_total", 1)
 	r.Counter("toolgate_rate_limited_total", `scope="overflowed"`, "Requests refused by a rate limit.")
 }
