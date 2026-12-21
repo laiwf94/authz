@@ -4020,6 +4020,86 @@ under `Run`. `PublishAt` is tested on a `memstore` and a `diskstore`
 across a restart, and with six producers on six buses racing to publish
 one feed of 300 items.
 
+### Audit batches to a remote sink
+
+`audit.Shipper` (`internal/platform/audit/ship.go`) copies the audit log,
+in order, to a remote append-only sink: a SIEM collector, an archive, or
+the reference sink `cmd/authz-sink`. It reads the log where the sink left
+off, across rotations, and sends one batch at a time: whole records of one
+segment, at most 1,000 records or 1 MiB by default (a longer record goes
+alone), as one header line and then each record as the exact line it is in
+the log, so the sink stores the bytes the chain hashes:
+
+    {"log":"node-1","segment":"audit.jsonl.00000000000000002389","first":2400,"last":2611,
+     "prev":"<hash of record 2399>","head":"<hash of record 2611>","count":212,"bytes":81234}
+    <record 2400>
+    ...
+    <record 2611>
+
+The segment is the name the file holding the records has, or will have once
+it rotates out (`SegmentPath` of its first record), so it does not change
+under the shipper. The shipper keeps its place in the file it last read, so
+a batch costs only its own records, and follows a rotation as the writers
+do: at the end of the active file it checks whether the path still names it,
+reads what was written before the rotation, and moves on. Before a batch is
+sent the shipper checks that its records are consecutive and that the first
+links to the acknowledged head; a log rewritten below what was shipped is
+`ErrShipDiverged`, and records retention removed before they were shipped
+are `ErrShipGap`.
+
+`DecodeBatch` checks a batch against itself (consecutive sequence numbers,
+every record linking to the one before from `prev`, the last hashing to
+`head`, the counts, and segment start records only as the first record of
+their segment), and `SinkStore` checks where it fits: its first record must
+be the one after the last held and `prev` that record's hash. A gap, a
+repeat, a reordering or an edit is refused with 409 and the position held,
+and nothing is written. A stored batch is fsynced before it is
+acknowledged; a torn last line, never acknowledged, is cut off on open.
+The sink keeps a log named L in `DIR/L` under the shipping log's own file
+name, and when a batch of a later segment arrives (it must begin with that
+segment's first record) renames its newest file to the segment name and
+starts another. The segment start records name the segment before by file
+name, so `authz audit verify DIR/L/audit.jsonl` checks a log shipped from
+record 1 across its segments exactly as it checks the original. An empty
+log takes only a batch starting at record 1 unless the sink runs with
+`-allow-start`, for logs whose oldest records retention removed before
+shipping began; the shipper then starts at the oldest record kept.
+
+The position the sink acknowledged, a record count and the last record's
+hash, is kept beside the log as `FILE.shipped.NAME`, replaced atomically
+(temporary file, fsync, rename, directory fsync) after every
+acknowledgement. When it starts, and after any failed batch, the shipper
+asks the sink for its position and compares:
+
+| Sink | What happens |
+| --- | --- |
+| at the acknowledged position, same hash | shipping goes on from it |
+| ahead (it stored a batch whose answer was lost) | if the log's record at the sink's position has the sink's hash, the shipper takes that position; otherwise `ErrShipDiverged` |
+| behind | `ErrSinkBehind`: an append-only sink lost records it acknowledged; nothing is shipped until an operator looks and removes `FILE.shipped.NAME` |
+| same size, other hash | `ErrShipDiverged` |
+
+So a crash of the shipper, the sink or the link at any point sends no
+record twice into the sink's store and misses none. `Run` ships batch after
+batch while there are records, looks again every second when there are
+none, and after a failure waits with jitter from 1 s doubling to a minute.
+
+Requests to the sink are signed with a shared secret of at least 32 bytes:
+`Audit-Timestamp` and `Audit-Signature: v1,<base64 HMAC-SHA256 of
+timestamp.METHOD path\nbody>`, so a signature covers what is asked as well
+as the body, one signature per secret for rotation, refused more than five
+minutes from the sink's clock. `HTTPSink` never follows a redirect, and
+takes the caller's `http.Client` so the node can dial through the egress
+guard. `cmd/authz-sink -dir DIR -secrets FILE` serves a `SinkStore`, with
+TLS if given a certificate.
+
+Tests ship a log of many segments through a real sink and compare it byte
+for byte, check every batch's bounds and segment, verify the sink's copy
+with `VerifyChain`, restart the shipper and the sink between batches, lose
+the answer to every third batch, wipe the sink, point a log at a sink
+holding another log, rewrite the log under an acknowledged position, ship a
+log whose start retention removed, ship while two writers append and rotate
+one file, and refuse every malformed, stale or wrongly signed request.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

@@ -53,6 +53,7 @@ TARGETS=(
   "./internal/platform/audit FuzzVerify 20s"
   "./internal/platform/audit FuzzParseFilter 20s"
   "./internal/platform/audit FuzzParseIndex 20s"
+  "./internal/platform/audit FuzzDecodeBatch 20s"
   "./internal/platform/logging FuzzParseTraceparent 20s"
   "./internal/platform/logging FuzzScan 20s"
   "./internal/platform/trace FuzzTracestate 20s"
