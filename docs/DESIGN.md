@@ -1000,6 +1000,20 @@ their node limits, revisions and tokens.
   key is recognised, so failed authentications and `/healthz` cost nothing;
   a request over it gets 429 `resource_exhausted` with `Retry-After`, counted
   in `grantd_rate_limited_total`. It is off by default.
+- Write backpressure: `GRANTD_MAX_PENDING_WRITES` (default 1024; -1 for no
+  limit) bounds the writes the API lets wait for the store at once:
+  relationship writes, filter deletes and schema writes, not dry runs or
+  reads. A write takes its place after its body is decoded and checked and
+  holds it until its answer is ready, the group's fsync and the audit
+  record included, failed writes too. Admission is one atomic add, so a
+  write that finds the queue full is refused at once with 429
+  `resource_exhausted` and `Retry-After`, without touching the store, and
+  counted in `grantd_write_rejected_total`. All pending writes share the
+  store's group commit, so the queue drains in about the time one write
+  takes: `Retry-After` is a moving average (weight 1/8) of recent write
+  durations, rounded up to whole seconds and kept between 1 and 30. A slow
+  disk thus turns into quick refusals clients can back off from, instead of
+  an unbounded pile of requests, goroutines and bodies waiting on the log.
 
 ## Beyond one node
 
@@ -2509,7 +2523,7 @@ puts the three together for `authz check -config`.
 - *serve* holds the `GRANTD_*` settings by their `AUTHZ_SERVE_*` names:
   `addr`, `data_dir`, `storage`, `api_keys` and `token_key` (secrets), `cache_size`,
   `retention`, `log_level`, `audit_log`, `key_rate` (a number, so the
-  platform reads `float64` members), `key_burst`, and the `GRANTD_TLS_*`
+  platform reads `float64` members), `key_burst`, `max_pending_writes`, and the `GRANTD_TLS_*`
   and `GRANTD_DRAIN_*` settings as `tls_cert`, `tls_key`, `tls_client_ca`,
   `drain_delay` and `drain_timeout`. Its checks are the ones
   `authz check -serve` applies to the environment.

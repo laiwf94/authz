@@ -31,6 +31,10 @@
 //	                   default) sets no limit. Requests over it get 429 and Retry-After
 //	GRANTD_KEY_BURST   requests an API key may make at once above the rate
 //	                   (default: the rate rounded up, at least 1)
+//	GRANTD_MAX_PENDING_WRITES  writes (relationship writes, filter deletes,
+//	                   schema writes) that may wait for the store at once
+//	                   (default 1024; -1 sets no limit). A write over it gets
+//	                   429 resource_exhausted and Retry-After at once
 //	GRANTD_TLS_CERT    PEM certificate chain; with GRANTD_TLS_KEY the API serves TLS 1.2+
 //	GRANTD_TLS_KEY     and picks up renewed files without a restart
 //	GRANTD_TLS_CLIENT_CA PEM CAs; when set, clients must present a certificate one signed
@@ -117,6 +121,10 @@ Without a file, configuration comes from the environment, as grantd's did:
                      sets no limit. Requests over it get 429 and Retry-After
   GRANTD_KEY_BURST   requests an API key may make at once above the rate
                      (default: the rate rounded up, at least 1)
+  GRANTD_MAX_PENDING_WRITES  writes (relationship writes, filter deletes, schema
+                     writes) that may wait for the store at once (default 1024;
+                     -1 sets no limit). A write over it gets 429 resource_exhausted
+                     and Retry-After at once
   GRANTD_TLS_CERT    PEM certificate chain; with GRANTD_TLS_KEY the API serves TLS 1.2+
   GRANTD_TLS_KEY     and picks up renewed files without a restart
   GRANTD_TLS_CLIENT_CA  PEM CAs; when set, clients must present a certificate one signed
@@ -211,11 +219,13 @@ type config struct {
 	auditChk    bool           // GRANTD_AUDIT_CHECKS
 	auditRot    audit.Rotation // GRANTD_AUDIT_ROTATE_BYTES and _AGE
 	keyLimit    ratelimit.Limit
+	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
 	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
-	c := config{addr: ":8080", storage: StorageLog, cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy}
+	c := config{addr: ":8080", storage: StorageLog, cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy,
+		maxPending: api.DefaultMaxPendingWrites}
 	if v := getenv("GRANTD_ADDR"); v != "" {
 		c.addr = v
 	}
@@ -313,6 +323,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return c, errors.New("GRANTD_KEY_BURST needs GRANTD_KEY_RATE")
 		}
 		c.keyLimit.Burst = n
+	}
+	if v := getenv("GRANTD_MAX_PENDING_WRITES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || (n < 1 && n != -1) {
+			return c, errors.New("GRANTD_MAX_PENDING_WRITES must be a positive integer, or -1 for no limit")
+		}
+		c.maxPending = n
 	}
 	if c.http, err = httpserver.FromEnv(getenv, "GRANTD_"); err != nil {
 		return c, err
@@ -570,7 +587,8 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// (h.Metrics is the process's registry): alone, authz serve exposes
 	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
-		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit})
+		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit,
+		MaxPendingWrites: cfg.maxPending})
 	if err != nil {
 		return err
 	}

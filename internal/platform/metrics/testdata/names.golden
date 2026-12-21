@@ -20,6 +20,7 @@ grantd_head_revision gauge
 grantd_http_request_duration_seconds histogram route
 grantd_http_requests_total counter code route
 grantd_rate_limited_total counter
+grantd_write_rejected_total counter
 mcpfake_http_request_duration_seconds histogram route server
 mcpfake_http_requests_total counter code route server
 toolgate_admin_refusals_total counter route

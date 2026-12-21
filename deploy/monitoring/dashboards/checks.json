@@ -323,7 +323,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "Rate limited",
-      "description": "Requests refused by the per-key rate limit.",
+      "description": "Requests refused by the per-key rate limit, and writes refused because the write queue was full.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -345,6 +345,11 @@
           "refId": "A",
           "expr": "sum(rate(grantd_rate_limited_total[$__rate_interval]))",
           "legendFormat": "refused"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(grantd_write_rejected_total[$__rate_interval]))",
+          "legendFormat": "write queue full"
         }
       ]
     },

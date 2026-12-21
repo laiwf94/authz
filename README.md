@@ -714,8 +714,9 @@ Every read takes an optional `consistency`:
 
 Errors look like `{"error":{"code":"invalid_argument","message":"...","request_id":"..."}}`
 with stable codes: `invalid_argument` 400, `unauthenticated` 401, `already_exists` 409,
-`snapshot_expired` 410, `failed_precondition` 412, `resource_exhausted` 422,
-`no_schema` 424, `unavailable` 503, `deadline_exceeded` 504.
+`snapshot_expired` 410, `failed_precondition` 412, `resource_exhausted` 422 (429 with
+`Retry-After` when an API key's rate limit or the write queue, `GRANTD_MAX_PENDING_WRITES`,
+is full), `no_schema` 424, `unavailable` 503, `deadline_exceeded` 504.
 
 ## Correctness
 

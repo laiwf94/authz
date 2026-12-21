@@ -82,6 +82,13 @@ type Config struct {
 	KeyLimit ratelimit.Limit
 	// Now is the limiter's clock; nil means time.Now.
 	Now func() time.Time
+	// MaxPendingWrites is how many writes (relationship writes, filter
+	// deletes and schema writes) may wait for the store at once. A write
+	// that arrives with this many pending is refused at once with 429
+	// resource_exhausted and a Retry-After of about the time a write takes
+	// now, before it reaches the store. 0 means DefaultMaxPendingWrites
+	// and a negative value no limit.
+	MaxPendingWrites int
 }
 
 // Server is the HTTP API.
@@ -92,6 +99,7 @@ type Server struct {
 	keys    atomic.Pointer[keySet]
 	keyLim  *ratelimit.Limiter
 	limit   ratelimit.Limit
+	writes  *writeQueue
 	audit   *audit.Log
 	checks  bool // record check decisions in audit
 	log     *slog.Logger
@@ -121,6 +129,10 @@ func New(cfg Config) (*Server, error) {
 	if err := s.SetAPIKeys(cfg.APIKeys); err != nil {
 		return nil, err
 	}
+	if cfg.MaxPendingWrites == 0 {
+		cfg.MaxPendingWrites = DefaultMaxPendingWrites
+	}
+	s.writes = newWriteQueue(cfg.MaxPendingWrites)
 	if !cfg.KeyLimit.Unlimited() {
 		// Keys are limited by fingerprint, so a key kept across SetAPIKeys
 		// keeps its bucket. The table holds more than the keys configured
@@ -411,7 +423,10 @@ func badRequest(format string, args ...any) error {
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	var mbe *http.MaxBytesError
+	var full *errWriteQueueFull
 	switch {
+	case errors.As(err, &full):
+		writeQueueFull(w, r, full)
 	case errors.As(err, &ae):
 		writeError(w, r, ae.status, ae.code, ae.msg)
 	case errors.As(err, &mbe):
@@ -542,6 +557,11 @@ func (s *Server) putSchema(w http.ResponseWriter, r *http.Request) error {
 	if dry {
 		return s.dryRunSchema(w, body.Schema, q.Get("limit"))
 	}
+	release, err := s.admitWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 	rev, err := s.st.WriteSchema(body.Schema)
 	if err != nil {
 		return err
@@ -643,6 +663,11 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request) error {
 			updates[i].Caveat = &store.Caveat{Name: u.Caveat.Name, Context: u.Caveat.Context}
 		}
 	}
+	release, err := s.admitWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 	res, err := s.eng.Write(r.Context(), engine.WriteRequest{Updates: updates, Preconditions: body.Preconditions})
 	if err != nil {
 		return err
@@ -677,6 +702,11 @@ func (s *Server) deleteByFilter(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(r, &body); err != nil {
 		return err
 	}
+	release, err := s.admitWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 	res, err := s.eng.DeleteRelationships(r.Context(), engine.DeleteRequest{Filter: body.Filter, Limit: body.Limit,
 		AllowPartial: body.AllowPartial, Preconditions: body.Preconditions})
 	if err != nil {

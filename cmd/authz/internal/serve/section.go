@@ -77,6 +77,9 @@ type Settings struct {
 	KeyRate float64 `json:"key_rate"`
 	// KeyBurst is GRANTD_KEY_BURST; 0 means the rate rounded up, at least 1.
 	KeyBurst int `json:"key_burst"`
+	// MaxPendingWrites is GRANTD_MAX_PENDING_WRITES: writes that may wait
+	// for the store at once; -1 sets no limit.
+	MaxPendingWrites int `json:"max_pending_writes"`
 	// TLSCert and TLSKey are GRANTD_TLS_CERT and GRANTD_TLS_KEY: PEM files
 	// the API serves TLS with. Empty serves plain HTTP.
 	TLSCert string `json:"tls_cert"`
@@ -121,6 +124,7 @@ func defaultSettings(s *Settings) {
 	s.TokenRotateEvery = pcfg.Duration(DefaultTokenPolicy.RotateEvery)
 	s.TokenOverlap = pcfg.Duration(DefaultTokenPolicy.Overlap)
 	s.DrainTimeout = pcfg.Duration(httpserver.DefaultDrainTimeout)
+	s.MaxPendingWrites = api.DefaultMaxPendingWrites
 }
 
 func checkSettings(s *Settings, c *pcfg.Checker) {
@@ -199,6 +203,9 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 	case s.KeyBurst > 0 && !(s.KeyRate > 0):
 		c.Errorf(c.Field("key_burst"), "needs key_rate")
 	}
+	if s.MaxPendingWrites < 1 && s.MaxPendingWrites != -1 {
+		c.Errorf(c.Field("max_pending_writes"), "must be a positive number of writes, or -1 for no limit")
+	}
 	checkHTTP(s, c)
 }
 
@@ -235,7 +242,7 @@ func (s *Settings) tlsFiles() *httpserver.TLSFiles {
 func settingsConfig(s *Settings) (config, error) {
 	c := config{addr: s.Addr, dataDir: s.DataDir, storage: s.Storage, auditLog: s.AuditLog, auditChk: s.AuditChecks, cacheSize: s.CacheSize,
 		retention: store.Revision(s.Retention), apiKeys: splitList(s.APIKeys.Value()),
-		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge)}
+		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), maxPending: s.MaxPendingWrites}
 	if len(c.apiKeys) == 0 {
 		return c, errors.New("$.serve.api_keys holds no key")
 	}
