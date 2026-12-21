@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,7 +44,9 @@ type MetadataRefreshResult struct {
 }
 
 // RefreshMetadata fetches the metadata of every SAML provider of the
-// running configuration whose refresh is due, in parallel. A copy that is
+// running configuration, and of the runtimes of the tenants served with
+// providers of their own, whose refresh is due, in parallel; a provider
+// a tenant shares with the file is fetched once. A copy that is
 // refused (unsigned, badly signed, expired, stale, for another entity) or
 // can't be fetched leaves the last good copy in use; the provider retries
 // sooner. Each outcome is logged and counted in
@@ -57,7 +61,18 @@ func (s *Server) RefreshMetadata(ctx context.Context) MetadataRefreshResult {
 		res MetadataRefreshResult
 		wg  sync.WaitGroup
 	)
-	for _, p := range rt.providers {
+	seen := map[*provider]bool{}
+	all := slices.Collect(maps.Values(rt.providers))
+	s.cachedRuntimes(rt, func(_ string, trt *runtime) {
+		for _, p := range trt.providers {
+			all = append(all, p)
+		}
+	})
+	for _, p := range all {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
 		if p.saml == nil || !p.saml.MetadataRefreshing() || now.Before(p.saml.NextMetadataRefresh()) {
 			continue
 		}

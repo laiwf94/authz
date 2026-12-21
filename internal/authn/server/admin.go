@@ -17,7 +17,7 @@ var sessionIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // handleListSessions: GET /admin/sessions[?subject=...&limit=...&tenant=...]
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	r, here, ok := s.adminScope(w, r, s.rt.Load(), q.Get("tenant"))
+	r, here, ok := s.adminScope(w, r, q.Get("tenant"))
 	if !ok {
 		return
 	}
@@ -50,7 +50,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "session id must be 32 hex characters")
 		return
 	}
-	r, here, ok := s.adminScope(w, r, s.rt.Load(), r.URL.Query().Get("tenant"))
+	r, here, ok := s.adminScope(w, r, r.URL.Query().Get("tenant"))
 	if !ok {
 		return
 	}
@@ -85,7 +85,7 @@ func (s *Server) handleRevokeSubject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "subject is required (at most 512 bytes)")
 		return
 	}
-	r, here, ok := s.adminScope(w, r, s.rt.Load(), req.Tenant)
+	r, here, ok := s.adminScope(w, r, req.Tenant)
 	if !ok {
 		return
 	}

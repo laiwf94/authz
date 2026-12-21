@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -45,6 +46,12 @@ type provider struct {
 	saml              *saml.SP
 	postLogout        string
 	reval             revalidation
+	// cfg, claims and ring are what it was built from, so a tenant's
+	// runtime takes the provider of the runtime it is built over when
+	// they are the same (buildOptions.reuse).
+	cfg    config.Provider
+	claims []string
+	ring   *keys.Ring
 }
 
 type app struct {
@@ -66,6 +73,11 @@ type buildOptions struct {
 	// clientKeys returns the client key ring for an algorithm
 	// (Options.ClientKeys); nil refuses private_key_jwt providers.
 	clientKeys func(alg keys.Alg) (*keys.Ring, error)
+	// reuse is the runtime a tenant's runtime is built over: each of its
+	// providers whose configuration and claims are the same is taken as
+	// it is, with its metadata, discovery and caches, instead of being
+	// built again.
+	reuse *runtime
 }
 
 func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*runtime, error) {
@@ -94,11 +106,19 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 	}
 	for i := range cfg.Providers {
 		pc := &cfg.Providers[i]
+		if p := o.reuse.sameProvider(pc, claims[pc.ID]); p != nil {
+			rt.providers[pc.ID] = p
+			if p.ring != nil && !slices.Contains(rt.clientRings, p.ring) {
+				rt.clientRings = append(rt.clientRings, p.ring)
+			}
+			continue
+		}
 		client, err := providerClient(pc, o)
 		if err != nil {
 			return nil, fmt.Errorf("provider %s: %w", pc.ID, err)
 		}
-		p := &provider{id: pc.ID, kind: pc.Type, display: pc.DisplayName, postLogout: pc.PostLogoutRedirectURL}
+		p := &provider{id: pc.ID, kind: pc.Type, display: pc.DisplayName, postLogout: pc.PostLogoutRedirectURL,
+			cfg: *pc, claims: claims[pc.ID]}
 		switch pc.Type {
 		case config.ProviderOIDC:
 			var ring *keys.Ring
@@ -109,6 +129,7 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 				if !slices.Contains(rt.clientRings, ring) {
 					rt.clientRings = append(rt.clientRings, ring)
 				}
+				p.ring = ring
 			}
 			p.oidc, err = oidc.New(oidc.Config{
 				ID: pc.ID, Issuer: pc.Issuer, IssuerTemplate: pc.IssuerTemplate, Tenants: pc.Tenants, TenantClaim: pc.TenantClaim, ClientID: pc.ClientID, ClientSecret: pc.ClientSecret,
@@ -171,6 +192,19 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 		}
 	}
 	return rt, nil
+}
+
+// sameProvider is rt's provider built from the same configuration as pc
+// with the same claims, or nil. rt may be nil.
+func (rt *runtime) sameProvider(pc *config.Provider, claims []string) *provider {
+	if rt == nil {
+		return nil
+	}
+	p := rt.providers[pc.ID]
+	if p == nil || !slices.Equal(p.claims, claims) || !reflect.DeepEqual(&p.cfg, pc) {
+		return nil
+	}
+	return p
 }
 
 // clientRing is the key ring a private_key_jwt provider signs its client

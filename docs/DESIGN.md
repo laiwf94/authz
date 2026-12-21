@@ -3827,8 +3827,53 @@ SpaceConfig <tenant> "" "seq"            -> writes committed, decimal
 `TestIsolation` and `TestCorruptRows` (internal/authn/tenantconfig),
 `TestScoped` and `TestTenantObjectProblems` (internal/authn/config) and
 `TestTenantObjectsSeeded` (cmd/authz/internal/gateway) cover this.
-Serving each tenant's requests with its own configuration, and an admin
-API for the objects, are the next tasks.
+An admin API for the objects is the next task.
+
+### Serving each tenant with its own configuration
+
+The server keeps a runtime (providers, apps, the redirect validator,
+client key rings) per tenant over the running one (#91),
+`Tenancy.Config` (the gateway passes `tenantconfig.Store.Config`) giving
+the configuration to build it from:
+
+- **Built on first use.** The tenancy middleware asks for the tenant's
+  runtime after its session store, and puts it in the request's context;
+  every handler takes its runtime from there (`runtimeOf`), so logins,
+  callbacks, the ACS, SAML metadata and single logout, back-channel
+  logout, forward-auth, the sessions page and `/jwks/client` are the
+  tenant's. An organization is served with its tenant's runtime: the
+  cache is keyed by tenant ID. Concurrent first requests share one build.
+- **Idle tenants cost a map entry.** When `Config` returns the file's
+  configuration itself (the same pointer) the entry holds the running
+  runtime, nothing is built and no audit record is written. A tenant
+  with objects of its own is built over the running runtime: a provider
+  whose configuration and claim names are the same as the running one's
+  is taken as it is (`buildOptions.reuse`), so its discovery, SAML
+  metadata, introspection cache and refresh are shared and its metadata
+  is not fetched again.
+- **Rebuilt.** A reload starts the cache again over the new runtime; a
+  committed write to a tenant's objects calls `TenantChanged` through
+  `tenantconfig.Store.OnChange`, which drops that tenant's entry. A
+  request already in flight keeps the runtime it started with. A build
+  is audited as `config.load` with the tenant.
+- **Failures.** A build that fails (the objects no longer compose with
+  the file, metadata that cannot be fetched) is audited as a failed
+  `config.load` with the tenant and refuses the tenant's requests, and
+  admin calls naming it, with 503 `tenant_unavailable` and `Retry-After`
+  for `tenantRetry` (5 s), so a tenant whose identity provider is down
+  is not fetched on every request; the next request after that builds
+  again. Other tenants are not affected.
+- **Background work.** A revalidation pass revalidates each scope's
+  sessions with its tenant's providers (a tenant whose runtime fails is
+  skipped and logged), and a metadata refresh pass covers every cached
+  tenant runtime's SAML providers, each shared provider once.
+
+`TestTenantOwnConfiguration`, `TestTenantRuntimeBuiltOnce`,
+`TestTenantRuntimeSharesProviders`, `TestTenantRuntimeRebuilt`,
+`TestTenantRuntimeUnavailable`, `TestTenantRuntimeRevalidation`,
+`TestTenantRuntimeBackchannelLogout` and `TestTenantRuntimeSAML`
+(internal/authn/server) and `TestOnChange` (internal/authn/tenantconfig)
+cover this.
 
 ## Event stream (internal/platform/events)
 

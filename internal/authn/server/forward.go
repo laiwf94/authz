@@ -130,7 +130,7 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			sp.SetString("authn.host", printableASCII(orig.Host, 128))
 		}
 	}
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	host := ""
 	if orig != nil {

@@ -128,11 +128,14 @@ func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string,
 		ss.sessions.Close()
 		return nil, fmt.Errorf("tenancy: %w", err)
 	}
+	// Each tenant is served with its own providers and apps composed
+	// with the file (objs.Config); the server builds them again after a
+	// write to them (serve wires objs.OnChange to TenantChanged).
 	ss.tenancy = &server.Tenancy{Resolver: rv, Sessions: func(sc tenant.Scope) (*session.Store, error) {
 		o := timeouts
 		o.Storage, o.Scope = ts, sc
 		return session.Open(o)
-	}}
+	}, Config: objs.Config}
 	return ss, nil
 }
 

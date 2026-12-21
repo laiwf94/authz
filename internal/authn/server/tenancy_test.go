@@ -18,6 +18,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/fakeidp"
 	"github.com/laiwf94/authz/internal/authn/session"
+	"github.com/laiwf94/authz/internal/authn/tenantconfig"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
@@ -41,6 +42,13 @@ type tenantHarness struct {
 	opened   map[tenant.Scope]*session.Store
 	openErr  error
 	openLogs bool
+	// objects are the tenants' own providers and apps, served through
+	// Tenancy.Config (config); configErr, when set, fails the next
+	// builds, and configCalls counts them by tenant.
+	objects     *tenantconfig.Store
+	configMu    sync.Mutex
+	configErr   error
+	configCalls map[string]int
 }
 
 // tenantSites are the path prefixes of the scopes other than default.
@@ -86,8 +94,8 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 			t.Fatal("AddServiceProvider")
 		}
 	}
-	th := &tenantHarness{harness: h, opened: map[tenant.Scope]*session.Store{}}
-	ts, err := tenant.New(memstore.New(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions}})
+	th := &tenantHarness{harness: h, opened: map[tenant.Scope]*session.Store{}, configCalls: map[string]int{}}
+	ts, err := tenant.New(memstore.New(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +108,14 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 		t.Fatal(err)
 	}
 	th.tenants = ts
+	if th.objects, err = tenantconfig.New(ts, func(k string) string {
+		if k == "CORP_SECRET" {
+			return clientSecret
+		}
+		return ""
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if th.resolver, err = tenant.NewResolver(tenant.ResolverOptions{PublicURL: public, PathPrefix: "/t",
 		Default: tenant.Default, CookieName: TenantCookieBase, Usable: ts.Usable}); err != nil {
 		t.Fatal(err)
@@ -111,11 +127,12 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 	t.Cleanup(func() { sessions.Close() })
 	so := h.srv.opts
 	so.Sessions, so.Metrics = sessions, metrics.New()
-	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open}
+	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open, Config: th.config}
 	srv, err := New(so)
 	if err != nil {
 		t.Fatal(err)
 	}
+	th.objects.OnChange(srv.TenantChanged)
 	t.Cleanup(func() {
 		if err := srv.Close(); err != nil {
 			t.Error(err)
@@ -150,6 +167,18 @@ func (th *tenantHarness) open(sc tenant.Scope) (*session.Store, error) {
 		th.opened[sc] = st
 	}
 	return st, err
+}
+
+// config is the harness's Tenancy.Config.
+func (th *tenantHarness) config(base *config.Config, sc tenant.Scope) (*config.Config, error) {
+	th.configMu.Lock()
+	th.configCalls[sc.String()]++
+	err := th.configErr
+	th.configMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return th.objects.Config(base, sc)
 }
 
 // openedStore is the store the server opened for sc, or nil.

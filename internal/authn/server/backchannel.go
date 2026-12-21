@@ -39,7 +39,7 @@ const (
 // holds), and 400 with a JSON error otherwise (section 2.8). Responses are
 // never cached (the route sets Cache-Control: no-store).
 func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	pid := r.PathValue("provider")
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		s.logoutTokenRejected(w, r, pid, reasonLogoutRequest, errors.New("the logout token must be a form POST"))
@@ -96,7 +96,7 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 			slog.String("reason", reasonBackchannelLogout))
 		s.m.Counter("wicket_sessions_ended_total", `reason="`+reasonBackchannelLogout+`"`, "Sessions ended because the identity provider no longer vouched for them.").Inc()
 	}
-	s.backchannelLogouts(pid, "accepted")
+	s.backchannelLogouts(r, pid, "accepted")
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -107,12 +107,12 @@ func (s *Server) logoutTokenRejected(w http.ResponseWriter, r *http.Request, pid
 	s.audit(r.Context(), audit.Envelope{Subject: "provider:" + pid, Action: "logout", Decision: audit.Deny},
 		audit.LogoutRejected{Reason: reason, Provider: pid},
 		slog.String("provider", pid), slog.String("reason", reason), slog.String("error", cause.Error()))
-	s.backchannelLogouts(pid, "rejected")
+	s.backchannelLogouts(r, pid, "rejected")
 	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": reason})
 }
 
-func (s *Server) backchannelLogouts(pid, result string) {
-	if _, known := s.rt.Load().providers[pid]; !known {
+func (s *Server) backchannelLogouts(r *http.Request, pid, result string) {
+	if _, known := s.runtimeOf(r).providers[pid]; !known {
 		pid = "unknown" // the label set stays bounded
 	}
 	s.m.Counter("wicket_backchannel_logouts_total", `provider="`+pid+`",result="`+result+`"`,

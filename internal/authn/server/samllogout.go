@@ -43,7 +43,7 @@ const reasonSAMLLogout = "saml_logout"
 
 // handleSAMLLogout serves GET and POST /saml/{provider}/slo.
 func (s *Server) handleSAMLLogout(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	pid := r.PathValue("provider")
 	p := rt.providers[pid]
 	if p == nil || p.saml == nil || !p.saml.LogoutEnabled() {
@@ -120,11 +120,11 @@ func (s *Server) samlIdPLogout(w http.ResponseWriter, r *http.Request, here *sit
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "building a SAML LogoutResponse", "request_id", requestIDFrom(r.Context()),
 			"provider", p.id, "error", err.Error())
-		s.samlLogouts(p.id, "idp", "error")
+		s.samlLogouts(r, p.id, "idp", "error")
 		s.errorPage(w, r, http.StatusInternalServerError, "Sign-out incomplete", "You are signed out here, but we couldn't tell your identity provider.", "")
 		return
 	}
-	s.samlLogouts(p.id, "idp", "accepted")
+	s.samlLogouts(r, p.id, "idp", "accepted")
 	s.sendSAML(w, r, msg)
 }
 
@@ -149,7 +149,7 @@ func (s *Server) samlLogoutAnswered(w http.ResponseWriter, r *http.Request, here
 		s.log.WarnContext(r.Context(), "the identity provider did not end every session", "request_id", requestIDFrom(r.Context()),
 			"provider", p.id, "status", in.Response.Status, "sub_status", in.Response.SubStatus)
 	}
-	s.samlLogouts(p.id, "sp", result)
+	s.samlLogouts(r, p.id, "sp", result)
 	http.Redirect(w, r, st.Return, http.StatusSeeOther)
 }
 
@@ -171,13 +171,13 @@ func (s *Server) startSAMLLogout(w http.ResponseWriter, r *http.Request, rt *run
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "building a SAML LogoutRequest", "request_id", requestIDFrom(r.Context()),
 			"provider", p.id, "error", err.Error())
-		s.samlLogouts(p.id, "sp", "error")
+		s.samlLogouts(r, p.id, "sp", "error")
 		return false
 	}
 	// The answer may come as a cross-site POST, which carries only
 	// SameSite=None cookies; the cookie is still sealed and single-use.
 	s.setLoginCookie(w, r, here, st, http.SameSiteNoneMode)
-	s.samlLogouts(p.id, "sp", "sent")
+	s.samlLogouts(r, p.id, "sp", "sent")
 	s.sendSAML(w, r, msg)
 	return true
 }
@@ -230,15 +230,15 @@ func (s *Server) samlLogoutRejected(w http.ResponseWriter, r *http.Request, pid,
 	s.audit(r.Context(), audit.Envelope{Subject: "provider:" + pid, Action: "logout", Decision: audit.Deny},
 		audit.LogoutRejected{Reason: reason, Provider: pid},
 		slog.String("provider", pid), slog.String("reason", reason), slog.String("error", cause.Error()))
-	s.samlLogouts(pid, "", "rejected")
+	s.samlLogouts(r, pid, "", "rejected")
 	s.errorPage(w, r, http.StatusBadRequest, "Sign-out failed", "This sign-out message could not be accepted. If you meant to sign out, use the sign-out page.", "")
 }
 
 // samlLogouts counts single logout messages by provider, who started the
 // logout (idp, sp, or empty for a message refused before that was known)
 // and result.
-func (s *Server) samlLogouts(pid, initiator, result string) {
-	if p := s.rt.Load().providers[pid]; p == nil || p.saml == nil {
+func (s *Server) samlLogouts(r *http.Request, pid, initiator, result string) {
+	if p := s.runtimeOf(r).providers[pid]; p == nil || p.saml == nil {
 		pid = "unknown" // the label set stays bounded
 	}
 	s.m.Counter("wicket_saml_logouts_total", `provider="`+pid+`",initiator="`+initiator+`",result="`+result+`"`,

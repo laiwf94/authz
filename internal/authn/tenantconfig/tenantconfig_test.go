@@ -3,6 +3,8 @@ package tenantconfig_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -455,4 +457,56 @@ func TestCorruptRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOnChange (#91): every registered function is told the tenant of
+// each committed write that changed its objects, and nothing of a write
+// that changed nothing or was refused.
+func TestOnChange(t *testing.T) {
+	base := baseConfig(t)
+	_, cs := newStores(t, nil)
+	var (
+		mu  sync.Mutex
+		got []string
+	)
+	for i := range 2 {
+		cs.OnChange(func(id string) {
+			mu.Lock()
+			got = append(got, fmt.Sprint(i, id))
+			mu.Unlock()
+		})
+	}
+	want := func(w ...string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(got, w) {
+			t.Fatalf("told %q, want %q", got, w)
+		}
+		got = nil
+	}
+	if _, err := cs.PutApp(base, "acme", app("wiki", "wiki.acme.com", "corp")); err != nil {
+		t.Fatal(err)
+	}
+	want("0acme", "1acme")
+	// The same app again changes nothing.
+	if _, err := cs.PutApp(base, "acme", app("wiki", "wiki.acme.com", "corp")); err != nil {
+		t.Fatal(err)
+	}
+	want()
+	// Refused: an app naming a provider nobody has.
+	if _, err := cs.PutApp(base, "globex", app("wiki", "wiki.globex.com", "nope")); !errors.Is(err, tenantconfig.ErrInvalid) {
+		t.Fatalf("refused write: %v", err)
+	}
+	if _, err := cs.DeleteApp(base, "globex", "wiki"); !errors.Is(err, tenantconfig.ErrNotFound) {
+		t.Fatalf("missing app: %v", err)
+	}
+	want()
+	if _, err := cs.Seed(base, "globex", tenantconfig.Objects{Apps: []config.App{app("wiki", "wiki.globex.com", "corp")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.DeleteApp(base, "acme", "wiki"); err != nil {
+		t.Fatal(err)
+	}
+	want("0globex", "1globex", "0acme", "1acme")
 }

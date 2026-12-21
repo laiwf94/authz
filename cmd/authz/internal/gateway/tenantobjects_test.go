@@ -60,6 +60,13 @@ func TestTenantObjectsSeeded(t *testing.T) {
 	if def, err := ss.objects.Config(cfg, tenant.In(tenant.Default)); err != nil || def != cfg {
 		t.Fatalf("default tenant: %v", err)
 	}
+	// The server is served each tenant's configuration from the store.
+	if ss.tenancy == nil || ss.tenancy.Config == nil {
+		t.Fatal("the server's tenancy does not serve the tenants' own objects")
+	}
+	if via, err := ss.tenancy.Config(cfg, tenant.In("acme")); err != nil || len(via.Providers) != 1 || via.Providers[0].ID != "okta" {
+		t.Fatalf("acme through Tenancy.Config: %v", err)
+	}
 	if err := ss.tenants.Usable(tenant.In("globex")); !errors.Is(err, tenant.ErrDisabled) {
 		t.Fatalf("globex: %v", err)
 	}

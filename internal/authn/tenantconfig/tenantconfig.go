@@ -37,6 +37,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/platform/storage"
@@ -73,6 +74,29 @@ func (o Objects) Empty() bool { return len(o.Providers) == 0 && len(o.Apps) == 0
 type Store struct {
 	ts     *tenant.Store
 	getenv func(string) string
+
+	mu       sync.Mutex
+	onChange []func(tenantID string)
+}
+
+// OnChange registers fn to be called after every write that changed a
+// tenant's objects has committed, with the tenant's ID, so a server
+// serving the tenant can build its configuration again. A write that
+// changes nothing, or is refused, calls nothing. fn is called on the
+// writer's goroutine and must not write to the store.
+func (s *Store) OnChange(fn func(tenantID string)) {
+	s.mu.Lock()
+	s.onChange = append(s.onChange, fn)
+	s.mu.Unlock()
+}
+
+func (s *Store) changed(tenantID string) {
+	s.mu.Lock()
+	fns := slices.Clone(s.onChange)
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn(tenantID)
+	}
 }
 
 // New returns a Store over ts. getenv resolves the client_secret_env of
@@ -218,7 +242,9 @@ func (s *Store) change(base *config.Config, tenantID string, edit func(*Objects)
 	if base == nil {
 		return 0, fmt.Errorf("%w: no file configuration to check against", ErrInvalid)
 	}
-	return s.ts.Update(sc, func(tx *tenant.Tx) error {
+	wrote := false
+	rev, err := s.ts.Update(sc, func(tx *tenant.Tx) error {
+		wrote = false
 		// Reading the sequence makes the commit conditional on it, and
 		// every write moves it: writes to one tenant commit one after
 		// another, each checked against the objects the one before left.
@@ -256,8 +282,13 @@ func (s *Store) change(base *config.Config, tenantID string, edit func(*Objects)
 				return err
 			}
 		}
+		wrote = true
 		return tx.Put(storage.SpaceConfig, strconv.AppendUint(nil, seq+1, 10), seqKey)
 	})
+	if err == nil && wrote {
+		s.changed(tenantID)
+	}
+	return rev, err
 }
 
 // write is one row change: value nil deletes the row.

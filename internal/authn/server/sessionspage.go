@@ -29,7 +29,7 @@ const pageTime = "2 Jan 2006 15:04 UTC"
 // they signed in with: device, address, sign-in time and last use, each
 // with a POST form to end it, and one to end every other session.
 func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	sess, err := s.liveSession(r, rt, here)
 	if err != nil {
@@ -64,7 +64,7 @@ func (s *Server) handleSessionsPage(w http.ResponseWriter, r *http.Request) {
 // the request signs this browser out here; use /logout to also sign out at
 // the identity provider.
 func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		writeError(w, r, http.StatusUnsupportedMediaType, "invalid_argument", "ending a session needs a form POST")

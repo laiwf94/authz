@@ -612,6 +612,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// own and the MVCC under them.
 	defer srv.Close()
 	if stored.tenancy != nil {
+		stored.objects.OnChange(srv.TenantChanged)
 		rd, _ := stored.tenancy.Resolver.Default()
 		log.Info("serving per tenant", "default_tenant", rd.String(), "host_suffix", cfg.Tenancy.HostSuffix,
 			"hosts", len(cfg.Tenancy.Hosts), "path_prefix", cfg.Tenancy.PathPrefix, "login_hint_domains", len(cfg.Tenancy.LoginHintDomains))

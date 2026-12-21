@@ -15,7 +15,7 @@ import (
 // happens on POST with a token bound to the session, so a link or image on
 // another site can't sign anyone out.
 func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	sess, err := s.currentSession(r, here)
 	if err != nil {
@@ -34,7 +34,7 @@ func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
 // identity provider and comes back through /saml/{provider}/slo
 // (samllogout.go). Other SAML sessions end locally.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
 		writeError(w, r, http.StatusUnsupportedMediaType, "invalid_argument", "logout needs a form POST")

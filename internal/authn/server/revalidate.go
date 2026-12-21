@@ -116,12 +116,14 @@ type revalidateJob struct {
 }
 
 // revalidateStore is a session store a pass looks in, with the seal
-// purpose suffix its refresh tokens were sealed with and the context its
-// audit records carry (its tenant).
+// purpose suffix its refresh tokens were sealed with, the context its
+// audit records carry (its tenant) and the tenant whose providers its
+// sessions are revalidated with ("" for the running configuration's).
 type revalidateStore struct {
 	sessions *session.Store
 	tag      string
 	ctx      context.Context
+	tenant   string
 }
 
 // revalidateStores are the stores a pass looks in: Options.Sessions and,
@@ -129,10 +131,13 @@ type revalidateStore struct {
 func (s *Server) revalidateStores() []revalidateStore {
 	out := []revalidateStore{{sessions: s.sessions, ctx: context.Background()}}
 	if s.tenants != nil {
+		if sc, ok := s.opts.Tenancy.Resolver.Default(); ok {
+			out[0].tenant = sc.Tenant
+		}
 		s.tenants.each(func(sc tenant.Scope, e *scopeStore) {
 			if e.opened {
 				ctx := context.WithValue(context.Background(), siteKey{}, &scopeSite{res: tenant.Resolution{Scope: sc}, store: e})
-				out = append(out, revalidateStore{sessions: e.sessions, tag: e.tag, ctx: ctx})
+				out = append(out, revalidateStore{sessions: e.sessions, tag: e.tag, ctx: ctx, tenant: sc.Tenant})
 			}
 		})
 	}
@@ -150,15 +155,23 @@ func (s *Server) Revalidate(ctx context.Context) RevalidateResult {
 	defer s.revalMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, revalidateTimeout)
 	defer cancel()
-	rt := s.rt.Load()
 	now := s.now()
 	var jobs []revalidateJob
-	stores := s.revalidateStores()
-	for _, p := range rt.providers {
-		if p.oidc == nil || !p.reval.enabled() {
-			continue
+	// Each store's sessions are revalidated with the providers of the
+	// runtime its tenant is served with.
+	for _, where := range s.revalidateStores() {
+		rt := s.rt.Load()
+		if where.tenant != "" {
+			var err error
+			if rt, err = s.runtimeFor(where.ctx, where.tenant); err != nil {
+				s.log.Error("revalidation skipped: the tenant's configuration is unavailable", "tenant", where.tenant, "error", err.Error())
+				continue
+			}
 		}
-		for _, where := range stores {
+		for _, p := range rt.providers {
+			if p.oidc == nil || !p.reval.enabled() {
+				continue
+			}
 			for _, d := range where.sessions.Due(p.id, now.Add(-p.reval.interval), revalidateBatch) {
 				jobs = append(jobs, revalidateJob{p: p, due: d, where: where})
 			}

@@ -148,7 +148,7 @@ func (s *Server) takeLoginState(w http.ResponseWriter, r *http.Request, here *si
 // [&step_up=RULE]. step_up names the app's path rule ("paths[3]") whose
 // requirement the provider is asked for, and the answer must meet.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	q := r.URL.Query()
 	a := rt.apps[q.Get("app")]
@@ -329,7 +329,7 @@ func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, rt *runtime
 // handleCallback finishes an OpenID Connect login:
 // GET /callback/{provider}?code=...&state=...
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	pid := r.PathValue("provider")
 	q := r.URL.Query()
@@ -360,7 +360,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 // handleACS finishes a SAML login: POST /saml/{provider}/acs.
 func (s *Server) handleACS(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	pid := r.PathValue("provider")
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
@@ -503,7 +503,7 @@ var errTenantRemoved = errors.New("the session's tenant is no longer in the prov
 // provider of the scope the request resolved to, so each tenant's address
 // publishes its own entity ID, ACS and SLO.
 func (s *Server) handleSAMLMetadata(w http.ResponseWriter, r *http.Request) {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	p := rt.providers[r.PathValue("provider")]
 	if p == nil || p.saml == nil {
 		writeError(w, r, http.StatusNotFound, "not_found", "no such SAML provider")

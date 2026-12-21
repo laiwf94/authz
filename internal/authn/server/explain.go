@@ -123,7 +123,7 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
 	}
-	r, here, ok := s.adminScope(w, r, s.rt.Load(), req.Tenant)
+	r, here, ok := s.adminScope(w, r, req.Tenant)
 	if !ok {
 		return
 	}
@@ -252,7 +252,7 @@ func checkTokenIdentity(id *policy.Identity) string {
 // public URL of r's site: the scope adminScope put in r, or the
 // configuration's.
 func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q requester, accessToken string, nodes int) *explainResponse {
-	rt := s.rt.Load()
+	rt := s.runtimeOf(r)
 	public := s.site(r, rt).public
 	if q.session != "" && q.id != nil && tenantRemoved(rt, &session.Session{Identity: *q.id}) {
 		// Forward-auth ends such a session and answers as signed out.

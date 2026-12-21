@@ -106,6 +106,9 @@ type Server struct {
 	opts     Options
 	sessions *session.Store
 	tenants  *tenantStores // nil without Options.Tenancy
+	// runtimes are the tenants' runtimes; nil without
+	// Options.Tenancy.Config.
+	runtimes *tenantRuntimes
 	keys     *seal.Keyring
 	upstream atomic.Pointer[upstreamKeys]
 	log      *slog.Logger
@@ -177,6 +180,9 @@ func New(opts Options) (*Server, error) {
 	s.auditLog.Store(opts.Audit)
 	if opts.Tenancy != nil {
 		s.tenants = newTenantStores(opts.Tenancy, opts.Sessions)
+		if opts.Tenancy.Config != nil {
+			s.runtimes = &tenantRuntimes{config: opts.Tenancy.Config, m: map[string]*tenantRuntime{}}
+		}
 	}
 	if opts.AdminToken != "" {
 		s.admin = sha256.Sum256([]byte(opts.AdminToken))
@@ -218,6 +224,9 @@ func (s *Server) Reload(ctx context.Context) error {
 			}
 			rt.def = s.defaultSite(rt)
 			s.rt.Store(rt)
+			if s.runtimes != nil {
+				s.runtimes.reset(rt)
+			}
 			s.audit(ctx, audit.Envelope{Action: "config.load"},
 				audit.ConfigLoaded{Providers: len(rt.providers), Apps: len(rt.apps)},
 				slog.Int("providers", len(rt.providers)), slog.Int("apps", len(rt.apps)))
@@ -513,7 +522,7 @@ func (s *Server) handleJWKS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClientJWKS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.Write(oidc.ClientJWKS(s.now(), s.rt.Load().clientRings...))
+	w.Write(oidc.ClientJWKS(s.now(), s.runtimeOf(r).clientRings...))
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {

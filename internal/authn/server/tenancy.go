@@ -6,13 +6,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
+	"github.com/laiwf94/authz/internal/platform/audit"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
@@ -44,6 +47,198 @@ type Tenancy struct {
 	// request with 503 tenant_unavailable, and the next request tries
 	// again.
 	Sessions func(tenant.Scope) (*session.Store, error)
+	// Config, when set, returns the configuration a tenant is served
+	// with, given the file's (tenantconfig.Store.Config fits): the file's
+	// itself, the same pointer, for a tenant served as the file says, or
+	// the file's composed with the tenant's own providers and apps. The
+	// scope it is called with is a tenant, never an organization: an
+	// organization is served with its tenant's configuration. It is
+	// called on a tenant's first request, again after a reload and after
+	// TenantChanged; the server builds the tenant's providers, apps,
+	// SAML service providers, revalidation and back-channel logout from
+	// what it returns. An error refuses the tenant's requests with 503
+	// tenant_unavailable for tenantRetry, then the next request tries
+	// again. Nil serves every tenant with the file's configuration.
+	Config func(base *config.Config, sc tenant.Scope) (*config.Config, error)
+}
+
+// tenantRetry is how long a tenant whose configuration could not be
+// built is refused before the next request builds it again, so a tenant
+// whose identity provider is down is not asked for its metadata on every
+// request.
+const tenantRetry = 5 * time.Second
+
+// tenantBuildTimeout bounds building one tenant's runtime: fetching its
+// SAML providers' metadata, mostly.
+const tenantBuildTimeout = 30 * time.Second
+
+// tenantRuntime is the runtime of one tenant, built once over a base
+// runtime.
+type tenantRuntime struct {
+	ready  chan struct{} // closed once rt or err is set
+	rt     *runtime
+	err    error
+	failed time.Time // when err was set
+}
+
+// tenantRuntimes holds the runtime of every tenant served since the last
+// reload, by tenant ID. A tenant served with the file's configuration
+// holds the base runtime itself, so an idle tenant costs one map entry.
+type tenantRuntimes struct {
+	config func(*config.Config, tenant.Scope) (*config.Config, error)
+	mu     sync.RWMutex
+	base   *runtime // the runtime every entry was built over
+	m      map[string]*tenantRuntime
+}
+
+// runtimeFor returns the runtime tenant id is served with, building it
+// over the running configuration the first time, after a reload and
+// after TenantChanged. Concurrent first requests share one build.
+func (s *Server) runtimeFor(ctx context.Context, id string) (*runtime, error) {
+	tr := s.runtimes
+	if tr == nil {
+		return s.rt.Load(), nil
+	}
+	tr.mu.RLock()
+	e := tr.m[id]
+	tr.mu.RUnlock()
+	if e != nil {
+		select {
+		case <-e.ready:
+			if e.err == nil {
+				return e.rt, nil
+			}
+		default:
+		}
+	}
+	for {
+		tr.mu.Lock()
+		e = tr.m[id]
+		if e == nil {
+			e = &tenantRuntime{ready: make(chan struct{})}
+			tr.m[id] = e
+			base := tr.base
+			tr.mu.Unlock()
+			s.buildTenant(ctx, tr, base, id, e)
+			return e.rt, e.err
+		}
+		tr.mu.Unlock()
+		<-e.ready
+		if e.err == nil {
+			return e.rt, nil
+		}
+		if s.now().Sub(e.failed) < tenantRetry {
+			return nil, e.err
+		}
+		// The failure is old: forget it and build again, unless another
+		// request already did.
+		tr.mu.Lock()
+		if tr.m[id] == e {
+			delete(tr.m, id)
+		}
+		tr.mu.Unlock()
+	}
+}
+
+// reset starts the cache again over base, the runtime a reload built:
+// every tenant is built again over it at its next request. Builds in
+// progress finish for the requests waiting on them.
+func (tr *tenantRuntimes) reset(base *runtime) {
+	tr.mu.Lock()
+	tr.base, tr.m = base, map[string]*tenantRuntime{}
+	tr.mu.Unlock()
+}
+
+// buildTenant builds tenant id's runtime over base into e.
+func (s *Server) buildTenant(ctx context.Context, tr *tenantRuntimes, base *runtime, id string, e *tenantRuntime) {
+	defer close(e.ready)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantBuildTimeout)
+	defer cancel()
+	cfg, err := tr.config(base.cfg, tenant.In(id))
+	switch {
+	case err != nil:
+	case cfg == base.cfg:
+		e.rt = base
+		return
+	case cfg == nil:
+		err = errors.New("no configuration")
+	default:
+		var rt *runtime
+		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay,
+			clientKeys: s.opts.ClientKeys, reuse: base}); err == nil {
+			rt.def = &site{public: rt.cfg.PublicURL, origin: rt.public.Scheme + "://" + rt.public.Host,
+				cookie: sessionCookieName(rt), domain: rt.cfg.CookieDomain, sessions: s.sessions}
+			e.rt = rt
+			s.audit(ctx, audit.Envelope{Action: "config.load", Tenant: id},
+				audit.ConfigLoaded{Providers: len(rt.providers), Apps: len(rt.apps)},
+				slog.Int("providers", len(rt.providers)), slog.Int("apps", len(rt.apps)))
+			return
+		}
+	}
+	e.err, e.failed = fmt.Errorf("%w: configuration of %s: %w", errTenantConfig, id, err), s.now()
+	s.audit(ctx, audit.Envelope{Action: "config.load", Decision: audit.Deny, Tenant: id}, audit.ConfigLoadFailed{Error: err.Error()},
+		slog.String("error", err.Error()))
+}
+
+var errTenantConfig = errors.New("tenant configuration unavailable")
+
+// TenantChanged drops the runtime tenant id is served with, so its next
+// request builds it again from Tenancy.Config. Call it after a change to
+// the tenant's own configuration objects; tenantconfig.Store.OnChange
+// fits. A request already being served keeps the runtime it started
+// with.
+func (s *Server) TenantChanged(id string) {
+	if tr := s.runtimes; tr != nil {
+		tr.mu.Lock()
+		delete(tr.m, id)
+		tr.mu.Unlock()
+	}
+}
+
+// cachedRuntimes calls fn with every tenant runtime built over base
+// other than base itself.
+func (s *Server) cachedRuntimes(base *runtime, fn func(id string, rt *runtime)) {
+	tr := s.runtimes
+	if tr == nil {
+		return
+	}
+	type entry struct {
+		id string
+		rt *runtime
+	}
+	var list []entry
+	tr.mu.RLock()
+	if tr.base == base {
+		for id, e := range tr.m {
+			select {
+			case <-e.ready:
+				if e.err == nil && e.rt != base {
+					list = append(list, entry{id, e.rt})
+				}
+			default:
+			}
+		}
+	}
+	tr.mu.RUnlock()
+	for _, x := range list {
+		fn(x.id, x.rt)
+	}
+}
+
+type runtimeKey struct{}
+
+// runtimeOf is the runtime r is served with: its tenant's, which the
+// tenancy middleware or adminScope put in its context, or the running
+// configuration's.
+func (s *Server) runtimeOf(r *http.Request) *runtime {
+	if rt, _ := r.Context().Value(runtimeKey{}).(*runtime); rt != nil {
+		return rt
+	}
+	return s.rt.Load()
+}
+
+func withRuntime(r *http.Request, rt *runtime) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), runtimeKey{}, rt))
 }
 
 // scopeStore is the session store of one scope, opened once.
@@ -297,8 +492,11 @@ func (s *Server) tenantHandler(next http.Handler) http.Handler {
 	refuse := s.wrap("tenant", func(w http.ResponseWriter, r *http.Request) {
 		err, _ := r.Context().Value(refusalKey{}).(error)
 		status, reason := tenant.RefusalOf(err)
-		if errors.Is(err, errTenantSessions) {
+		if errors.Is(err, errTenantSessions) || errors.Is(err, errTenantConfig) {
 			status, reason = http.StatusServiceUnavailable, "tenant_unavailable"
+		}
+		if errors.Is(err, errTenantConfig) {
+			w.Header().Set("Retry-After", fmt.Sprint(int(tenantRetry/time.Second)))
 		}
 		if status >= http.StatusInternalServerError {
 			s.log.ErrorContext(r.Context(), "tenant unavailable", "request_id", requestIDFrom(r.Context()), "error", err.Error())
@@ -315,6 +513,14 @@ func (s *Server) tenantHandler(next http.Handler) http.Handler {
 		if err != nil {
 			fail(w, r, err)
 			return
+		}
+		rt, err := s.runtimeFor(r.Context(), res.Scope.Tenant)
+		if err != nil {
+			fail(w, r, err)
+			return
+		}
+		if rt != s.rt.Load() {
+			r = withRuntime(r, rt)
 		}
 		next.ServeHTTP(w, r.WithContext(withSite(r, &scopeSite{res: res, store: e})))
 	})
@@ -356,13 +562,26 @@ func auditTenant(ctx context.Context) string {
 // its tenant parameter names ("tenant" or "tenant/org"), or, when name is
 // empty, the configuration's public URL with Options.Sessions, as without
 // tenancy. The request carries the scope, so the call's audit records and
-// log lines name the tenant. A scope that cannot be served is refused the
-// way a public request to it is: 404 tenant_not_found, 403
-// tenant_disabled, or 503 tenant_unavailable; a tenant on a gateway
-// without tenancy, or one that is not a scope, is 400 invalid_argument.
-// ok is false once the refusal is written.
-func (s *Server) adminScope(w http.ResponseWriter, r *http.Request, rt *runtime, name string) (_ *http.Request, _ *site, ok bool) {
+// log lines name the tenant, and the runtime the scope is served with
+// (runtimeOf): the named tenant's, or, with name empty, the default
+// tenant's. A scope that cannot be served is refused the way a public
+// request to it is: 404 tenant_not_found, 403 tenant_disabled, or 503
+// tenant_unavailable; a tenant on a gateway without tenancy, or one that
+// is not a scope, is 400 invalid_argument. ok is false once the refusal
+// is written.
+func (s *Server) adminScope(w http.ResponseWriter, r *http.Request, name string) (_ *http.Request, _ *site, ok bool) {
+	rt := s.rt.Load()
 	if name == "" {
+		if s.tenants != nil {
+			if sc, ok := s.opts.Tenancy.Resolver.Default(); ok {
+				trt, err := s.runtimeFor(r.Context(), sc.Tenant)
+				if err != nil {
+					s.adminRefuse(w, r, sc, err)
+					return nil, nil, false
+				}
+				r = withRuntime(r, trt)
+			}
+		}
 		return r, s.defaultSite(rt), true
 	}
 	if s.tenants == nil {
@@ -379,22 +598,38 @@ func (s *Server) adminScope(w http.ResponseWriter, r *http.Request, rt *runtime,
 		return nil, nil, false
 	}
 	res, err := s.opts.Tenancy.Resolver.Address(sc)
-	var e *scopeStore
+	var (
+		e   *scopeStore
+		trt *runtime
+	)
 	if err == nil {
 		e, err = s.tenants.get(sc)
 	}
+	if err == nil {
+		trt, err = s.runtimeFor(r.Context(), sc.Tenant)
+	}
 	if err != nil {
-		status, reason := tenant.RefusalOf(err)
-		if errors.Is(err, errTenantSessions) {
-			status, reason = http.StatusServiceUnavailable, "tenant_unavailable"
-		}
-		if status >= http.StatusInternalServerError {
-			s.log.ErrorContext(r.Context(), "tenant unavailable", "request_id", requestIDFrom(r.Context()), "tenant", sc.String(), "error", err.Error())
-		}
-		writeError(w, r, status, reason, tenantRefusalText(reason))
+		s.adminRefuse(w, r, sc, err)
 		return nil, nil, false
 	}
 	r = r.WithContext(tenant.WithResolution(r.Context(), res))
+	r = withRuntime(r, trt)
 	r = r.WithContext(withSite(r, &scopeSite{res: res, store: e}))
 	return r, s.site(r, rt), true
+}
+
+// adminRefuse writes the refusal of an admin call in scope sc that
+// cannot be served.
+func (s *Server) adminRefuse(w http.ResponseWriter, r *http.Request, sc tenant.Scope, err error) {
+	status, reason := tenant.RefusalOf(err)
+	if errors.Is(err, errTenantSessions) || errors.Is(err, errTenantConfig) {
+		status, reason = http.StatusServiceUnavailable, "tenant_unavailable"
+	}
+	if errors.Is(err, errTenantConfig) {
+		w.Header().Set("Retry-After", fmt.Sprint(int(tenantRetry/time.Second)))
+	}
+	if status >= http.StatusInternalServerError {
+		s.log.ErrorContext(r.Context(), "tenant unavailable", "request_id", requestIDFrom(r.Context()), "tenant", sc.String(), "error", err.Error())
+	}
+	writeError(w, r, status, reason, tenantRefusalText(reason))
 }

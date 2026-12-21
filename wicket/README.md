@@ -272,8 +272,17 @@ store (`data_dir`). The file seeds them: `providers` and `apps` in a
 that tenant when the gateway starts, replacing stored objects with the
 same ID and keeping the rest. `authz gateway check` checks them composed
 with the file; the gateway refuses to start when they do not compose with
-what the store already holds. Serving each tenant with its own objects
-comes next (#91).
+what the store already holds. Each tenant is served with its own
+providers in place of the file's (and its own apps in place of the
+file's), at its address and its organizations': logins, callbacks, SAML
+metadata, back-channel logout, revalidation and `/jwks/client` all use
+them. They are built at the tenant's first request and again after a
+reload or a change to its objects; a tenant without objects of its own
+shares the file's, and a provider a tenant shares with the file is not
+fetched again. A tenant whose configuration cannot be built (its objects
+no longer compose with the file, or its SAML metadata cannot be fetched)
+is refused with 503 `tenant_unavailable` and `Retry-After: 5` for five
+seconds, then tried again; other tenants are served as before.
 
 Errors are `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 Browser-facing failures render a page with the request ID instead; the
