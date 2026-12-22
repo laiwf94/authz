@@ -203,7 +203,7 @@ func TestSpaceKeys(t *testing.T) {
 	}
 	// Each space's range is disjoint from the others and they are in order.
 	spaces := []storage.Space{storage.SpaceMeta, storage.SpaceTenants, storage.SpaceEvents, storage.SpaceIdempotency, storage.SpaceRelationships, storage.SpaceSchemas, storage.SpaceSessions,
-		storage.SpaceDirectory, storage.SpaceConfig, storage.SpaceApprovals, storage.SpacePins, storage.SpaceAudit}
+		storage.SpaceDirectory, storage.SpaceConfig, storage.SpaceMembers, storage.SpaceApprovals, storage.SpacePins, storage.SpaceAudit}
 	for i := 1; i < len(spaces); i++ {
 		if bytes.Compare(spaces[i-1].Range().End, spaces[i].Range().Start) > 0 {
 			t.Errorf("%s overlaps %s", spaces[i-1], spaces[i])
@@ -214,6 +214,9 @@ func TestSpaceKeys(t *testing.T) {
 	}
 	if got := storage.SpaceConfig.String(); got != "config" {
 		t.Errorf("SpaceConfig = %q", got)
+	}
+	if got := storage.SpaceMembers.String(); got != "members" {
+		t.Errorf("SpaceMembers = %q", got)
 	}
 	if got := storage.SpacePins.String(); got != "pins" {
 		t.Errorf("SpacePins = %q", got)

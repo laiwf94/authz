@@ -35,6 +35,9 @@ const (
 	// SpaceConfig holds each tenant's own authn configuration objects:
 	// its identity providers and apps (internal/authn/tenantconfig).
 	SpaceConfig Space = 0x22
+	// SpaceMembers holds organizations' members and invitations
+	// (internal/authn/orgs).
+	SpaceMembers Space = 0x23
 
 	// SpaceApprovals holds agents' tool-call approvals.
 	SpaceApprovals Space = 0x30
@@ -54,6 +57,7 @@ var spaceNames = map[Space]string{
 	SpaceSessions:      "sessions",
 	SpaceDirectory:     "directory",
 	SpaceConfig:        "config",
+	SpaceMembers:       "members",
 	SpaceApprovals:     "approvals",
 	SpacePins:          "pins",
 	SpaceAudit:         "audit",

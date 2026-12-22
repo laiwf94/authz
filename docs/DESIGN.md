@@ -3984,6 +3984,48 @@ the configuration to build it from:
 (internal/authn/server) and `TestOnChange` (internal/authn/tenantconfig)
 cover this.
 
+### Organization members and invitations (internal/authn/orgs)
+
+An organization's members and the invitations that make people members
+are rows of the organization's own scope in `storage.SpaceMembers`
+(0x23), so they are read and written through a `tenant.Tx` like every
+other scoped row and go with the organization when it is deleted.
+
+    "member" provider subject -> Member as JSON
+    "invite" id               -> Invitation and its secret's SHA-256
+
+- **Members** are users of the tenant's providers, named by provider ID
+  and subject, with up to 32 roles (letters, digits, `-_.:`, sorted, no
+  repeats). The package stores roles; the organization's access rules
+  give them meaning. Replacing a member keeps when they were added.
+- **Invitations** offer a set of roles for a TTL (7 days by default, at
+  most 30), to whoever holds the link or, when the invitation names an
+  email address, only to a user whose provider asserts that address
+  (compared in lower case). The link's token is sealed with the
+  gateway's key ring under the purpose `org_invitation`, which
+  authenticates the tenant, organization, invitation ID and expiry it
+  names; it also carries 32 random bytes whose SHA-256 the invitation
+  keeps, compared in constant time. So the keys alone cannot make a
+  link, reading the store does not give one, and a link moved to
+  another organization, sealed by keys rotated out, or naming an
+  invitation that is gone is refused with the one error
+  `ErrInvalidToken`.
+- **Accepting** reads the invitation in the transaction that adds the
+  member (the invitation's roles joined to any the user holds) and marks
+  the invitation accepted by them, so the commit is conditional on the
+  invitation being unchanged: of two acceptances of one link exactly one
+  commits and the other is told `ErrAccepted`. A refused acceptance
+  (another address, too many roles) leaves the invitation pending.
+- **Ending.** Accepted and revoked are final; a pending invitation past
+  its expiry is expired, and the token's own expiry is checked before
+  the store is read. `Prune` deletes invitations that stopped being
+  pending before a time, at most 1,000 a call.
+
+`internal/authn/orgs` tests cover refusals, expiry, revocation,
+tampered, foreign, forged and moved tokens, key rotation, a deleted and
+recreated organization, 16 concurrent acceptances of one link, pruning,
+damaged records and a store reopened from disk.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit
