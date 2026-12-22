@@ -51,6 +51,10 @@ type walRecord struct {
 	// Caveated holds a checkpoint's relationships that carry a caveat,
 	// with their expiry if they have one.
 	Caveated []caveatedRel `json:"caveated,omitempty"`
+	// Idem is the idempotency record of a keyed write (idempotency.go);
+	// Idems holds a checkpoint's live records, oldest first.
+	Idem  *walIdem  `json:"idem,omitempty"`
+	Idems []walIdem `json:"idems,omitempty"`
 }
 
 // caveatedRel is a relationship, its caveat and its expiry in Unix
@@ -101,12 +105,16 @@ func decodeRecord(line []byte) (walRecord, error) {
 }
 
 // openWAL replays the log in dir through apply, drops a torn tail, and opens
-// it for appending.
-func openWAL(dir string, apply func(walRecord) error) (*walLog, error) {
+// it for appending. // logFile, when not nil, opens its files (Options.LogFile).
+func openWAL(dir string, logFile func(string, int) (wal.File, error), apply func(walRecord) error) (*walLog, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := wal.Open(filepath.Join(dir, walName), walOptions, apply)
+	opts := walOptions
+	if logFile != nil {
+		opts.OpenFile = logFile
+	}
+	f, err := wal.Open(filepath.Join(dir, walName), opts, apply)
 	if err != nil {
 		return nil, err
 	}
@@ -125,8 +133,10 @@ func (w *walLog) append(rec walRecord) error {
 
 // checkpoint atomically replaces the log with a single record holding the
 // full current state.
-func (w *walLog) checkpoint(head Revision, t int64, schemaSrc string, live []Stored) error {
-	return w.f.Replace([]walRecord{checkpointRecord(head, t, schemaSrc, live)})
+func (w *walLog) checkpoint(head Revision, t int64, schemaSrc string, live []Stored, idems []walIdem) error {
+	rec := checkpointRecord(head, t, schemaSrc, live)
+	rec.Idems = idems
+	return w.f.Replace([]walRecord{rec})
 }
 
 // checkpointRecord is the record holding the state at head: its commit

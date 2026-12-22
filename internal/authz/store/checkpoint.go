@@ -132,10 +132,13 @@ func (s *Store) Checkpoint() error {
 	}
 	rev, t, src := s.lastLocked(), s.lastTimeLocked(), s.schemaSrc
 	live := s.openAtLocked(rev, t)
+	idems := s.idemCheckpointLocked(rev)
 	s.mu.RUnlock()
 
 	sortStored(live)
-	err = w.f.Checkpoint(m, []walRecord{checkpointRecord(rev, t, src, live)})
+	rec := checkpointRecord(rev, t, src, live)
+	rec.Idems = idems
+	err = w.f.Checkpoint(m, []walRecord{rec})
 	return s.checkpointDone(rev, w.f.Size(), began, err)
 }
 

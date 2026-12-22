@@ -734,6 +734,50 @@ run 32 concurrent attempts per key for 20 keys on both stores (one write
 each, every other attempt answered with its revision), compact past
 records and prune them under a limit, and replay a key after a restart.
 
+#### On relationship writes
+
+`POST /v1/relationships/write` and `POST /v1/relationships/delete` take an
+`Idempotency-Key` header, which reaches the store as `store.WriteOnce` and
+`DeleteRequest.IdempotencyKey` (`internal/authz/store/idempotency.go`). The
+authz store keeps its own records rather than `storage.Idempotent`'s, for
+three reasons: the write-ahead log store has no MVCC to keep them in, a
+delete's answer (how many it deleted, whether it was partial) must be
+replayed and is not in the commit, and the store already holds the lock
+every write is judged under, so it knows of an in-flight attempt without a
+condition. A record is the key, a SHA-256 fingerprint of the request as the
+store validated it (updates in order with expiry and canonical caveat,
+preconditions; or the filter, the resolved limit, `allow_partial` and
+preconditions, under a different prefix so a write's key used for a delete
+is a mismatch), the revision and the delete's answer.
+
+Under `s.mu` a keyed write looks its key up first. A published record with
+the same fingerprint answers it, marked replayed, before it is judged, so a
+retried create is not a conflict; another fingerprint is
+`ErrIdempotencyMismatch` (422 `idempotency_key_reused`). A record whose
+revision is in flight makes the retry wait for the in-flight writes to
+settle and look again: it then replays, or, if the first attempt failed and
+was taken back with its record, is judged as a first attempt and commits
+once, at the revision the failure freed. Otherwise the write is judged as
+usual and its record is added when it is numbered, in the same log record
+(`"idem"`) or MVCC transaction (the scope's row `schemas ("idempotency",
+key)`: format byte, fingerprint, partial flag, uvarint count, at the
+write's revision). A keyed write always commits a revision, even one with
+no changes, because without one a retried touch could recreate what another
+client deleted in between. A refused write records nothing.
+
+Records live while their revision is within `Retention` revisions of the
+head, and are all held in memory in revision order, so expiring them pops
+the front. Online and startup checkpoints of the log carry the live ones
+(`"idems"`); a disk store's are read at open, and the rows of expired ones
+are deleted by the next commits, at most 256 each, in their transactions.
+`TestIdempotentRetriesUnderTimeouts` (`internal/authz/api`) times out a
+client on a keyed create and a keyed delete page while the store holds the
+fsync, on the log and on a disk store: every concurrent retry waits and
+replays the first attempt's answer, the write commits once, the delete
+does not take a second page, and a failed fsync is committed once by the
+retries. The store tests replay across restarts and checkpoints, expire
+records and their rows, and run on the log, a memory MVCC and a disk store.
+
 ### Schema changes and dry runs
 
 `PUT /v1/schema` refuses a schema that any stored relationship would no

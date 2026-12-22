@@ -69,6 +69,10 @@ type inflightWrite struct {
 	done    bool  // the log has reported on it; guarded by s.mu
 	err     error // its failure, once done
 	settled chan struct{}
+	// idem is the write's idempotency record, nil for none, and drops the
+	// keys of expired idempotency rows its MVCC commit deletes.
+	idem  *idemRecord
+	drops []string
 }
 
 // errRequeue tells a writer to judge its write again: the log refused it
@@ -93,10 +97,11 @@ func (s *Store) lastTimeLocked() int64 {
 }
 
 // commitUnlock makes changes, judged at commit time t after the newest
-// numbered revision, the next revision, and returns it once it is
-// published. It is called with s.mu held and returns with it released.
-// errRequeue means the write was not queued and must be judged again.
-func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
+// numbered revision, the next revision, with idem, when not nil, as its
+// idempotency record, and returns it once it is published. It is called
+// with s.mu held and returns with it released. errRequeue means the write
+// was not queued and must be judged again.
+func (s *Store) commitUnlock(t int64, changes []Change, idem *idemRecord) (Revision, error) {
 	if s.wal == nil && s.kv == nil {
 		defer s.mu.Unlock()
 		prev := s.head
@@ -105,11 +110,20 @@ func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
 			return 0, err
 		}
 		s.applyChanges(rev, t, changes)
+		if idem != nil {
+			idem.rev = rev
+			s.idemAddLocked(idem)
+		}
 		s.commitLocked(prev, rev)
 		return rev, nil
 	}
-	rev, wait, err := s.enqueueLocked(t, changes)
+	var drops []string
+	if s.kv != nil {
+		drops = s.idemTakeDropsLocked(idemKey(idem))
+	}
+	rev, wait, err := s.enqueueLocked(t, changes, idem, drops)
 	if err != nil {
+		s.idemReturnDropsLocked(drops)
 		if s.mustRejudge(err) && len(s.inflight) > 0 {
 			// The write was judged on in-flight writes that failed, or
 			// a group failed and the writes behind it have not been
@@ -130,7 +144,11 @@ func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
 	} else {
 		s.indexChanges(rev, changes)
 	}
-	w := &inflightWrite{rev: rev, t: t, changes: changes, settled: make(chan struct{})}
+	if idem != nil {
+		idem.rev = rev
+		s.idemAddLocked(idem)
+	}
+	w := &inflightWrite{rev: rev, t: t, changes: changes, settled: make(chan struct{}), idem: idem, drops: drops}
 	s.inflight = append(s.inflight, w)
 	s.mu.Unlock()
 
@@ -150,16 +168,22 @@ func (s *Store) commitUnlock(t int64, changes []Change) (Revision, error) {
 
 // enqueueLocked numbers changes, judged at commit time t, as the
 // revision after the newest numbered one and queues them on the log or
-// the MVCC. wait reports whether they reached the disk.
-func (s *Store) enqueueLocked(t int64, changes []Change) (Revision, func() error, error) {
+// the MVCC with idempotency record idem (nil for none) and, on the MVCC,
+// the deletes of the expired idempotency rows drops. wait reports whether
+// they reached the disk.
+func (s *Store) enqueueLocked(t int64, changes []Change, idem *idemRecord, drops []string) (Revision, func() error, error) {
 	if s.kv != nil {
-		return s.kvEnqueue(t, changes, nil)
+		return s.kvEnqueue(t, changes, nil, idem, drops)
 	}
 	rev := s.lastLocked() + 1
 	for i := range changes {
 		changes[i].Revision = rev
 	}
-	c, err := s.wal.f.Enqueue(walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes})
+	rec := walRecord{Rev: rev, Time: s.logTimeLocked(t, changes), Type: recWrite, Changes: changes}
+	if idem != nil {
+		rec.Idem = idem.wal(false)
+	}
+	c, err := s.wal.f.Enqueue(rec)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -234,6 +258,10 @@ func (s *Store) abortLocked(err error) {
 		} else {
 			s.unindexChanges(w.rev, w.changes)
 		}
+		if w.idem != nil {
+			s.idemRemoveLocked(w.idem)
+		}
+		s.idemReturnDropsLocked(w.drops)
 		if !w.done || w.err == nil {
 			w.done, w.err = true, aborted
 		}

@@ -285,12 +285,19 @@ type ReadResult struct {
 type WriteRequest struct {
 	Updates       []store.Update
 	Preconditions []store.Precondition
+	// IdempotencyKey, when set, makes the write safe to retry: a retry
+	// with the same key and request is answered with the first attempt's
+	// result, marked Replayed, and a key used again for another request
+	// fails with store.ErrIdempotencyMismatch (store.WriteOnce).
+	IdempotencyKey string
 }
 
 // WriteResult reports where a write is visible: reads at At, or with
-// At.Token and AtLeastAsFresh, see it.
+// At.Token and AtLeastAsFresh, see it. Replayed is true for a retry of a
+// keyed write answered from its first attempt.
 type WriteResult struct {
-	At Snapshot
+	At       Snapshot
+	Replayed bool
 }
 
 // DeleteRequest deletes the relationships matching Filter in one revision:
@@ -303,15 +310,18 @@ type DeleteRequest struct {
 	Limit         int
 	AllowPartial  bool
 	Preconditions []store.Precondition
+	// IdempotencyKey is as in WriteRequest.
+	IdempotencyKey string
 }
 
 // DeleteResult reports a delete by filter: how many relationships it
 // removed, whether more still match, and where it is visible. A delete that
-// matched nothing reports the head it saw.
+// matched nothing reports the head it saw. Replayed is as in WriteResult.
 type DeleteResult struct {
-	Deleted int
-	Partial bool
-	At      Snapshot
+	Deleted  int
+	Partial  bool
+	At       Snapshot
+	Replayed bool
 }
 
 // Options configures a Local engine.
@@ -722,11 +732,11 @@ func (e *Local) Write(ctx context.Context, req WriteRequest) (out WriteResult, e
 	if err := ctx.Err(); err != nil {
 		return WriteResult{}, err
 	}
-	rev, err := e.st.Write(req.Updates, req.Preconditions)
+	rev, replayed, err := e.st.WriteOnce(req.IdempotencyKey, req.Updates, req.Preconditions)
 	if err != nil {
 		return WriteResult{}, err
 	}
-	return WriteResult{At: e.at(rev)}, nil
+	return WriteResult{At: e.at(rev), Replayed: replayed}, nil
 }
 
 // DeleteRelationships implements Engine. Like Write, a ctx that has already
@@ -745,9 +755,9 @@ func (e *Local) DeleteRelationships(ctx context.Context, req DeleteRequest) (out
 		return DeleteResult{}, err
 	}
 	res, err := e.st.DeleteByFilter(store.DeleteRequest{Filter: req.Filter, Limit: req.Limit,
-		AllowPartial: req.AllowPartial, Preconditions: req.Preconditions})
+		AllowPartial: req.AllowPartial, Preconditions: req.Preconditions, IdempotencyKey: req.IdempotencyKey})
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	return DeleteResult{Deleted: res.Deleted, Partial: res.Partial, At: e.at(res.Revision)}, nil
+	return DeleteResult{Deleted: res.Deleted, Partial: res.Partial, At: e.at(res.Revision), Replayed: res.Replayed}, nil
 }

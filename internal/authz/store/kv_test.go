@@ -29,6 +29,7 @@ import (
 var indexOnly = map[string]string{
 	"TestBadCaveatRecordsAreRefused":             "writes bad JSON log records",
 	"TestBadExpiringCheckpointIsRefused":         "writes bad JSON log checkpoints",
+	"TestBadIdempotencyRecordsAreRefused":        "writes bad JSON log records",
 	"TestBrokenLogRefusesWrites":                 "closes the log file under the store",
 	"TestCaveatRecovery":                         "reads the JSON log",
 	"TestConcurrentWritesUnderFaults":            "injects faults into the JSON log's writes",
@@ -44,6 +45,7 @@ var indexOnly = map[string]string{
 	"TestJudgedAfterInflightWrites":              "holds the JSON log's fsyncs",
 	"TestOpenFailsWhenCheckpointCannotBeWritten": "blocks the JSON log's checkpoint",
 	"TestRecovery":                               "expects a restart to checkpoint away history, which an MVCC keeps",
+	"TestRetryWaitsForInflightAttempt":           "holds and fails the JSON log's fsyncs",
 	"TestSchemaWriteWaitsForInflightWrites":      "holds the JSON log's fsyncs",
 	"TestTornTailIsDropped":                      "cuts the JSON log",
 	"TestWriteFaultsLeaveRecoverableLog":         "injects faults into the JSON log's writes",
@@ -91,7 +93,7 @@ func TestOnStorage(t *testing.T) {
 func TestIndexOnlyTestsExist(t *testing.T) {
 	inChild(t)
 	src := ""
-	for _, f := range []string{"caveat_test.go", "delete_test.go", "expiry_test.go", "fault_test.go", "group_test.go", "store_test.go"} {
+	for _, f := range []string{"caveat_test.go", "delete_test.go", "expiry_test.go", "fault_test.go", "group_test.go", "idempotency_test.go", "store_test.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

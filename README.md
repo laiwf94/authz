@@ -692,9 +692,9 @@ The authorization API (`authz serve`). All `/v1` endpoints take `Authorization: 
 |---|---|
 | `PUT /v1/schema` | Replace the schema. Refused if existing data would break it. With `?dry_run=true` it writes nothing and lists the `changes`, the `affected_permissions` and the `breaking_relationships` (up to `limit`, at most 1,000, with `breaking_count` for all). |
 | `GET /v1/schema` | Current schema in canonical form. |
-| `POST /v1/relationships/write` | Atomic batch of `touch` / `create` / `delete`, with optional preconditions. A touch or create may set `expires_at` (RFC 3339) and a `caveat` (`{"name":...,"context":{...}}`) the schema declares. Returns `written_at`. |
+| `POST /v1/relationships/write` | Atomic batch of `touch` / `create` / `delete`, with optional preconditions. A touch or create may set `expires_at` (RFC 3339) and a `caveat` (`{"name":...,"context":{...}}`) the schema declares. Returns `written_at`. Takes an `Idempotency-Key` (see below). |
 | `POST /v1/relationships/read` | Filtered, paged read at a snapshot; `caveats` and `expires_at` give each listed relationship's caveat and expiry, when any has one. |
-| `POST /v1/relationships/delete` | Delete everything matching a filter in one revision, up to `limit` (at most 1,000), with optional preconditions; `allow_partial` deletes the first `limit` in text order and answers `partial: true`. Returns `deleted` and `deleted_at`. |
+| `POST /v1/relationships/delete` | Delete everything matching a filter in one revision, up to `limit` (at most 1,000), with optional preconditions; `allow_partial` deletes the first `limit` in text order and answers `partial: true`. Returns `deleted` and `deleted_at`. Takes an `Idempotency-Key`. |
 | `POST /v1/check` | One permission check, with an optional caveat `context`. An answer that depends on caveat parameters nobody supplied is `{"allowed":false,"conditional":true,"missing":[...]}`. |
 | `POST /v1/check/bulk` | Up to 100 checks at one snapshot, each with its own `context`. |
 | `POST /v1/lookup/resources` | Objects of a type the subject can access, paged; with caveats, a `context`, and the objects that depend on missing parameters under `conditional`. |
@@ -712,9 +712,20 @@ Every read takes an optional `consistency`:
 | `at_exact_snapshot` + `token` | Exactly the token's snapshot, e.g. to page consistently. |
 | `fully_consistent` | The newest committed write. |
 
+A write or delete sent with an `Idempotency-Key` header (1 to 256 printable
+ASCII bytes, no spaces) commits at most once per key. A retry with the same
+key and body, after a timeout or a dropped connection, gets the first
+attempt's answer with `Idempotent-Replayed: true` and writes nothing; if
+the first attempt is still waiting for the disk, the retry waits for it.
+A keyed write always commits a revision, even when it changes nothing, so
+its answer can be replayed; refused writes are not recorded. Keys last for
+the retention window (`GRANTD_RETENTION` revisions) and survive restarts on
+both storage kinds. The same key with another body is refused with
+`idempotency_key_reused` 422.
+
 Errors look like `{"error":{"code":"invalid_argument","message":"...","request_id":"..."}}`
 with stable codes: `invalid_argument` 400, `unauthenticated` 401, `already_exists` 409,
-`snapshot_expired` 410, `failed_precondition` 412, `resource_exhausted` 422 (429 with
+`snapshot_expired` 410, `failed_precondition` 412, `idempotency_key_reused` 422, `resource_exhausted` 422 (429 with
 `Retry-After` when an API key's rate limit or the write queue, `GRANTD_MAX_PENDING_WRITES`,
 is full), `no_schema` 424, `unavailable` 503, `deadline_exceeded` 504.
 

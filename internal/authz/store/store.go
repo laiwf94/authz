@@ -13,6 +13,7 @@ import (
 	"github.com/laiwf94/authz/internal/authz/schema"
 	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/storage"
+	"github.com/laiwf94/authz/internal/platform/storage/wal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
@@ -241,6 +242,12 @@ type Store struct {
 	// commit.go).
 	inflight []*inflightWrite
 	barrier  chan struct{}
+	// The idempotency records in the retention window, by key and in
+	// revision order, and on an MVCC the keys of expired records whose
+	// rows the next commits delete (idempotency.go).
+	idem      map[string]*idemRecord
+	idemOrder []*idemRecord
+	idemDrop  map[string]struct{}
 	// The online checkpoints of the log (checkpoint.go).
 	cp checkpointer
 }
@@ -271,6 +278,11 @@ type Options struct {
 	// Scope is the tenant or organization of Storage whose relationships
 	// the store holds. The zero Scope is the Default tenant.
 	Scope tenant.Scope
+	// LogFile opens the files of the write-ahead log in Dir; nil opens
+	// them on the file system. A seam for tests that hold or fail the
+	// log's writes and fsyncs, as diskstore.Options.LogFile is for a disk
+	// store.
+	LogFile func(path string, flag int) (wal.File, error)
 }
 
 // testStorage, when set by a test, gives every Open without Storage one,
@@ -329,7 +341,7 @@ func Open(opts Options) (*Store, error) {
 	if opts.Dir == "" {
 		return s, nil
 	}
-	w, err := openWAL(opts.Dir, s.replay)
+	w, err := openWAL(opts.Dir, opts.LogFile, s.replay)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +349,8 @@ func Open(opts Options) (*Store, error) {
 	// Compact the log into a checkpoint so recovery time stays bounded.
 	// Relationships already expired at the head are left out of it.
 	headTime := s.headTimeLocked()
-	if err := w.checkpoint(s.head, headTime, s.schemaSrc, s.liveLocked(headTime)); err != nil {
+	s.idemExpireLocked()
+	if err := w.checkpoint(s.head, headTime, s.schemaSrc, s.liveLocked(headTime), s.idemCheckpointLocked(s.head)); err != nil {
 		w.close()
 		return nil, err
 	}
@@ -619,54 +632,83 @@ func (s *Store) lookup(r Relationship) *entry {
 // schema. It returns the revision at which the write is visible. A write
 // that changes nothing returns the current head.
 func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, error) {
+	rev, _, err := s.WriteOnce("", updates, preconds)
+	return rev, err
+}
+
+// WriteOnce is Write as the write named by idempotency key key (see
+// idempotency.go): a retry with the same key and request returns the
+// revision the first attempt committed, with replayed true, and writes
+// nothing; the same key with another request fails with
+// ErrIdempotencyMismatch. A keyed write always commits a revision. An
+// empty key is a plain Write.
+func (s *Store) WriteOnce(key string, updates []Update, preconds []Precondition) (rev Revision, replayed bool, err error) {
+	if key != "" {
+		if err := ValidIdempotencyKey(key); err != nil {
+			return 0, false, err
+		}
+	}
 	if len(updates) == 0 {
-		return 0, invalid("a write needs at least one update")
+		return 0, false, invalid("a write needs at least one update")
 	}
 	if len(updates) > MaxUpdatesPerWrite {
-		return 0, invalid("a write can have at most %d updates", MaxUpdatesPerWrite)
+		return 0, false, invalid("a write can have at most %d updates", MaxUpdatesPerWrite)
 	}
 	if len(preconds) > MaxPreconditions {
-		return 0, invalid("a write can have at most %d preconditions", MaxPreconditions)
+		return 0, false, invalid("a write can have at most %d preconditions", MaxPreconditions)
 	}
 	seen := make(map[string]bool, len(updates))
 	cavs := make([]*caveatVal, len(updates))
 	for i, u := range updates {
 		if u.Op != OpTouch && u.Op != OpCreate && u.Op != OpDelete {
-			return 0, invalid("update %d: op must be touch, create or delete", i)
+			return 0, false, invalid("update %d: op must be touch, create or delete", i)
 		}
 		if err := u.Relationship.Validate(); err != nil {
-			return 0, fmt.Errorf("update %d: %w", i, err)
+			return 0, false, fmt.Errorf("update %d: %w", i, err)
 		}
 		if err := validExpiry(u.ExpiresAt); err != nil {
-			return 0, fmt.Errorf("update %d: %w", i, err)
+			return 0, false, fmt.Errorf("update %d: %w", i, err)
 		}
 		if u.Op != OpDelete {
 			cv, err := normalizeCaveat(u.Caveat)
 			if err != nil {
-				return 0, fmt.Errorf("update %d: %w", i, err)
+				return 0, false, fmt.Errorf("update %d: %w", i, err)
 			}
 			cavs[i] = cv
 		}
 		k := u.Relationship.String()
 		if seen[k] {
-			return 0, invalid("update %d: %s appears more than once in the same write", i, k)
+			return 0, false, invalid("update %d: %s appears more than once in the same write", i, k)
 		}
 		seen[k] = true
 	}
 	for i, p := range preconds {
 		if err := p.Filter.Validate(); err != nil {
-			return 0, fmt.Errorf("precondition %d: %w", i, err)
+			return 0, false, fmt.Errorf("precondition %d: %w", i, err)
 		}
+	}
+	var idem *idemRecord
+	if key != "" {
+		idem = &idemRecord{key: key, fp: writeFingerprint(updates, cavs, preconds)}
 	}
 
 	for {
 		s.mu.Lock()
 		s.awaitBarrierLocked()
+		if idem != nil {
+			prior, done, err := s.idemBeginLocked(idem)
+			if err != nil || done {
+				return prior.rev, done, err
+			}
+			if prior == nil {
+				continue
+			}
+		}
 		changes, err := s.judgeWriteLocked(updates, cavs, preconds)
-		if err != nil || len(changes.changes) == 0 {
+		if err != nil || (len(changes.changes) == 0 && idem == nil) {
 			if !retryable(err) {
 				s.mu.Unlock()
-				return 0, err
+				return 0, false, err
 			}
 			// A write that changes nothing, or fails on what is there,
 			// answers only once the writes it was judged after are on
@@ -676,16 +718,51 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 				continue
 			}
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
-			return rev, nil
+			return rev, false, nil
 		}
-		rev, err := s.commitUnlock(changes.t, changes.changes)
+		rev, err := s.commitUnlock(changes.t, changes.changes, idem.fresh())
 		if err == errRequeue {
 			continue
 		}
-		return rev, err
+		return rev, false, err
 	}
+}
+
+// idemBeginLocked looks up a keyed write's record, with s.mu held. done
+// is true when the write is answered, with s.mu released: by prior, a
+// replay, or by err. A nil prior with done false means it waited for an
+// in-flight first attempt, with s.mu released, and must look again.
+// Otherwise prior is the write itself, a first attempt, and s.mu is still
+// held.
+func (s *Store) idemBeginLocked(idem *idemRecord) (prior *idemRecord, done bool, err error) {
+	rec, state, err := s.idemLookupLocked(idem.key, idem.fp)
+	switch {
+	case err != nil:
+		s.mu.Unlock()
+		return &idemRecord{}, true, err
+	case state == idemReplay:
+		s.mu.Unlock()
+		return rec, true, nil
+	case state == idemInFlight:
+		// Whether the first attempt commits or fails, look again once it
+		// has settled.
+		s.settleUnlock()
+		return nil, false, nil
+	}
+	return idem, false, nil
+}
+
+// fresh is a copy of the record for one attempt, so a failed attempt's
+// copy, which the store may still hold until it is taken back, is never
+// the next attempt's. A nil record stays nil.
+func (rec *idemRecord) fresh() *idemRecord {
+	if rec == nil {
+		return nil
+	}
+	c := *rec
+	return &c
 }
 
 // judged is a write's changes and the commit time they were judged at.
@@ -800,6 +877,9 @@ type DeleteRequest struct {
 	AllowPartial bool
 	// Preconditions must hold at the moment of the delete, as in Write.
 	Preconditions []Precondition
+	// IdempotencyKey, when set, names the delete so a retry is answered
+	// with the first attempt's result, as WriteOnce does for writes.
+	IdempotencyKey string
 }
 
 // DeleteResult reports a delete by filter.
@@ -813,6 +893,9 @@ type DeleteResult struct {
 	// call hit Limit with AllowPartial set. Calling again deletes the next
 	// ones.
 	Partial bool
+	// Replayed is true when the result is a keyed delete's first
+	// attempt's, returned to a retry without deleting anything.
+	Replayed bool
 }
 
 // DeleteByFilter removes the relationships alive at the head that match
@@ -839,12 +922,31 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 			return DeleteResult{}, fmt.Errorf("precondition %d: %w", i, err)
 		}
 	}
+	var idem *idemRecord
+	if req.IdempotencyKey != "" {
+		if err := ValidIdempotencyKey(req.IdempotencyKey); err != nil {
+			return DeleteResult{}, err
+		}
+		idem = &idemRecord{key: req.IdempotencyKey, fp: deleteFingerprint(req, limit)}
+	}
 
 	for {
 		s.mu.Lock()
 		s.awaitBarrierLocked()
+		if idem != nil {
+			prior, done, err := s.idemBeginLocked(idem)
+			if err != nil {
+				return DeleteResult{}, err
+			}
+			if done {
+				return DeleteResult{Revision: prior.rev, Deleted: prior.deleted, Partial: prior.partial, Replayed: true}, nil
+			}
+			if prior == nil {
+				continue
+			}
+		}
 		j, partial, err := s.judgeDeleteLocked(req, limit)
-		if err != nil || len(j.changes) == 0 {
+		if err != nil || (len(j.changes) == 0 && idem == nil) {
 			if !retryable(err) {
 				s.mu.Unlock()
 				return DeleteResult{}, err
@@ -858,7 +960,11 @@ func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
 			}
 			return DeleteResult{Revision: rev}, nil
 		}
-		rev, err := s.commitUnlock(j.t, j.changes)
+		rec := idem.fresh()
+		if rec != nil {
+			rec.deleted, rec.partial = len(j.changes), partial
+		}
+		rev, err := s.commitUnlock(j.t, j.changes, rec)
 		if err == errRequeue {
 			continue
 		}
@@ -1071,6 +1177,7 @@ func (s *Store) commitLocked(prev, rev Revision) {
 	if rev/gcEvery > prev/gcEvery && rev > s.retention {
 		s.gcLocked(rev - s.retention)
 	}
+	s.idemExpireLocked()
 }
 
 // gcLocked drops the history before newMin: versions deleted at or before
@@ -1482,6 +1589,9 @@ func (s *Store) replay(rec walRecord) error {
 		}
 		s.applyChanges(rec.Rev, rec.Time, changes)
 		s.changes = nil
+		if err := s.idemReplayCheckpoint(rec); err != nil {
+			return err
+		}
 	case recSchema:
 		sc, err := schema.Parse(rec.Schema)
 		if err != nil {
@@ -1502,7 +1612,20 @@ func (s *Store) replay(rec walRecord) error {
 			}
 			rec.Changes[i].Caveat, rec.Changes[i].cav = cv.caveat(), cv
 		}
+		var idem *idemRecord
+		if rec.Idem != nil {
+			if rec.Idem.Rev != 0 {
+				return fmt.Errorf("write record %d: idempotency record names revision %d", rec.Rev, rec.Idem.Rev)
+			}
+			var err error
+			if idem, err = idemFromWAL(*rec.Idem, rec.Rev); err != nil {
+				return fmt.Errorf("write record %d: %v", rec.Rev, err)
+			}
+		}
 		s.applyChanges(rec.Rev, rec.Time, rec.Changes)
+		if idem != nil {
+			s.idemAddLocked(idem)
+		}
 	default:
 		return fmt.Errorf("unknown log record type %q", rec.Type)
 	}

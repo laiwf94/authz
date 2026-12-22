@@ -274,6 +274,9 @@ func (s *Store) openKV(ts *tenant.Store, scope tenant.Scope) error {
 		}
 		s.times = append(s.times, lastT)
 	}
+	if err := s.kvLoadIdem(); err != nil {
+		return err
+	}
 	return s.kvView(s.head, func(tx *tenant.Tx) error {
 		v, ok, err := tx.Get(storage.SpaceSchemas, schemaRow...)
 		if err != nil || !ok {
@@ -308,7 +311,7 @@ func (s *Store) kvView(rev Revision, fn func(*tenant.Tx) error) error {
 // and commit time t as one tenant transaction, and returns the store
 // revision it committed. Nothing may be in flight.
 func (s *Store) kvCommit(t int64, changes []Change, src *string) (Revision, error) {
-	rev, wait, err := s.kvEnqueue(t, changes, src)
+	rev, wait, err := s.kvEnqueue(t, changes, src, nil, nil)
 	if err != nil {
 		return 0, storageErr(err)
 	}
@@ -332,7 +335,11 @@ func (s *Store) kvCommit(t int64, changes []Change, src *string) (Revision, erro
 // of an in-flight commit it was judged after, once the MVCC has taken that
 // one back. Errors are the MVCC's: one wrapping storage.ErrConflict means
 // the write must be judged again once the in-flight writes settle.
-func (s *Store) kvEnqueue(t int64, changes []Change, src *string) (Revision, func() error, error) {
+//
+// idem, when not nil, is the write's idempotency record and drops the
+// keys of expired idempotency rows to delete; both go into the same
+// transaction.
+func (s *Store) kvEnqueue(t int64, changes []Change, src *string, idem *idemRecord, drops []string) (Revision, func() error, error) {
 	after := s.kvLast
 	if n := len(s.inflight); n > 0 {
 		after = storage.Revision(s.inflight[n-1].rev) + s.base
@@ -356,6 +363,9 @@ func (s *Store) kvEnqueue(t int64, changes []Change, src *string) (Revision, fun
 			if err := tx.Put(storage.SpaceSchemas, []byte(*src), schemaRow...); err != nil {
 				return err
 			}
+		}
+		if err := kvIdemTx(tx, idem, drops); err != nil {
+			return err
 		}
 		if !s.based {
 			if err := tx.Put(storage.SpaceSchemas, binary.BigEndian.AppendUint64(nil, uint64(s.base)), baseRow...); err != nil {

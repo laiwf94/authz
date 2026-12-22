@@ -560,6 +560,9 @@ func (f *Fake) Write(ctx context.Context, req engine.WriteRequest) (engine.Write
 }
 
 func validateWrite(req engine.WriteRequest) error {
+	if req.IdempotencyKey != "" {
+		return engine.InvalidArgument("the fake engine does not take idempotency keys")
+	}
 	if len(req.Updates) == 0 {
 		return fmt.Errorf("%w: a write needs at least one update", store.ErrInvalid)
 	}
@@ -653,6 +656,9 @@ func (f *Fake) DeleteRelationships(ctx context.Context, req engine.DeleteRequest
 	}
 	if err := validatePreconditions(req.Preconditions); err != nil {
 		return engine.DeleteResult{}, err
+	}
+	if req.IdempotencyKey != "" {
+		return engine.DeleteResult{}, engine.InvalidArgument("the fake engine does not take idempotency keys")
 	}
 	limit := req.Limit
 	if limit == 0 {

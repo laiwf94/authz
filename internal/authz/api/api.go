@@ -43,6 +43,11 @@ const (
 	maxWatchChanges   = 1000
 	requestIDHeader   = "X-Request-Id"
 	maxRequestIDBytes = 128
+	// A relationship write or delete with an Idempotency-Key is committed
+	// at most once per key; a retry is answered with the first attempt's
+	// result and Idempotent-Replayed: true (store.WriteOnce).
+	idempotencyKeyHeader     = "Idempotency-Key"
+	idempotentReplayedHeader = "Idempotent-Replayed"
 )
 
 // MinKeyLength is the shortest API key New accepts.
@@ -431,6 +436,8 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, ae.status, ae.code, ae.msg)
 	case errors.As(err, &mbe):
 		writeError(w, r, http.StatusRequestEntityTooLarge, "invalid_argument", fmt.Sprintf("request body is larger than %d bytes", MaxBodyBytes))
+	case errors.Is(err, store.ErrIdempotencyMismatch):
+		writeError(w, r, http.StatusUnprocessableEntity, "idempotency_key_reused", err.Error())
 	case errors.Is(err, engine.ErrInvalidArgument), errors.Is(err, store.ErrInvalid), errors.Is(err, check.ErrUnknownType), errors.Is(err, check.ErrUnknownName),
 		errors.Is(err, token.ErrInvalid), errors.Is(err, check.ErrCaveat):
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", err.Error())
@@ -668,11 +675,18 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer release()
-	res, err := s.eng.Write(r.Context(), engine.WriteRequest{Updates: updates, Preconditions: body.Preconditions})
+	res, err := s.eng.Write(r.Context(), engine.WriteRequest{Updates: updates, Preconditions: body.Preconditions,
+		IdempotencyKey: r.Header.Get(idempotencyKeyHeader)})
 	if err != nil {
 		return err
 	}
 	at := res.At.Token
+	if res.Replayed {
+		// The first attempt was audited when it committed.
+		w.Header().Set(idempotentReplayedHeader, "true")
+		writeJSON(w, http.StatusOK, map[string]string{"written_at": at})
+		return nil
+	}
 	p := audit.RelationshipsWritten{Revision: at, Preconditions: len(body.Preconditions)}
 	for _, u := range updates {
 		switch u.Op {
@@ -708,11 +722,16 @@ func (s *Server) deleteByFilter(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer release()
 	res, err := s.eng.DeleteRelationships(r.Context(), engine.DeleteRequest{Filter: body.Filter, Limit: body.Limit,
-		AllowPartial: body.AllowPartial, Preconditions: body.Preconditions})
+		AllowPartial: body.AllowPartial, Preconditions: body.Preconditions, IdempotencyKey: r.Header.Get(idempotencyKeyHeader)})
 	if err != nil {
 		return err
 	}
 	at := res.At.Token
+	if res.Replayed {
+		w.Header().Set(idempotentReplayedHeader, "true")
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": res.Deleted, "partial": res.Partial, "deleted_at": at})
+		return nil
+	}
 	s.record(r.Context(), audit.Envelope{Action: "relationships.delete"},
 		audit.RelationshipsWritten{Revision: at, Delete: res.Deleted, Preconditions: len(body.Preconditions)})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": res.Deleted, "partial": res.Partial, "deleted_at": at})

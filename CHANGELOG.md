@@ -176,6 +176,15 @@ link the roadmap issue they come from.
   checks a loaded store end to end across a write and a restart. The
   bench workflow runs it, and `authzgate limits` holds 10M check latency,
   RSS, size and open time to limits.
+- **Idempotency keys on relationship writes**
+  ([#92](https://github.com/laiwf94/authz/issues/92)).
+  `POST /v1/relationships/write` and `POST /v1/relationships/delete` take an
+  `Idempotency-Key` header. A retry with the same key and body gets the
+  first attempt's answer with `Idempotent-Replayed: true` and writes
+  nothing, waiting for the first attempt if it is still on its way to disk;
+  the same key with another body is `idempotency_key_reused` (422). Keys
+  last for `GRANTD_RETENTION` revisions and survive restarts and
+  checkpoints with `GRANTD_STORAGE=log` and `disk`.
 - The authorization store, the agents gateway's approvals and pins, and
   sign-in sessions sit on one storage interface (`storage.MVCC`), with a
   conformance suite run against the memory and disk stores. The disk store
