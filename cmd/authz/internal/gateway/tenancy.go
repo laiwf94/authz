@@ -135,7 +135,7 @@ func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string,
 		o := timeouts
 		o.Storage, o.Scope = ts, sc
 		return session.Open(o)
-	}, Config: objs.Config}
+	}, Config: objs.Config, Objects: objs}
 	return ss, nil
 }
 

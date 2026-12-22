@@ -59,6 +59,10 @@ func mixedEvents() []struct {
 		{Envelope{Subject: "wiki", Action: "access", Decision: Deny}, AccessDenied{Reason: "group", App: "wiki"}},
 		{Envelope{Actor: "alice", Action: "logout", CorrelationID: cid}, Logout{Provider: "corp", Session: "s_1"}},
 		{Envelope{Action: "config.load"}, ConfigLoaded{Providers: 1, Apps: 2}},
+		{Envelope{Tenant: "acme", Actor: "admin", Subject: "app:wiki", Action: "tenant_config.put"},
+			TenantConfigWritten{Kind: "app", ID: "wiki", Revision: 7}},
+		{Envelope{Tenant: "acme", Actor: "admin", Subject: "provider:corp", Action: "tenant_config.delete", Decision: Deny},
+			TenantConfigRejected{Kind: "provider", ID: "corp", Reason: "invalid_config", Error: "$.apps[0].providers[0]: no such provider"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }

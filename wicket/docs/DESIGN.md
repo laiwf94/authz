@@ -730,7 +730,9 @@ The audit log is one JSON line per event with `"audit":true`:
 token or SAML logout message, with its reason), `session_revoked`, `session_ended` (a session the
 provider refused or could not vouch for at revalidation, or ended with a
 back-channel logout or a SAML LogoutRequest, with its reason),
-`config_loaded`, `config_load_failed`.
+`config_loaded`, `config_load_failed`, `tenant_config_written`,
+`tenant_config_rejected` (writes to a tenant's own providers and apps on
+the admin API).
 Entries carry the request id, provider, subject, email, public session id and
 client address. They contain personal data; the session log does too, and is
 created with mode 0600.

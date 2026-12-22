@@ -214,6 +214,49 @@ func (s *Store) DeleteApp(base *config.Config, tenantID, id string) (storage.Rev
 	})
 }
 
+// Replace makes objs the tenant's own objects, all of them: stored
+// objects it does not list are removed, in the same commit, checked as
+// every write is. It is how a tenant moves from the file's providers and
+// apps to its own, which one object at a time cannot do: the tenant's
+// first provider replaces the file's providers the file's apps accept,
+// and an app accepting a provider the file lacks is refused. Empty objs
+// removes every object, serving the tenant as the file says. Two objects
+// of one kind with the same ID are refused.
+func (s *Store) Replace(base *config.Config, tenantID string, objs Objects) (storage.Revision, error) {
+	if err := unique(objs); err != nil {
+		return 0, err
+	}
+	return s.change(base, tenantID, func(o *Objects) error {
+		o.Providers, o.Apps = nil, nil
+		for _, p := range objs.Providers {
+			o.Providers = put(o.Providers, p, func(x config.Provider) string { return x.ID })
+		}
+		for _, a := range objs.Apps {
+			o.Apps = put(o.Apps, a, func(x config.App) string { return x.ID })
+		}
+		return nil
+	})
+}
+
+// unique refuses objects of one kind that share an ID.
+func unique(o Objects) error {
+	seen := map[string]bool{}
+	for _, p := range o.Providers {
+		if seen[p.ID] {
+			return fmt.Errorf("%w: provider %q is listed twice", ErrInvalid, p.ID)
+		}
+		seen[p.ID] = true
+	}
+	clear(seen)
+	for _, a := range o.Apps {
+		if seen[a.ID] {
+			return fmt.Errorf("%w: app %q is listed twice", ErrInvalid, a.ID)
+		}
+		seen[a.ID] = true
+	}
+	return nil
+}
+
 // Seed stores the objects the file lists for a tenant: each one is
 // stored, replacing the stored object with its ID, and stored objects the
 // file does not list are kept. It writes nothing when every listed object

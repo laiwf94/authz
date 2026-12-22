@@ -127,7 +127,7 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 	t.Cleanup(func() { sessions.Close() })
 	so := h.srv.opts
 	so.Sessions, so.Metrics = sessions, metrics.New()
-	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open, Config: th.config}
+	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open, Config: th.config, Objects: th.objects}
 	srv, err := New(so)
 	if err != nil {
 		t.Fatal(err)

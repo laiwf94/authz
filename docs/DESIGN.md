@@ -3871,7 +3871,47 @@ SpaceConfig <tenant> "" "seq"            -> writes committed, decimal
 `TestIsolation` and `TestCorruptRows` (internal/authn/tenantconfig),
 `TestScoped` and `TestTenantObjectProblems` (internal/authn/config) and
 `TestTenantObjectsSeeded` (cmd/authz/internal/gateway) cover this.
-An admin API for the objects is the next task.
+
+**Admin API.** The gateway's admin listener serves the objects
+(`Tenancy.Objects`), by tenant ID (an organization has none of its own):
+
+| Call | Does |
+|---|---|
+| `GET /admin/tenants/{tenant}/config` | all the tenant's objects |
+| `PUT /admin/tenants/{tenant}/config` `{"providers","apps"}` | `Store.Replace`: exactly these, one commit |
+| `GET /admin/tenants/{tenant}/providers`, `/apps` | one kind |
+| `PUT /admin/tenants/{tenant}/providers/{id}`, `/apps/{id}` | `PutProvider`, `PutApp` |
+| `DELETE /admin/tenants/{tenant}/providers/{id}`, `/apps/{id}` | `DeleteProvider`, `DeleteApp` |
+
+- **Checked against the running file.** Writes are checked against the
+  configuration the server runs (`rt.cfg`), so a stored set is always
+  one the next build accepts. A refusal is 400 `invalid_config` with
+  `problems` (path in the composed document, severity, message; at most
+  100), a missing object 404 `not_found`, and a tenant the registry does
+  not hold or has disabled 404 `tenant_not_found` or 403
+  `tenant_disabled`, as its public requests are. A committed write calls
+  `TenantChanged`, so the next request is served with it.
+- **Replace.** One object at a time cannot move a tenant off the file:
+  its first provider replaces the file's providers that the file's apps
+  accept, and an app accepting a provider the file lacks is refused.
+  `Replace` sets both lists at once, removing objects it does not list;
+  `{}` serves the tenant as the file says again. An ID listed twice is
+  refused.
+- **Bodies.** A provider or app as the file writes it, unknown members
+  refused, so a `client_secret` is refused rather than stored; an object
+  without `id` takes the path's, one with another is 400. Bodies are
+  bounded at 1 MiB (`MaxConfigObjectBody`), as apps hold their rules.
+- **Audit.** `authn.tenant_config_written` (kind `provider`, `app` or
+  `config`, id, revision) and `authn.tenant_config_rejected` (with
+  `reason` `invalid_config` or `not_found` and the problems), envelope
+  tenant, actor `admin`, subject `provider:<id>`, `app:<id>` or
+  `config`, action `tenant_config.put`, `.delete` or `.replace`.
+
+`TestTenantObjectsAdmin`, `TestTenantObjectsAdminRefusals` and
+`TestTenantObjectsAdminWithoutTenancy` (internal/authn/server),
+`TestReplace` (internal/authn/tenantconfig) and
+`TestRunTenantObjectsAdmin` (cmd/authz/internal/gateway, through the
+gateway's listeners across a restart) cover it.
 
 ### Serving each tenant with its own configuration
 

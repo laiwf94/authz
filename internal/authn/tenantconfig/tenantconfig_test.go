@@ -510,3 +510,68 @@ func TestOnChange(t *testing.T) {
 	}
 	want("0globex", "1globex", "0acme", "1acme")
 }
+
+// TestReplace (#91): Replace sets a tenant's objects to exactly those
+// given in one checked commit, which is how a tenant moves from the
+// file's providers to its own: one object at a time cannot, since its
+// first provider would strand the file's apps.
+func TestReplace(t *testing.T) {
+	base := baseConfig(t)
+	_, cs := newStores(t, nil)
+	changes := 0
+	cs.OnChange(func(string) { changes++ })
+
+	// The first provider of its own alone strands the file's app.
+	if _, err := cs.PutProvider(base, "acme", oidcProvider("own")); !errors.Is(err, tenantconfig.ErrInvalid) {
+		t.Fatalf("lone provider: %v", err)
+	}
+	own := tenantconfig.Objects{Providers: []config.Provider{oidcProvider("own"), oidcProvider("aux")},
+		Apps: []config.App{app("wiki", "wiki.acme.com", "own")}}
+	if _, err := cs.Replace(base, "acme", own); err != nil {
+		t.Fatal(err)
+	}
+	o, err := cs.Objects("acme")
+	if err != nil || providerIDs(o.Providers) != "aux,own" || appIDs(o.Apps) != "wiki" {
+		t.Fatalf("after replace: %+v %v", o, err)
+	}
+	// The same set again writes nothing.
+	if _, err := cs.Replace(base, "acme", own); err != nil || changes != 1 {
+		t.Fatalf("same set: %v, %d changes", err, changes)
+	}
+	// Objects it does not list are removed.
+	if _, err := cs.Replace(base, "acme", tenantconfig.Objects{Providers: own.Providers[:1], Apps: []config.App{app("wiki", "wiki.acme.com", "own")}}); err != nil {
+		t.Fatal(err)
+	}
+	if o, _ = cs.Objects("acme"); providerIDs(o.Providers) != "own" {
+		t.Fatalf("not removed: %+v", o)
+	}
+	// A set that does not compose, or names an ID twice, changes nothing.
+	for name, objs := range map[string]tenantconfig.Objects{
+		"stranded app": {Providers: []config.Provider{oidcProvider("aux")}, Apps: []config.App{app("wiki", "wiki.acme.com", "own")}},
+		"twice":        {Providers: []config.Provider{oidcProvider("own"), oidcProvider("own")}},
+		"apps twice":   {Apps: []config.App{app("a", "a.acme.com", "corp"), app("a", "b.acme.com", "corp")}},
+	} {
+		var ps config.Problems
+		_, err := cs.Replace(base, "acme", objs)
+		if !errors.Is(err, tenantconfig.ErrInvalid) || (name == "stranded app" && !errors.As(err, &ps)) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if o, _ = cs.Objects("acme"); providerIDs(o.Providers) != "own" || appIDs(o.Apps) != "wiki" || changes != 2 {
+		t.Fatalf("refused sets changed %+v (%d changes)", o, changes)
+	}
+	// Other tenants are untouched; an empty set serves acme as the file
+	// says.
+	if o, _ = cs.Objects("globex"); !o.Empty() {
+		t.Fatalf("globex %+v", o)
+	}
+	if _, err := cs.Replace(base, "acme", tenantconfig.Objects{}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := cs.Config(base, tenant.In("acme")); err != nil || cfg != base {
+		t.Fatalf("emptied: %v %p", err, cfg)
+	}
+	if _, err := cs.Replace(base, "initech", own); !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("unknown tenant: %v", err)
+	}
+}

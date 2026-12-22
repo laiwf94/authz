@@ -15,6 +15,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
+	"github.com/laiwf94/authz/internal/authn/tenantconfig"
 	"github.com/laiwf94/authz/internal/platform/audit"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -60,6 +61,12 @@ type Tenancy struct {
 	// tenant_unavailable for tenantRetry, then the next request tries
 	// again. Nil serves every tenant with the file's configuration.
 	Config func(base *config.Config, sc tenant.Scope) (*config.Config, error)
+	// Objects, when set, are the tenants' own configuration objects the
+	// admin API lists, stores and removes under /admin/tenants/{tenant}/
+	// (providers, apps), each write checked against the running file
+	// configuration. The store's OnChange should call TenantChanged and
+	// Config should read from it. Nil answers those calls with 404.
+	Objects *tenantconfig.Store
 }
 
 // tenantRetry is how long a tenant whose configuration could not be

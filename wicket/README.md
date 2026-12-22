@@ -251,6 +251,11 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `POST /admin/sessions/revoke` `{"subject","provider","tenant"}` | Revoke all of a user's sessions. |
 | `POST /admin/reload` | Reload the config file; on any error the running one stays (also on `SIGHUP`). |
 | `POST /admin/explain` `{"url","method","session", "identity" or "access_token","tenant"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
+| `GET /admin/tenants/{tenant}/config` | The tenant's own providers and apps, as stored. |
+| `PUT /admin/tenants/{tenant}/config` `{"providers","apps"}` | Make these the tenant's own objects, all of them, in one checked write; `{}` serves it with the file's again. |
+| `GET /admin/tenants/{tenant}/providers`, `.../apps` | The tenant's own providers, or apps. |
+| `PUT /admin/tenants/{tenant}/providers/{id}`, `.../apps/{id}` | Store one provider or app (the body, as the file writes it). |
+| `DELETE /admin/tenants/{tenant}/providers/{id}`, `.../apps/{id}` | Remove one. |
 | `GET /metrics` | Prometheus metrics. |
 
 With tenancy on, `tenant` (`acme` or `acme/eng`) makes a call work on
@@ -258,6 +263,17 @@ that tenant's or organization's sessions, and explain answers at its
 address; without it, a call works on the default tenant's. A tenant that
 is missing, disabled or cannot be opened is refused with 404
 `tenant_not_found`, 403 `tenant_disabled` or 503 `tenant_unavailable`.
+
+A tenant's own providers and apps replace the file's for that tenant
+(and its organizations) as soon as they are written. Every write is
+checked with the tenant's objects after it composed with the file, and
+refused with 400 `invalid_config` and the `problems` (path, severity,
+message) when they would not serve; a provider names its secret with
+`client_secret_env` or `client_secret_file`, never the secret itself.
+Since a tenant's first provider replaces the file's providers the file's
+apps accept, a tenant moves to its own with one `PUT .../config` holding
+both. Each write is audited as `authn.tenant_config_written` or
+`authn.tenant_config_rejected` with the tenant.
 
 Each tenant's address is a SAML service provider of its own: at
 `https://login.example.com/t/acme` the partner provider's entity ID is

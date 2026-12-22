@@ -138,6 +138,28 @@ type ConfigLoadFailed struct {
 	Error string `json:"error"`
 }
 
+// TenantConfigWritten is a write to a tenant's own configuration objects
+// through the admin API: a provider or an app stored or removed, or the
+// whole set replaced. Envelope: tenant, actor "admin", subject
+// "provider:<id>", "app:<id>" or "config", action "tenant_config.put",
+// "tenant_config.delete" or "tenant_config.replace".
+type TenantConfigWritten struct {
+	Kind     string `json:"kind"`         // provider, app or config
+	ID       string `json:"id,omitempty"` // none for config
+	Revision uint64 `json:"revision"`
+}
+
+// TenantConfigRejected is a write to a tenant's configuration objects
+// the admin API refused: the objects after it do not compose with the
+// file, or the object to delete does not exist. Envelope as for
+// TenantConfigWritten, decision deny.
+type TenantConfigRejected struct {
+	Kind   string `json:"kind"`
+	ID     string `json:"id,omitempty"`
+	Reason string `json:"reason"`          // invalid_config, not_found
+	Error  string `json:"error,omitempty"` // the problems, for invalid_config
+}
+
 // --- agents track (toolgate, authz mcp) ---
 
 // ToolCall is one stage of a tool call: refused, started or completed.
@@ -362,6 +384,9 @@ const (
 	EventConfigLoaded     = "authn.config_loaded"
 	EventConfigLoadFailed = "authn.config_load_failed"
 
+	EventTenantConfigWritten  = "authn.tenant_config_written"
+	EventTenantConfigRejected = "authn.tenant_config_rejected"
+
 	EventToolCall          = "tool_call"
 	EventResourceRead      = "resource_read"
 	EventApprovalRequested = "approval_requested"
@@ -391,6 +416,8 @@ func (SessionEnded) AuditEvent() string         { return EventSessionEnded }
 func (AccessDenied) AuditEvent() string         { return EventAccessDenied }
 func (ConfigLoaded) AuditEvent() string         { return EventConfigLoaded }
 func (ConfigLoadFailed) AuditEvent() string     { return EventConfigLoadFailed }
+func (TenantConfigWritten) AuditEvent() string  { return EventTenantConfigWritten }
+func (TenantConfigRejected) AuditEvent() string { return EventTenantConfigRejected }
 func (ToolCall) AuditEvent() string             { return EventToolCall }
 func (ResourceRead) AuditEvent() string         { return EventResourceRead }
 func (ApprovalRequested) AuditEvent() string    { return EventApprovalRequested }
@@ -423,6 +450,8 @@ func Defs() []Def {
 		{TrackAuthn, AccessDenied{}, NeedSubject | NeedAction | NeedDecision},
 		{TrackAuthn, ConfigLoaded{}, NeedAction},
 		{TrackAuthn, ConfigLoadFailed{}, NeedAction},
+		{TrackAuthn, TenantConfigWritten{}, NeedActor | NeedSubject | NeedAction},
+		{TrackAuthn, TenantConfigRejected{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},
