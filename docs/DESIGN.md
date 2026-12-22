@@ -4102,6 +4102,39 @@ delivery waiting for a missing or short secret; and two senders on two
 buses over one store, where every event arrives in order and a repeat is
 only ever one already delivered.
 
+`delivery_test.go` holds the guarantees end to end:
+
+- **At least once across leader changes.** Three publishers queue 240
+  events for four subscriptions (everything, a CEL filter, one tenant, and
+  a receiver that refuses every seventh event and answers 503 to every
+  fifth the first time) while 15 leaders in turn deliver them, each a new
+  bus and sender, on a reopened store for the disk store. Each is stopped
+  at one of three points, five times each: while the receiver holds a
+  delivery, just after an acknowledgement, and while waiting to retry. The
+  requests go to the receiver in the sender's goroutine, so nothing a
+  stopped leader sent can reach the receiver after its successor's first
+  delivery. Every selected event arrives; the refused ones are dead letters
+  exactly once, with their status; each arrival is the next event in the
+  queue or the one before it again, with the same `webhook-id` and the same
+  body bytes; each publisher's events keep their order; and repeated
+  acceptances lie between the deliveries stopped inside the receiver with a
+  2xx (each repeated for certain) and one per handover per subscription.
+- **Order per subscription.** A receiver that stalls inside a delivery, and
+  one that refuses an event five times, hold up only their own queues: the
+  others are delivered in order meanwhile, and each resumes in order.
+- **Signatures over the raw body.** `SignWebhook` and `VerifyWebhook`
+  match the Standard Webhooks reference vector. Over TLS, through the
+  egress guard and during a master key rotation, a receiver holding only
+  the old key verifies a delivery with `VerifyWebhook` and with a check
+  written from the scheme alone. The same body decoded and encoded again
+  (key order, an exponent, an escape) does not verify; nor does it replayed
+  after the tolerance or to another subscription's endpoint; and a body
+  changed in transit is refused with 401 and dead-lettered after one try.
+
+Changing the sender to acknowledge before the receiver answers, to deliver
+a batch out of order, to acknowledge what a stopping leader sent, or to
+sign other bytes than it sends each fails these tests.
+
 ### Delivery metrics and lag
 
 `events.Monitor` (`monitor.go`) reports what the stream is doing on the
