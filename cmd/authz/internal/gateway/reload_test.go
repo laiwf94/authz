@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/part"
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authn/session"
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
@@ -31,6 +32,11 @@ import (
 // whose contents are the section's wicket members, is a member of the
 // gateway section under its lower-case name.
 func TestSectionHasEveryVariable(t *testing.T) {
+	shipMembers := map[string]bool{}
+	for f := range reflect.TypeFor[part.ShipSettings]().Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		shipMembers[name] = true
+	}
 	members := map[string]bool{}
 	st := reflect.TypeFor[Settings]()
 	for i := range st.NumField() {
@@ -45,12 +51,20 @@ func TestSectionHasEveryVariable(t *testing.T) {
 			continue
 		}
 		seen[v] = true
-		if !members[strings.ToLower(strings.TrimPrefix(v, "WICKET_"))] {
+		name := strings.ToLower(strings.TrimPrefix(v, "WICKET_"))
+		if sub, ok := strings.CutPrefix(name, "audit_ship_"); ok {
+			// The WICKET_AUDIT_SHIP_ variables are the members of audit_ship.
+			if !members["audit_ship"] || !shipMembers[sub] {
+				t.Errorf("%s has no member in the gateway section's audit_ship", v)
+			}
+			continue
+		}
+		if !members[name] {
 			t.Errorf("%s has no member in the gateway section", v)
 		}
 	}
-	if len(seen) != 25 {
-		t.Errorf("%d WICKET_ settings documented, want 25: %v", len(seen), seen)
+	if len(seen) != 25+len(shipMembers) {
+		t.Errorf("%d WICKET_ settings documented, want 25 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
 	}
 }
 
@@ -69,6 +83,8 @@ func TestSectionSettingsMatchVariables(t *testing.T) {
 		"WICKET_SESSION_FILE": "/var/lib/s.log", "WICKET_SIGNING_KEYS": keyFile, "WICKET_TRUSTED_PROXIES": "10.0.0.0/8,192.168.0.0/16",
 		"WICKET_LOGIN_RATE": "60", "WICKET_LOG_LEVEL": "debug", "WICKET_AUDIT_LOG": "/var/log/audit",
 		"WICKET_DRAIN_DELAY": "5s", "WICKET_DRAIN_TIMEOUT": "40s",
+		"WICKET_AUDIT_SHIP_URL": "http://10.0.0.9:8470", "WICKET_AUDIT_SHIP_LOG": "node-1-gateway",
+		"WICKET_AUDIT_SHIP_SECRET": strings.Repeat("s", 32), "WICKET_AUDIT_SHIP_PRIVATE_NETWORKS": "10.0.0.0/8",
 	}
 	want, err := loadSettings(env(vars))
 	if err != nil {
@@ -79,9 +95,11 @@ func TestSectionSettingsMatchVariables(t *testing.T) {
 	  "addr": ":8443", "admin_addr": "0.0.0.0:9443", "admin_token": {"env": "AT"},
 	  "session_file": "/var/lib/s.log", "signing_keys": [` + string(keyJSON) + `],
 	  "trusted_proxies": ["10.0.0.0/8", "192.168.0.0/16"], "login_rate": 60, "log_level": "debug",
-	  "audit_log": "/var/log/audit", "drain_delay": "5s", "drain_timeout": "40s", ` + wicketDoc + `}}`
+	  "audit_log": "/var/log/audit", "drain_delay": "5s", "drain_timeout": "40s",
+	  "audit_ship": {"url": "http://10.0.0.9:8470", "log": "node-1-gateway", "secret": {"env": "SS"}, "private_networks": ["10.0.0.0/8"]},
+	  ` + wicketDoc + `}}`
 	r := Schema(env(map[string]string{"CORP_SECRET": "s"})).Check([]byte(doc),
-		[]string{"CK=" + cookieKey + ", " + other, "AT=admin-token-0123456789"})
+		[]string{"CK=" + cookieKey + ", " + other, "AT=admin-token-0123456789", "SS=" + strings.Repeat("s", 32)})
 	if len(r.Problems) != 0 {
 		t.Fatal(r.Problems)
 	}

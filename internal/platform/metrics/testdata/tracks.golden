@@ -1,3 +1,9 @@
+# HELP authz_audit_ship_failures_total Failed rounds of audit shipping; each is retried with backoff.
+# TYPE authz_audit_ship_failures_total counter
+authz_audit_ship_failures_total{log="node-1"} 1
+# HELP authz_audit_shipped_records_total Audit records a sink acknowledged.
+# TYPE authz_audit_shipped_records_total counter
+authz_audit_shipped_records_total{log="node-1"} 212
 # HELP grantd_audit_failures_total Audit records that could not be written.
 # TYPE grantd_audit_failures_total counter
 grantd_audit_failures_total 0
@@ -158,6 +164,9 @@ wicket_step_ups_total{reason="step_up_max_age"} 1
 # HELP wicket_tenant_refusals_total Public requests refused because their tenant did not resolve.
 # TYPE wicket_tenant_refusals_total counter
 wicket_tenant_refusals_total{reason="tenant_not_found"} 1
+# HELP authz_audit_shipped_position The sequence number of the last audit record a sink acknowledged.
+# TYPE authz_audit_shipped_position gauge
+authz_audit_shipped_position{log="node-1"} 212
 # HELP grantd_head_revision Newest committed revision.
 # TYPE grantd_head_revision gauge
 grantd_head_revision 42

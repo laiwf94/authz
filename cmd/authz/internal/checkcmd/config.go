@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/laiwf94/authz/cmd/authz/internal/gateway"
@@ -93,10 +94,11 @@ func sharedAuditLogs(c *config.Config) []string {
 	type writer struct {
 		section string
 		rot     audit.Rotation
+		ship    part.ShipSettings
 	}
 	byFile := map[string][]writer{}
 	var order []string
-	add := func(section, path string, bytes int64, age config.Duration) {
+	add := func(section, path string, bytes int64, age config.Duration, ship part.ShipSettings) {
 		if path == "" {
 			return
 		}
@@ -107,16 +109,16 @@ func sharedAuditLogs(c *config.Config) []string {
 		if _, ok := byFile[key]; !ok {
 			order = append(order, key)
 		}
-		byFile[key] = append(byFile[key], writer{section, part.AuditRotation(bytes, age)})
+		byFile[key] = append(byFile[key], writer{section, part.AuditRotation(bytes, age), ship})
 	}
 	if s := config.Get[serve.Settings](c, serve.SectionName); s != nil {
-		add(serve.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+		add(serve.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge, s.AuditShip)
 	}
 	if s := config.Get[gateway.Settings](c, gateway.SectionName); s != nil {
-		add(gateway.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+		add(gateway.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge, s.AuditShip)
 	}
 	if s := config.Get[mcp.Settings](c, mcp.SectionName); s != nil {
-		add(mcp.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+		add(mcp.SectionName, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge, s.AuditShip)
 	}
 	var out []string
 	for _, f := range order {
@@ -127,6 +129,45 @@ func sharedAuditLogs(c *config.Config) []string {
 					w.section, w.section, ws[0].section, w.section, f, ws[0].rot, w.rot))
 			}
 		}
+		// A section that does not ship the file leaves it to the others;
+		// those that do must ship it alike, as one shipper.
+		var ref *writer
+		for i := range ws {
+			w := &ws[i]
+			switch {
+			case w.ship.URL == "":
+			case ref == nil:
+				ref = w
+			case !sameShipping(ref.ship, w.ship):
+				out = append(out, fmt.Sprintf("$.%s.audit_ship: %s and %s ship the audit log %s differently; every section writing one file that ships it must set the same audit_ship",
+					w.section, ref.section, w.section, f))
+			}
+		}
+	}
+	// Two files shipped to one log of one sink would be two writers of
+	// one chain there: the sink refuses the second.
+	dests := map[string]string{}
+	for _, f := range order {
+		for _, w := range byFile[f] {
+			if w.ship.URL == "" || w.ship.Log == "" {
+				continue
+			}
+			d := w.ship.URL + " as " + w.ship.Log
+			if other, ok := dests[d]; ok && other != f {
+				out = append(out, fmt.Sprintf("$.%s.audit_ship.log: %s already receives the audit log %s as %q; give %s another log name",
+					w.section, w.ship.URL, other, w.ship.Log, f))
+				continue
+			}
+			dests[d] = f
+		}
 	}
 	return out
+}
+
+// sameShipping compares two audit_ship members as written: the secrets by
+// where they come from and, when read, by value.
+func sameShipping(a, b part.ShipSettings) bool {
+	sec := func(x, y config.Secret) bool { return x.String() == y.String() && x.Value() == y.Value() }
+	return a.URL == b.URL && a.Log == b.Log && a.Sink == b.Sink && a.CAFile == b.CAFile && a.Interval == b.Interval &&
+		slices.Equal(a.PrivateNetworks, b.PrivateNetworks) && sec(a.Secret, b.Secret) && sec(a.PreviousSecret, b.PreviousSecret)
 }

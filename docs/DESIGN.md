@@ -4410,6 +4410,66 @@ holding another log, rewrite the log under an acknowledged position, ship a
 log whose start retention removed, ship while two writers append and rotate
 one file, and refuse every malformed, stale or wrongly signed request.
 
+### Shipping the audit log
+
+`authz serve`, `authz gateway` and `authz mcp` each ship their audit log
+when `audit_ship` is set beside `audit_log` in their section
+(`cmd/authz/internal/part/ship.go`), or the same members as variables
+without a configuration file: `GRANTD_AUDIT_SHIP_`, `WICKET_AUDIT_SHIP_`
+and `AUTHZ_MCP_AUDIT_SHIP_` followed by `URL`, `LOG`, `SINK`, `SECRET` (or
+`SECRET_FILE`), `PREVIOUS_SECRET`, `CA_FILE`, `PRIVATE_NETWORKS` and
+`INTERVAL`:
+
+    "audit_ship": {"url": "https://siem.internal:8470", "log": "node-1",
+                   "secret": {"file": "/run/secrets/audit-sink"},
+                   "ca_file": "/etc/authz/siem-ca.pem", "private_networks": ["10.20.0.0/16"]}
+
+| Member | Meaning |
+| --- | --- |
+| `url` | the sink, http or https, with no query, fragment or user; empty ships nothing |
+| `log` | the name the sink keeps this log under; required |
+| `secret`, `previous_secret` | sign every request (at least 32 bytes); the previous one signs as well while the sink's secret is rotated |
+| `ca_file` | CAs the sink's certificate must chain to, instead of the system's |
+| `private_networks` | ranges the egress guard lets the shipper reach; it refuses private, loopback and link-local addresses otherwise |
+| `sink` | names the position file, `FILE.shipped.<sink>` (default `sink`) |
+| `interval` | how often an up-to-date shipper looks for new records (default 1 s, 100 ms to 1 h) |
+
+The shipper runs beside the subcommand and never holds up a request: a
+sink that is down or refusing is retried with backoff, counted in
+`authz_audit_ship_failures_total{log}` and logged with the reason (a
+connection the guard refused says to list the sink in
+`private_networks`). `authz_audit_shipped_records_total{log}` counts each
+record the sink acknowledged once, a batch whose answer was lost included
+(`ShipConfig.OnShipped` hears of it when the next round finds the sink
+ahead), and `authz_audit_shipped_position{log}` is the last
+record it holds, so the gap between it and the log's head is the backlog.
+On SIGTERM the shipper stops after the listeners drain and before the log
+closes, and ships what is left for up to five seconds, so a stopped node
+leaves nothing behind that it could have sent; whatever it could not send
+goes out from the position file on the next start. A change to
+`audit_ship` applies on restart, as the log's other members do.
+
+Under `authz run` the parts that write one audit file share one shipper
+(`part.Shippers`, by the file's absolute path and sink name), started by
+the first and stopped by the last. Two parts shipping one file
+differently, or two files to one log name of one sink, are refused when
+the process starts, since the sink would see two chains under one name;
+`authz check -config` reports both before anything starts.
+
+`TestShipAudit` and `TestShipAuditGuarded` ship over TLS through the guard,
+stop with records just written, resume after a restart, are refused by the
+guard without `private_networks` and by a sink with another secret, and
+ship once the old secret is the previous one. `TestShippersShared` shares
+a shipper between two parts, refuses the conflicting cases and keeps a
+second sink name's position apart. `TestRunShipsAuditThroughRestart`
+runs `authz run` with serve and the gateway writing one file and mcp its
+own, each shipped to a sink over TLS: through SIGTERM (everything written
+reaches the sink before the process exits), a restart while the sink is
+down (the backlog goes out once it is back, starting right after what it
+acknowledged), and SIGKILL while every part writes. Both logs end in the
+sink byte for byte, each batch starting right after the one before, and
+`authz audit verify` passes on each copy.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

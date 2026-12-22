@@ -45,6 +45,11 @@
 //	WICKET_AUDIT_ROTATE_AGE    start a new segment once its first record is this old
 //	                        (at least 1m; default 0, no limit). Every process writing
 //	                        one audit file must set the same limits
+//	WICKET_AUDIT_SHIP_URL   ship WICKET_AUDIT_LOG, in order and in batches, to the append-only
+//	                        sink at this http or https URL, through the egress guard; with
+//	                        WICKET_AUDIT_SHIP_LOG, WICKET_AUDIT_SHIP_SECRET (or _SECRET_FILE),
+//	                        _PREVIOUS_SECRET, _CA_FILE, _PRIVATE_NETWORKS, _SINK and _INTERVAL
+//	                        as for authz serve's GRANTD_AUDIT_SHIP_ variables
 //	WICKET_TLS_CERT         PEM certificate chain; with WICKET_TLS_KEY both listeners serve
 //	WICKET_TLS_KEY          TLS 1.2+ and pick up renewed files without a restart
 //	WICKET_TLS_CLIENT_CA    PEM CAs; when set, clients must present a certificate one signed
@@ -160,6 +165,19 @@ else comes from the environment:
   WICKET_AUDIT_ROTATE_AGE    start a new segment once its first record is this old, such
                           as 24h (at least 1m; default 0, no limit). Every process writing
                           one audit file must set the same limits
+  WICKET_AUDIT_SHIP_URL   ship WICKET_AUDIT_LOG in order, in batches, to the append-only sink
+                          at this http or https URL (authz-sink, a SIEM collector), through
+                          the egress guard; the acknowledged position is kept in
+                          WICKET_AUDIT_LOG.shipped.<sink>, so a restart ships on
+  WICKET_AUDIT_SHIP_LOG   the name the sink keeps the log under (required with the URL)
+  WICKET_AUDIT_SHIP_SECRET  the secret requests to the sink are signed with, at least 32
+                          bytes (required with the URL; or _SECRET_FILE)
+  WICKET_AUDIT_SHIP_PREVIOUS_SECRET  signs as well while the sink's secret is rotated
+  WICKET_AUDIT_SHIP_CA_FILE  PEM CAs the sink's certificate must chain to
+  WICKET_AUDIT_SHIP_PRIVATE_NETWORKS  comma-separated private ranges the egress guard lets
+                          the shipper reach (it refuses private addresses otherwise)
+  WICKET_AUDIT_SHIP_SINK  the sink's name in the position file (default "sink")
+  WICKET_AUDIT_SHIP_INTERVAL  how often new records are looked for (default 1s)
   WICKET_TLS_CERT         PEM certificate chain; with WICKET_TLS_KEY both listeners serve
   WICKET_TLS_KEY          TLS 1.2+ and pick up renewed files without a restart
   WICKET_TLS_CLIENT_CA    PEM CAs; when set, clients must present a certificate one signed
@@ -274,6 +292,7 @@ type settings struct {
 	dataDir     string // WICKET_DATA_DIR: the tenant registry and sessions in a disk store
 	auditLog    string
 	auditRot    audit.Rotation // WICKET_AUDIT_ROTATE_BYTES and _AGE
+	auditShip   part.AuditShip // WICKET_AUDIT_SHIP_*
 	signingKeys []string
 	keysFile    string      // WICKET_KEYS_FILE: cookies and upstream tokens on its rings
 	cookiePol   keys.Policy // WICKET_COOKIE_ROTATE_EVERY and _OVERLAP
@@ -350,6 +369,9 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	}
 	if s.auditRot.Enabled() && s.auditLog == "" {
 		return s, errors.New("WICKET_AUDIT_ROTATE_BYTES and WICKET_AUDIT_ROTATE_AGE need WICKET_AUDIT_LOG")
+	}
+	if s.auditShip, err = part.ShipFromEnv(getenv, "WICKET_", s.auditLog); err != nil {
+		return s, err
 	}
 	for _, f := range strings.Split(getenv("WICKET_SIGNING_KEYS"), ",") {
 		if f = strings.TrimSpace(f); f != "" {
@@ -579,6 +601,12 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	}
 
 	reg := h.Registry()
+	// Stopped before the log closes and after the listeners have drained.
+	stopShip, err := h.ShipAudit(st.auditLog, st.auditShip, log, reg)
+	if err != nil {
+		return err
+	}
+	defer stopShip()
 	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
 	if err != nil {
 		return err

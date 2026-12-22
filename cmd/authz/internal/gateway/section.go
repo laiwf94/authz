@@ -90,6 +90,9 @@ type Settings struct {
 	AuditRotateBytes int64 `json:"audit_rotate_bytes"`
 	// AuditRotateAge is WICKET_AUDIT_ROTATE_AGE; 0 sets no age limit.
 	AuditRotateAge pcfg.Duration `json:"audit_rotate_age"`
+	// AuditShip is the WICKET_AUDIT_SHIP_ variables: the sink audit_log
+	// is shipped to (part.ShipSettings).
+	AuditShip part.ShipSettings `json:"audit_ship"`
 	// TLSCert and TLSKey are WICKET_TLS_CERT and WICKET_TLS_KEY: PEM files
 	// both listeners serve TLS with. Empty serves plain HTTP.
 	TLSCert string `json:"tls_cert"`
@@ -257,6 +260,7 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("log_level"), "%q is not debug, info, warn or error", s.LogLevel)
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
 
 	checkHTTP(s, c)
 	checkStorage(s, c)

@@ -53,10 +53,10 @@ func grantdVars(getenv func(string) string) []string {
 			out = append(out, k)
 		}
 	}
-	for _, k := range []string{"GRANTD_ADDR", "GRANTD_DATA_DIR", "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_CACHE_SIZE",
+	for _, k := range append([]string{"GRANTD_ADDR", "GRANTD_DATA_DIR", "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_CACHE_SIZE",
 		"GRANTD_RETENTION", "GRANTD_LOG_LEVEL", "GRANTD_AUDIT_LOG", "GRANTD_AUDIT_CHECKS",
 		"GRANTD_AUDIT_ROTATE_BYTES", "GRANTD_AUDIT_ROTATE_AGE", "GRANTD_KEY_RATE", "GRANTD_KEY_BURST",
-		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP", "GRANTD_STORAGE", "GRANTD_MAX_PENDING_WRITES"} {
+		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP", "GRANTD_STORAGE", "GRANTD_MAX_PENDING_WRITES"}, part.ShipEnvNames("GRANTD_")...) {
 		if getenv(k) != "" && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
@@ -169,6 +169,9 @@ func restartOnly(a, b config) []string {
 		out = append(out, "audit_checks")
 	}
 	out = append(out, part.AuditRotationChanges(a.auditRot, b.auditRot)...)
+	if !a.auditShip.Equal(b.auditShip) {
+		out = append(out, "audit_ship")
+	}
 	if a.keyLimit.Rate != b.keyLimit.Rate {
 		out = append(out, "key_rate")
 	}

@@ -413,6 +413,38 @@ func TestSectionConfigMatchesEnv(t *testing.T) {
 		t.Fatalf("section:\n%+v\nenvironment:\n%+v", got, want)
 	}
 
+	// audit_ship in the file and AUTHZ_MCP_AUDIT_SHIP_ in the environment
+	// ship alike.
+	f.writeDoc(t, map[string]any{"allowed_origins": []string{"https://a.example", " https://b.example", ""}, "log_level": "warn",
+		"audit_ship": map[string]any{"url": "https://sink.example", "log": "node-1-mcp", "secret": map[string]any{"env": "SINK_SECRET"},
+			"private_networks": []string{"10.0.0.0/8"}, "interval": "2s"}})
+	f.env["SINK_SECRET"] = strings.Repeat("s", 32)
+	shipVars := map[string]string{"AUTHZ_MCP_AUDIT_SHIP_URL": "https://sink.example", "AUTHZ_MCP_AUDIT_SHIP_LOG": "node-1-mcp",
+		"AUTHZ_MCP_AUDIT_SHIP_SECRET": strings.Repeat("s", 32), "AUTHZ_MCP_AUDIT_SHIP_PRIVATE_NETWORKS": "10.0.0.0/8",
+		"AUTHZ_MCP_AUDIT_SHIP_INTERVAL": "2s"}
+	withShip := func(k string) string {
+		if v, ok := shipVars[k]; ok {
+			return v
+		}
+		return f.getenv(k)
+	}
+	if want, err = loadConfig(withShip); err != nil || !want.auditShip.Enabled() {
+		t.Fatalf("AUTHZ_MCP_AUDIT_SHIP_: %+v %v", want.auditShip, err)
+	}
+	sc = Schema(f.getenv)
+	// A secret named {"env": NAME} is read from the process's own
+	// variables (see pcfg.Schema.Environ).
+	if c, err = sc.Load(f.path, append(sc.Environ(f.getenv), "SINK_SECRET="+f.env["SINK_SECRET"])); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = sectionConfig(pcfg.Get[Settings](c, SectionName)); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("audit_ship section:\n%+v\nenvironment:\n%+v", got, want)
+	}
+	f.writeDoc(t, map[string]any{"allowed_origins": []string{"https://a.example", " https://b.example", ""}, "log_level": "warn"})
+
 	over := func(k string) string {
 		switch k {
 		case "AUTHZ_MCP_ADMIN_ADDR":

@@ -66,6 +66,10 @@ func sectionSettings(s *Settings) (settings, error) {
 	if err := st.logLevel.UnmarshalText([]byte(s.LogLevel)); err != nil {
 		return st, fmt.Errorf("$.gateway.log_level: %v", err)
 	}
+	var err error
+	if st.auditShip, err = s.AuditShip.Ship(s.AuditLog); err != nil {
+		return st, fmt.Errorf("$.gateway.%v", err)
+	}
 	st.http = httpserver.Options{TLS: s.tlsFiles(), DrainDelay: time.Duration(s.DrainDelay), DrainTimeout: time.Duration(s.DrainTimeout)}
 	return st, nil
 }
@@ -131,10 +135,10 @@ func wicketVars(getenv func(string) string) []string {
 			out = append(out, k)
 		}
 	}
-	for _, k := range []string{"WICKET_CONFIG", "WICKET_COOKIE_KEYS", "WICKET_ADDR", "WICKET_ADMIN_ADDR", "WICKET_ADMIN_TOKEN",
+	for _, k := range append([]string{"WICKET_CONFIG", "WICKET_COOKIE_KEYS", "WICKET_ADDR", "WICKET_ADMIN_ADDR", "WICKET_ADMIN_TOKEN",
 		"WICKET_SESSION_FILE", "WICKET_DATA_DIR", "WICKET_SIGNING_KEYS", "WICKET_TRUSTED_PROXIES", "WICKET_LOGIN_RATE", "WICKET_LOG_LEVEL",
 		"WICKET_AUDIT_LOG", "WICKET_AUDIT_ROTATE_BYTES", "WICKET_AUDIT_ROTATE_AGE", "WICKET_TLS_CERT", "WICKET_TLS_KEY", "WICKET_TLS_CLIENT_CA", "WICKET_DRAIN_DELAY", "WICKET_DRAIN_TIMEOUT",
-		"WICKET_KEYS_FILE", "WICKET_COOKIE_ROTATE_EVERY", "WICKET_COOKIE_OVERLAP", "WICKET_SIGNING_ROTATE_EVERY", "WICKET_SIGNING_OVERLAP"} {
+		"WICKET_KEYS_FILE", "WICKET_COOKIE_ROTATE_EVERY", "WICKET_COOKIE_OVERLAP", "WICKET_SIGNING_ROTATE_EVERY", "WICKET_SIGNING_OVERLAP"}, part.ShipEnvNames("WICKET_")...) {
 		if getenv(k) != "" && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
@@ -341,6 +345,9 @@ func restartOnly(a, b settings) []string {
 		out = append(out, "audit_log")
 	}
 	out = append(out, part.AuditRotationChanges(a.auditRot, b.auditRot)...)
+	if !a.auditShip.Equal(b.auditShip) {
+		out = append(out, "audit_ship")
+	}
 	if !reflect.DeepEqual(a.http.TLS, b.http.TLS) {
 		out = append(out, "tls")
 	}

@@ -73,6 +73,12 @@ func registerTracks(r *Registry) {
 			"SAML metadata refreshes by provider and result: updated, unchanged, or the reason the copy was refused.").Inc()
 	}
 
+	// Audit shipping: cmd/authz/internal/part, for every subcommand that
+	// ships its audit log to a sink.
+	r.Counter("authz_audit_shipped_records_total", `log="node-1"`, "Audit records a sink acknowledged.").Add(212)
+	r.Counter("authz_audit_ship_failures_total", `log="node-1"`, "Failed rounds of audit shipping; each is retried with backoff.").Inc()
+	r.GaugeSeries("authz_audit_shipped_position", `log="node-1"`, "The sequence number of the last audit record a sink acknowledged.").Set(212)
+
 	// toolgate: internal/agents/gateway and internal/agents/httpx, whose
 	// prefix is "toolgate" for the gateway and "mcpfake" for the fake server.
 	r.Gauge("toolgate_approvals_pending", "Approval requests awaiting a decision.", func() float64 { return 1 })

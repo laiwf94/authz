@@ -349,6 +349,11 @@ func TestRunConfigFlagAndEnv(t *testing.T) {
 
 // The section starts the server exactly as the GRANTD_ variables with the
 // same values do.
+var (
+	shipSecret   = strings.Repeat("s", 32)
+	shipPrevious = strings.Repeat("p", 32)
+)
+
 func TestSettingsMatchGrantdVariables(t *testing.T) {
 	sc := pcfg.MustSchema(Section())
 	tf := httpservertest.Write(t)
@@ -363,10 +368,16 @@ func TestSettingsMatchGrantdVariables(t *testing.T) {
 				"GRANTD_LOG_LEVEL": "debug", "GRANTD_AUDIT_LOG": "/a", "GRANTD_KEY_RATE": "2.5", "GRANTD_TOKEN_KEY": hexKeyB + "," + hexKeyA}},
 		{`{"key_rate": 0.25, "key_burst": 9}`, map[string]string{"GRANTD_KEY_RATE": "0.25", "GRANTD_KEY_BURST": "9"}},
 		{`{"drain_delay": "2s", "drain_timeout": "40s"}`, map[string]string{"GRANTD_DRAIN_DELAY": "2s", "GRANTD_DRAIN_TIMEOUT": "40s"}},
+		{`{"audit_log": "/a", "audit_ship": {"url": "https://sink.example:8470", "log": "node-1", "sink": "siem",
+		   "secret": {"env": "SS"}, "previous_secret": {"env": "PS"}, "private_networks": ["10.0.0.0/8", "10.1.2.3"], "interval": "250ms"}}`,
+			map[string]string{"GRANTD_AUDIT_LOG": "/a", "GRANTD_AUDIT_SHIP_URL": "https://sink.example:8470", "GRANTD_AUDIT_SHIP_LOG": "node-1",
+				"GRANTD_AUDIT_SHIP_SINK": "siem", "GRANTD_AUDIT_SHIP_SECRET": shipSecret, "GRANTD_AUDIT_SHIP_PREVIOUS_SECRET": shipPrevious,
+				"GRANTD_AUDIT_SHIP_PRIVATE_NETWORKS": "10.0.0.0/8, 10.1.2.3", "GRANTD_AUDIT_SHIP_INTERVAL": "250ms"}},
 		{`{"tls_cert": "` + tf.CertFile + `", "tls_key": "` + tf.KeyFile + `", "tls_client_ca": "` + tf.CertFile + `"}`,
 			map[string]string{"GRANTD_TLS_CERT": tf.CertFile, "GRANTD_TLS_KEY": tf.KeyFile, "GRANTD_TLS_CLIENT_CA": tf.CertFile}},
 	} {
-		r := sc.Check([]byte(`{"version": 1, "serve": `+c.doc+`}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "TK=" + hexKeyB + "," + hexKeyA})
+		r := sc.Check([]byte(`{"version": 1, "serve": `+c.doc+`}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "TK=" + hexKeyB + "," + hexKeyA,
+			"SS=" + shipSecret, "PS=" + shipPrevious})
 		if err := r.Problems.Err(); err != nil {
 			t.Fatalf("%s: %v", c.doc, err)
 		}

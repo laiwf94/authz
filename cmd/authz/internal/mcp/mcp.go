@@ -32,6 +32,12 @@
 //	                          AUTHZ_MCP_AUDIT_ROTATE_AGE    start a new segment once its first record is this old
 //	                                                     (at least 1m; default 0, no limit). Every process
 //	                                                     writing one audit file must set the same limits
+//	                          AUTHZ_MCP_AUDIT_SHIP_URL   ship the audit log, in order and in batches, to the
+//	                                                     append-only sink at this http or https URL, through the
+//	                                                     egress guard; with AUTHZ_MCP_AUDIT_SHIP_LOG,
+//	                                                     AUTHZ_MCP_AUDIT_SHIP_SECRET (or _SECRET_FILE),
+//	                                                     _PREVIOUS_SECRET, _CA_FILE, _PRIVATE_NETWORKS, _SINK
+//	                                                     and _INTERVAL as for authz serve's GRANTD_AUDIT_SHIP_
 //	TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters; keys the argument digests in the audit log (required)
 //	TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        directory for trusted tool definitions and approvals; empty keeps them in memory only
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
@@ -128,6 +134,21 @@ different values is an error:
                                                        this old, such as 24h (at least 1m; default 0).
                                                        Every process writing one audit file must set
                                                        the same limits
+                            AUTHZ_MCP_AUDIT_SHIP_URL   ship the audit log in order, in batches, to the
+                                                       append-only sink at this http or https URL
+                                                       (authz-sink, a SIEM collector), through the
+                                                       egress guard; the acknowledged position is
+                                                       kept in <audit log>.shipped.<sink>
+                            AUTHZ_MCP_AUDIT_SHIP_LOG   the name the sink keeps the log under (required
+                                                       with the URL)
+                            AUTHZ_MCP_AUDIT_SHIP_SECRET  signs requests to the sink, at least 32 bytes
+                                                       (required with the URL; or _SECRET_FILE)
+                            AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET  signs as well during a rotation
+                            AUTHZ_MCP_AUDIT_SHIP_CA_FILE  PEM CAs the sink's certificate must chain to
+                            AUTHZ_MCP_AUDIT_SHIP_PRIVATE_NETWORKS  comma-separated private ranges the
+                                                       egress guard lets the shipper reach
+                            AUTHZ_MCP_AUDIT_SHIP_SINK  the sink's name in the position file (default "sink")
+                            AUTHZ_MCP_AUDIT_SHIP_INTERVAL  how often new records are looked for (default 1s)
   TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters keying argument digests (required)
   TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        tool pins and approvals; empty keeps them in memory
   TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,...] for signed agent tokens
@@ -263,6 +284,7 @@ type config struct {
 	policyPath      string
 	auditPath       string
 	auditRot        audit.Rotation // AUTHZ_MCP_AUDIT_ROTATE_BYTES and _AGE
+	auditShip       part.AuditShip // AUTHZ_MCP_AUDIT_SHIP_*
 	auditKey        []byte
 	stateDir        string
 	keys            map[string][]byte
@@ -339,6 +361,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	// New with the platform, so only under the AUTHZ_MCP_ names.
 	if c.auditRot, err = audit.RotationFromEnv(getenv, newPrefix+"AUDIT_ROTATE_BYTES", newPrefix+"AUDIT_ROTATE_AGE"); err != nil {
+		return c, err
+	}
+	if c.auditShip, err = part.ShipFromEnv(getenv, newPrefix, c.auditPath); err != nil {
 		return c, err
 	}
 	ak, err := required(getenv, "TOOLGATE_AUDIT_KEY")
@@ -536,6 +561,12 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		return err
 	}
 	reg := h.Registry()
+	// Stopped after the gateway closes and before the log does.
+	stopShip, err := h.ShipAudit(cfg.auditPath, cfg.auditShip, log, reg)
+	if err != nil {
+		return err
+	}
+	defer stopShip()
 	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
 	if err != nil {
 		return err

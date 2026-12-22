@@ -685,6 +685,32 @@ $ ./authz audit export -key audit.example.com+1d9f0a3c+AaW... -out saved.checkpo
 OK /var/lib/authz/audit.jsonl: checkpoint of 977 records signed by audit.example.com at 2026-11-20T10:05:00Z recorded as exported in /var/lib/authz/audit.jsonl.exported
 ```
 
+### Shipping to a SIEM
+
+Each of serve, the gateway and mcp copies its audit log, in order and in
+batches, to a remote append-only sink when `audit_ship` is set beside
+`audit_log` (or `GRANTD_AUDIT_SHIP_URL`, `WICKET_AUDIT_SHIP_URL` and
+`AUTHZ_MCP_AUDIT_SHIP_URL` with their `_LOG` and `_SECRET`). The sink
+refuses a gap, a repeat or a record that does not link to the ones it
+holds; `authz-sink` is a reference one that stores each log as the very
+lines the chain hashes:
+
+```console
+$ authz-sink -dir /var/lib/siem -secrets /run/secrets/audit-sink -listen 10.20.0.5:8470 -tls-cert siem.pem -tls-key siem-key.pem
+$ GRANTD_AUDIT_LOG=/var/lib/authz/audit.jsonl GRANTD_AUDIT_SHIP_URL=https://10.20.0.5:8470 \
+  GRANTD_AUDIT_SHIP_LOG=node-1 GRANTD_AUDIT_SHIP_SECRET_FILE=/run/secrets/audit-sink \
+  GRANTD_AUDIT_SHIP_CA_FILE=siem-ca.pem GRANTD_AUDIT_SHIP_PRIVATE_NETWORKS=10.20.0.0/16 ./authz serve
+$ ./authz audit verify /var/lib/siem/node-1/audit.jsonl
+```
+
+Requests are signed and go through the egress guard, which reaches a
+private address only when `private_networks` lists it. The position the
+sink acknowledged is kept beside the log, so a restart ships on from it,
+and SIGTERM ships what is left before the process exits. Parts of
+`authz run` that write one file ship it once.
+`authz_audit_shipped_position` and `authz_audit_ship_failures_total` show
+how far the sink is and whether it refuses.
+
 A sign-in, the check it leads to and the tool call that check allows
 follow one another in one verified chain under one correlation ID; CI runs
 exactly that across the three processes. The format, the locking, the

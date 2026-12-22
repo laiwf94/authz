@@ -65,7 +65,17 @@ The main image (the root `Dockerfile`) contains the same binary, so
   typed record (see "One audit log" in docs/DESIGN.md), and with it
   `WICKET_AUDIT_ROTATE_BYTES` and `WICKET_AUDIT_ROTATE_AGE` cut that log
   into segments by size or age (see "Segments" in docs/DESIGN.md; every
-  process writing the file must set the same limits). Five more are new
+  process writing the file must set the same limits). With the log,
+  `WICKET_AUDIT_SHIP_URL` ships it, in order and in batches, to an
+  append-only sink such as `authz-sink` or a SIEM collector, through the
+  egress guard: `WICKET_AUDIT_SHIP_LOG` is the name the sink keeps it
+  under, `WICKET_AUDIT_SHIP_SECRET` signs every request,
+  `WICKET_AUDIT_SHIP_PREVIOUS_SECRET` signs as well while the secret is
+  rotated, `WICKET_AUDIT_SHIP_CA_FILE` replaces the system's CAs,
+  `WICKET_AUDIT_SHIP_PRIVATE_NETWORKS` lets the guard reach a sink on a
+  private address, `WICKET_AUDIT_SHIP_SINK` names the position file kept
+  beside the log and `WICKET_AUDIT_SHIP_INTERVAL` is how often new records
+  are looked for (see "Shipping the audit log" in docs/DESIGN.md). Five more are new
   and optional, the same for every subcommand (see "One HTTP server" in
   docs/DESIGN.md): `WICKET_TLS_CERT` and `WICKET_TLS_KEY` serve both
   listeners over TLS 1.2 or later, reloading renewed files without a

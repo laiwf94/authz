@@ -72,6 +72,9 @@ type Settings struct {
 	AuditRotateBytes int64 `json:"audit_rotate_bytes"`
 	// AuditRotateAge is GRANTD_AUDIT_ROTATE_AGE; 0 sets no age limit.
 	AuditRotateAge pcfg.Duration `json:"audit_rotate_age"`
+	// AuditShip is the GRANTD_AUDIT_SHIP_ variables: the sink audit_log
+	// is shipped to (part.ShipSettings).
+	AuditShip part.ShipSettings `json:"audit_ship"`
 	// KeyRate is GRANTD_KEY_RATE: requests per second per API key; 0 sets
 	// no limit.
 	KeyRate float64 `json:"key_rate"`
@@ -194,6 +197,7 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("audit_checks"), "needs audit_log")
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
 	if s.KeyRate < 0 {
 		c.Errorf(c.Field("key_rate"), "must not be negative (0 sets no limit)")
 	}
@@ -245,6 +249,10 @@ func settingsConfig(s *Settings) (config, error) {
 		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), maxPending: s.MaxPendingWrites}
 	if len(c.apiKeys) == 0 {
 		return c, errors.New("$.serve.api_keys holds no key")
+	}
+	var err error
+	if c.auditShip, err = s.AuditShip.Ship(s.AuditLog); err != nil {
+		return c, fmt.Errorf("$.serve.%v", err)
 	}
 	c.keysFile, c.tokenPolicy = s.KeysFile, s.tokenPolicy()
 	if s.TokenKey.IsSet() {

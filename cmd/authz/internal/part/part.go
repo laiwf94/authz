@@ -37,6 +37,10 @@ type Host struct {
 	// for every part; nil lets a subcommand running alone start its own
 	// (see Host.Telemetry).
 	ProcessTelemetry *Telemetry
+	// Shippers is the process's audit shippers under "authz run", so a
+	// file several parts write is shipped once (see Host.ShipAudit). Nil
+	// starts a shipper of the subcommand's own.
+	Shippers *Shippers
 }
 
 // Binder returns Bind, or httpserver.Bind when it is not set.

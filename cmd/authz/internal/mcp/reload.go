@@ -93,6 +93,9 @@ func sectionConfig(s *Settings) (config, error) {
 	if err := c.logLevel.UnmarshalText([]byte(s.LogLevel)); err != nil {
 		return c, fmt.Errorf("$.mcp.log_level: %v", err)
 	}
+	if c.auditShip, err = s.AuditShip.Ship(s.AuditLog); err != nil {
+		return c, fmt.Errorf("$.mcp.%v", err)
+	}
 	if s.agents == nil || s.auth == nil {
 		// The check builds both whenever the section has no errors.
 		return c, errors.New("$.mcp.config: the agents config was not checked")
@@ -333,6 +336,9 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	add(a.policyPath != b.policyPath, "policy")
 	add(a.auditPath != b.auditPath, "audit_log")
 	out = append(out, part.AuditRotationChanges(a.auditRot, b.auditRot)...)
+	if !a.auditShip.Equal(b.auditShip) {
+		out = append(out, "audit_ship")
+	}
 	add(string(a.auditKey) != string(b.auditKey), "audit_key")
 	add(a.stateDir != b.stateDir, "state_dir")
 	add(a.keysFile != "" && !sameKeys(a, b), "signing_keys")

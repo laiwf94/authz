@@ -865,3 +865,59 @@ func TestShipChecksWhatItReads(t *testing.T) {
 		}
 	}
 }
+
+// OnShipped hears of every record the sink acknowledged exactly once,
+// including those whose answer was lost: the next round finds the sink
+// ahead and reports the difference, so a count of shipped records adds
+// up to the log, and so it does for a new shipper that finds the sink
+// ahead of the position file.
+func TestShipOnShippedCountsEveryRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l := openRotating(t, path, Rotation{MaxBytes: MinRotateBytes}, fixedNow)
+	defer l.Close()
+	appendCalls(t, l, 0, 150)
+	srv := newSinkServer(t, t.TempDir(), SinkOptions{})
+	var total uint64
+	var last Position
+	count := func(c *ShipConfig) {
+		c.OnShipped = func(n int, p Position) {
+			if n <= 0 || p.Size != last.Size+uint64(n) {
+				t.Errorf("OnShipped(%d, %d) after position %d", n, p.Size, last.Size)
+			}
+			total += uint64(n)
+			last = p
+		}
+	}
+	lost := 0
+	s := newShipper(t, path, lossySink{httpSink(t, srv.URL), func(b Batch) bool {
+		if b.First%2 == 1 {
+			lost++
+			return true
+		}
+		return false
+	}}, count)
+	for range 1000 {
+		n, err := s.ShipOnce(context.Background())
+		if err == nil && n == 0 {
+			break
+		}
+	}
+	head, _ := l.Head()
+	if lost == 0 || total != head || last != s.Acked() {
+		t.Fatalf("%d answers lost; OnShipped heard of %d records up to %+v, the log holds %d, acknowledged %+v", lost, total, last, head, s.Acked())
+	}
+	// Restarted after a lost answer, a new shipper reports what the sink
+	// stored beyond the position file.
+	appendCalls(t, l, 150, 10)
+	s.Close()
+	s2 := newShipper(t, path, lossySink{httpSink(t, srv.URL), func(Batch) bool { return true }}, nil)
+	if _, err := s2.ShipOnce(context.Background()); err == nil {
+		t.Fatal("the lost answer was not reported")
+	}
+	s2.Close()
+	s3 := newShipper(t, path, httpSink(t, srv.URL), count)
+	shipAll(t, s3)
+	if head, _ = l.Head(); total != head || last != s3.Acked() {
+		t.Fatalf("after the restart OnShipped heard of %d records up to %+v; the log holds %d", total, last, head)
+	}
+}

@@ -218,13 +218,14 @@ func run(ctx context.Context, parts []string, opts httpserver.Options, getenv fu
 
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
-	keyFiles := new(keys.Files) // parts naming one keys_file share its rings
-	var engines *part.Engines   // serve's engine, asked in process by the others
+	keyFiles := new(keys.Files)    // parts naming one keys_file share its rings
+	shippers := new(part.Shippers) // parts writing one audit file ship it once
+	var engines *part.Engines      // serve's engine, asked in process by the others
 	if slices.Contains(parts, "serve") {
 		engines = part.NewEngines()
 	}
 	for i, p := range parts {
-		h := part.Host{Name: p, Bind: shared.Part(i), Metrics: reg, Keys: keyFiles, Engines: engines, ProcessTelemetry: tel}
+		h := part.Host{Name: p, Bind: shared.Part(i), Metrics: reg, Keys: keyFiles, Engines: engines, ProcessTelemetry: tel, Shippers: shippers}
 		wg.Go(func() {
 			errs[i] = starters[p](pctx, h, getenv, path, logOut, hups[p])
 			if p == "serve" {

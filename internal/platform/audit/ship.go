@@ -230,6 +230,16 @@ var logNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 func validLogName(s string) bool { return logNameRE.MatchString(s) && !strings.Contains(s, "..") }
 
+// CheckShipName reports whether s may name a shipped log or a sink: 1 to 64
+// of a-z, 0-9, '.', '_' and '-', starting with a letter or digit, and no
+// "..".
+func CheckShipName(s string) error {
+	if !validLogName(s) {
+		return fmt.Errorf("%q must be 1 to 64 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit", s)
+	}
+	return nil
+}
+
 // ShippedPath is where the log at path keeps the position the sink named
 // name acknowledged.
 func ShippedPath(path, name string) string { return path + ".shipped." + name }
@@ -323,6 +333,12 @@ type ShipConfig struct {
 	MaxBackoff time.Duration
 	// OnError, if set, is told about every failed round of Run.
 	OnError func(error)
+	// OnShipped, if set, is told about every record the sink acknowledged,
+	// once: after each batch, how many records it held and the position
+	// acknowledged, and when the shipper finds the sink holding more than
+	// it recorded (an answer lost after the sink stored a batch), how many
+	// more and the sink's position.
+	OnShipped func(n int, p Position)
 }
 
 // Shipper ships one log to one sink. Its methods are safe for concurrent
@@ -442,6 +458,9 @@ func (s *Shipper) ShipOnce(ctx context.Context) (int, error) {
 	if err := s.save(p); err != nil {
 		return 0, err
 	}
+	if s.cfg.OnShipped != nil {
+		s.cfg.OnShipped(len(recs), p)
+	}
 	return len(recs), nil
 }
 
@@ -508,6 +527,9 @@ func (s *Shipper) reconcile(ctx context.Context) error {
 		}
 		if err := s.save(q); err != nil {
 			return err
+		}
+		if s.cfg.OnShipped != nil {
+			s.cfg.OnShipped(int(q.Size-a.Size), q)
 		}
 	}
 	s.synced = true

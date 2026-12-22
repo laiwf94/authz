@@ -27,6 +27,17 @@
 //	GRANTD_AUDIT_ROTATE_AGE    start a new segment once its first record is this
 //	                   old (at least 1m; default 0, no limit). Every process
 //	                   writing one audit file must set the same limits
+//	GRANTD_AUDIT_SHIP_URL  ship GRANTD_AUDIT_LOG, in order and in batches, to the
+//	                   append-only sink at this http or https URL (authz-sink, a SIEM
+//	                   collector); with GRANTD_AUDIT_SHIP_LOG, the name the sink keeps
+//	                   it under, and GRANTD_AUDIT_SHIP_SECRET (or _SECRET_FILE), the
+//	                   signing secret. GRANTD_AUDIT_SHIP_PREVIOUS_SECRET signs too while
+//	                   the sink's secret is rotated, GRANTD_AUDIT_SHIP_CA_FILE replaces
+//	                   the system's CAs, GRANTD_AUDIT_SHIP_PRIVATE_NETWORKS lets the
+//	                   egress guard reach the sink's private addresses,
+//	                   GRANTD_AUDIT_SHIP_SINK names the position file
+//	                   (FILE.shipped.<sink>, default "sink") and GRANTD_AUDIT_SHIP_INTERVAL
+//	                   is how often new records are looked for (default 1s)
 //	GRANTD_KEY_RATE    requests per second allowed per API key; 0 or empty (the
 //	                   default) sets no limit. Requests over it get 429 and Retry-After
 //	GRANTD_KEY_BURST   requests an API key may make at once above the rate
@@ -117,6 +128,20 @@ Without a file, configuration comes from the environment, as grantd's did:
                      such as 24h (at least 1m; default 0, no limit). Every process
                      writing one audit file must set the same limits; "authz audit
                      verify" checks the segments as one chain
+  GRANTD_AUDIT_SHIP_URL  ship GRANTD_AUDIT_LOG in order, in batches, to the append-only
+                     sink at this http or https URL (authz-sink, a SIEM collector),
+                     through the egress guard; the sink's acknowledged position is
+                     kept in GRANTD_AUDIT_LOG.shipped.<sink>, so a restart ships on
+  GRANTD_AUDIT_SHIP_LOG  the name the sink keeps the log under (required with the URL)
+  GRANTD_AUDIT_SHIP_SECRET  the secret every request to the sink is signed with, at
+                     least 32 bytes (required with the URL; or _SECRET_FILE)
+  GRANTD_AUDIT_SHIP_PREVIOUS_SECRET  signs as well while the sink's secret is rotated
+                     (or _PREVIOUS_SECRET_FILE)
+  GRANTD_AUDIT_SHIP_CA_FILE  PEM CAs the sink's certificate must chain to
+  GRANTD_AUDIT_SHIP_PRIVATE_NETWORKS  comma-separated private ranges the egress guard
+                     lets the shipper reach (it refuses private addresses otherwise)
+  GRANTD_AUDIT_SHIP_SINK  the sink's name in the position file (default "sink")
+  GRANTD_AUDIT_SHIP_INTERVAL  how often new records are looked for (default 1s)
   GRANTD_KEY_RATE    requests per second allowed per API key; 0 or empty (the default)
                      sets no limit. Requests over it get 429 and Retry-After
   GRANTD_KEY_BURST   requests an API key may make at once above the rate
@@ -218,6 +243,7 @@ type config struct {
 	auditLog    string
 	auditChk    bool           // GRANTD_AUDIT_CHECKS
 	auditRot    audit.Rotation // GRANTD_AUDIT_ROTATE_BYTES and _AGE
+	auditShip   part.AuditShip // GRANTD_AUDIT_SHIP_*
 	keyLimit    ratelimit.Limit
 	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
 	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
@@ -256,6 +282,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.auditRot.Enabled() && c.auditLog == "" {
 		return c, errors.New("GRANTD_AUDIT_ROTATE_BYTES and GRANTD_AUDIT_ROTATE_AGE need GRANTD_AUDIT_LOG")
+	}
+	if c.auditShip, err = part.ShipFromEnv(getenv, "GRANTD_", c.auditLog); err != nil {
+		return c, err
 	}
 	for _, k := range strings.Split(getenv("GRANTD_API_KEYS"), ",") {
 		if k = strings.TrimSpace(k); k != "" {
@@ -577,6 +606,13 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	}
 
 	reg := h.Registry()
+	// Stopped before the log closes and after the API has drained, so
+	// what the last requests wrote is shipped before serve returns.
+	stopShip, err := h.ShipAudit(cfg.auditLog, cfg.auditShip, log, reg)
+	if err != nil {
+		return err
+	}
+	defer stopShip()
 	tracer, stopTelemetry, err := h.Telemetry(getenv, reg, log)
 	if err != nil {
 		return err

@@ -47,6 +47,9 @@ type Settings struct {
 	AuditRotateBytes int64 `json:"audit_rotate_bytes"`
 	// AuditRotateAge is AUTHZ_MCP_AUDIT_ROTATE_AGE; 0 sets no age limit.
 	AuditRotateAge pcfg.Duration `json:"audit_rotate_age"`
+	// AuditShip is the AUTHZ_MCP_AUDIT_SHIP_ variables: the sink the audit
+	// log is shipped to (part.ShipSettings).
+	AuditShip part.ShipSettings `json:"audit_ship"`
 	// AuditKey is TOOLGATE_AUDIT_KEY.
 	AuditKey pcfg.Secret `json:"audit_key"`
 	// StateDir is TOOLGATE_STATE_DIR.
@@ -151,6 +154,7 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("audit_log"), "is required")
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
 	if !s.AuditKey.IsSet() {
 		c.Errorf(c.Field("audit_key"), "is required")
 	} else if v := s.AuditKey.Value(); v != "" || blankSecret(s.AuditKey) {
