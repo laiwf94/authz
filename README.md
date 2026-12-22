@@ -69,9 +69,16 @@ Every write gets a revision and returns a signed consistency token. A read can
 ask to be at least as fresh as a token, so a user who was just removed can't
 see the next change. Zanzibar calls this the new enemy problem.
 
-Writes go to a checksummed write-ahead log, fsynced per write and compacted
-into a checkpoint on start. Recovery is tested by cutting the log at every
-byte. Around that sit API keys checked in constant time, limits on request size
+Writes go to a checksummed write-ahead log, and every write is fsynced before
+it is acknowledged. Concurrent writes share fsyncs through group commit, so
+throughput grows with the writers. On the disk store, 256 writers do about
+20,000 writes per second over HTTP where one fsync at a time allowed 6,000
+(bench/README.md, "Write throughput"). The log is checkpointed online while
+writes continue. A write that carries an `Idempotency-Key` can be retried
+safely. When too many writes are waiting, new ones are refused with
+`resource_exhausted` and `Retry-After`. Recovery is tested by cutting the log
+at every byte, including through group writes and checkpoints.
+Around that sit API keys checked in constant time, limits on request size
 and work, deadlines, structured JSON logs with request IDs, Prometheus metrics
 and graceful shutdown.
 

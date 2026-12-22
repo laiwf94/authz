@@ -160,9 +160,9 @@ disk): before, 94 to 105 us per commit from 4 to 256 writers, one fsync
 each; after, 42 us at 4 writers (0.41 fsyncs per commit), 15 us at 16
 (0.13), 7.6 us at 64 (0.048) and 6.1 us at 256 (0.033). One writer without
 fsync is unchanged (`BenchmarkCommit`, 2.0 us before, 2.1 us after). The
-authorization store still holds its own lock across a write, so
-relationship writes through it reach this path one at a time until it
-waits for the disk outside that lock too.
+authorization store waits for the disk outside its own lock as well, so
+relationship writes through the API reach this path together ("Relationship
+writes share fsyncs" below has the figures end to end).
 
 A background compactor picks the level with the highest score: level 0's
 segment count over four (`L0Trigger`), or a lower level's bytes over its
@@ -690,6 +690,31 @@ in-flight writes, fail a group under writes that depend on it, and run 16
 writers while log writes and fsyncs fail at random (3 seeds), checking
 consecutive revisions, no create acknowledged twice and the same state
 after a restart (`internal/authz/store/kv_group_test.go`).
+
+End to end, through `authz serve` over HTTP, `authzdisk writes` (bench/disk)
+runs closed-loop clients of one-touch writes against a build from before
+group commit (92941a1) and one from after, on the same disk. The client and
+server share 4 vCPUs. Every commit is fsynced, and one fsync takes about
+0.3 ms. Each step then checks that the head covers every acknowledged write
+and that a restarted server opens at that head. Writes per second, mean of
+two alternated runs (bench/README.md, "Write throughput", has the latencies):
+
+| writers | log before | log after | disk before | disk after |
+|---|---|---|---|---|
+| 1 | 2,524 | 2,590 | 2,650 | 2,666 |
+| 4 | 4,984 | 5,564 | 5,144 | 7,278 |
+| 16 | 6,445 | 7,832 | 6,121 | 15,097 |
+| 64 | 6,342 | 8,332 | 6,297 | 17,873 |
+| 256 | 6,487 | 7,627 | 5,856 | 20,887 |
+
+Before, both stores stop at about 6,400 writes per second, the rate at
+which one fsync follows another. After, the disk store reaches 20,900, and
+its median latency at 256 writers falls from 43 ms to 11 ms. The log
+store's runs from 64 writers on pass `GRANTD_RETENTION`'s 100,000
+revisions. Past that point its history collection walks the whole index
+under the write lock every 128 revisions (#288, older than group commit),
+so its p99 there rises to 63 and 148 ms. Inside the window, 64 writers on
+the log store do 14,368 writes per second at p99 10.5 ms.
 
 ### Idempotency keys
 

@@ -176,6 +176,29 @@ link the roadmap issue they come from.
   checks a loaded store end to end across a write and a restart. The
   bench workflow runs it, and `authzgate limits` holds 10M check latency,
   RSS, size and open time to limits.
+- **Concurrent writes share fsyncs**
+  ([#92](https://github.com/laiwf94/authz/issues/92)). Relationship writes,
+  filter deletes, sign-in sessions and the agents gateway's records go
+  through a group commit. Writers that arrive while an fsync is in progress
+  are written by the next one together, and they leave the store lock
+  before waiting for the disk. A write is still acknowledged only once it
+  is on disk. A failed group fails every write in it and leaves no gap in
+  the revisions. Over HTTP on the disk store, 256 writers went from 5,900
+  to 20,900 writes per second, and from 43 ms to 11 ms at the median. On the
+  log store, 64 writers went from 6,300 to 8,300 writes per second. The
+  log store's figures at high revision counts are held back by
+  [#288](https://github.com/laiwf94/authz/issues/288).
+  `authzdisk writes` runs the comparison (bench/README.md).
+- **Online checkpoints.** With `GRANTD_STORAGE=log`, the write-ahead log is
+  checkpointed into a new file while writes continue, and then switched in
+  atomically. This starts once the log reaches 64 MiB, or twice its size
+  after the last checkpoint if that is larger. The log no longer grows
+  without bound until the next restart.
+- **Write backpressure.** `GRANTD_MAX_PENDING_WRITES` (default 1024, or -1
+  for no limit) bounds the writes waiting for the store. Beyond it, writes
+  are refused at once with `resource_exhausted` (429) and a `Retry-After`
+  taken from recent write times. They are counted in
+  `grantd_write_rejected_total`.
 - **Idempotency keys on relationship writes**
   ([#92](https://github.com/laiwf94/authz/issues/92)).
   `POST /v1/relationships/write` and `POST /v1/relationships/delete` take an

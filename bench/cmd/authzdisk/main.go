@@ -5,6 +5,7 @@
 //	authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
 //	authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
 //	authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
+//	authzdisk writes  -dir DIR -authz BIN [-label NAME] [-storage log,disk] [-writers 1,4,16,64,256] [-duration D] [-warmup D] [-o FILE]
 //
 // load writes the seeded dataset of SIZE (1m, 10m, 100m or a count) into a
 // new disk store under DIR and closes it. measure opens it again in this
@@ -16,7 +17,12 @@
 // loaded store end to end through the authz binary BIN: "authz serve"
 // with GRANTD_STORAGE=disk opens it, answers the sampled checks and timed
 // drawn checks over HTTP, takes a write, and is stopped with SIGTERM and
-// started again, which must keep the write (bench/disk.Serve).
+// started again, which must keep the write (bench/disk.Serve). writes
+// measures relationship write throughput through BIN: for each storage and
+// number of closed-loop writers, a fresh "authz serve" in a new directory
+// under DIR takes one-touch writes for -duration, then must reopen at the
+// head the acknowledged writes reached (bench/disk.Writes). Running it with
+// two builds on the same DIR compares them on the same disk.
 //
 // The exit status is 0 on success, 1 when a measurement fails (a wrong
 // answer, a store that does not open) and 2 for bad flags.
@@ -34,7 +40,10 @@ import (
 	"os/signal"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 	"syscall"
+	"text/tabwriter"
+	"time"
 
 	"github.com/laiwf94/authz/bench/disk"
 )
@@ -50,6 +59,7 @@ const usage = `usage:
   authzdisk measure -dir DIR [-checks N] [-warmup N] [-workers N] [-zipf S] [-cache N] [-o FILE]
   authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
   authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
+  authzdisk writes  -dir DIR -authz BIN [-label NAME] [-storage log,disk] [-writers 1,4,16,64,256] [-duration D] [-warmup D] [-o FILE]
 `
 
 // self is the program run for run's child; a variable for tests.
@@ -94,12 +104,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		out = fs.String("o", "", "also write the result to `FILE`")
 		so.Log = stderr
 	}
+	var wo disk.WritesOptions
+	var label, storages, writers *string
+	if mode == "writes" {
+		fs.StringVar(&wo.Binary, "authz", "", "the authz `binary` to run serve from (required)")
+		label = fs.String("label", "", "a `name` for the binary in the result, such as before or after")
+		storages = fs.String("storage", "log,disk", "GRANTD_STORAGE values to measure, comma separated")
+		writers = fs.String("writers", "1,4,16,64,256", "concurrent writers, one step each, comma separated")
+		fs.DurationVar(&wo.Duration, "duration", 10*time.Second, "timed length of each step")
+		fs.DurationVar(&wo.Warmup, "warmup", 2*time.Second, "untimed writes before each step")
+		out = fs.String("o", "", "also write the result to `FILE`")
+		wo.Log = stderr
+	}
 	var cpuprofile *string
 	if mode == "measure" {
 		cpuprofile = fs.String("cpuprofile", "", "write a CPU profile of the checks to `FILE`")
 	}
 	switch mode {
-	case "load", "measure", "run", "serve":
+	case "load", "measure", "run", "serve", "writes":
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -107,8 +129,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") || (mode == "serve" && so.Binary == "") {
-		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, -size for load and run, -authz for serve; no arguments\n", mode)
+	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") || (mode == "serve" && so.Binary == "") || (mode == "writes" && wo.Binary == "") {
+		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, -size for load and run, -authz for serve and writes; no arguments\n", mode)
 		return 2
 	}
 	fail := func(err error) int {
@@ -159,6 +181,38 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		printServe(stderr, r)
+		stdout.Write(b)
+		return 0
+	case "writes":
+		if wo.Storages = splitList(*storages); len(wo.Storages) == 0 {
+			fmt.Fprintln(stderr, "authzdisk writes: -storage names no storage")
+			return 2
+		}
+		for _, s := range splitList(*writers) {
+			n, err := strconv.Atoi(s)
+			if err != nil || n <= 0 {
+				fmt.Fprintf(stderr, "authzdisk writes: -writers: %q is not a positive number\n", s)
+				return 2
+			}
+			wo.Writers = append(wo.Writers, n)
+		}
+		if len(wo.Writers) == 0 {
+			fmt.Fprintln(stderr, "authzdisk writes: -writers names no step")
+			return 2
+		}
+		r, err := disk.Writes(ctx, *dir, wo)
+		if err != nil {
+			return fail(err)
+		}
+		r.Label = *label
+		b, _ := json.MarshalIndent(r, "", "  ")
+		b = append(b, '\n')
+		if *out != "" {
+			if err := os.WriteFile(*out, b, 0o644); err != nil {
+				return fail(err)
+			}
+		}
+		printWrites(stderr, r)
 		stdout.Write(b)
 		return 0
 	}
@@ -238,3 +292,23 @@ func printServe(w io.Writer, r disk.ServeResult) {
 }
 
 func mib(n int64) string { return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20)) }
+
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func printWrites(w io.Writer, r disk.WritesResult) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "storage\twriters\twrites/s\tp50 ms\tp99 ms\tp99.9 ms\thead\t")
+	for _, s := range r.Steps {
+		fmt.Fprintf(tw, "%s\t%d\t%.0f\t%.3f\t%.3f\t%.3f\t%d\t\n", s.Storage, s.Writers, s.PerSecond,
+			s.Latency.P50/1e6, s.Latency.P99/1e6, s.Latency.P999/1e6, s.Revision)
+	}
+	tw.Flush()
+}

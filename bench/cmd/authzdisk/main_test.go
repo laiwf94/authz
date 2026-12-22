@@ -38,6 +38,11 @@ func TestUsage(t *testing.T) {
 		{"run", "-size", "1k"},
 		{"measure", "-dir", t.TempDir(), "extra"},
 		{"measure", "-nope"},
+		{"writes", "-dir", t.TempDir()},
+		{"writes", "-dir", t.TempDir(), "-authz", "x", "-writers", "4,zero"},
+		{"writes", "-dir", t.TempDir(), "-authz", "x", "-writers", "-1"},
+		{"writes", "-dir", t.TempDir(), "-authz", "x", "-writers", " , "},
+		{"writes", "-dir", t.TempDir(), "-authz", "x", "-storage", ","},
 	} {
 		if code, _, errs := runDisk(t, args...); code != 2 {
 			t.Errorf("%q: exit %d\n%s", args, code, errs)
@@ -167,5 +172,46 @@ func TestServeModeEndToEnd(t *testing.T) {
 	}
 	if r.Checks != 300 || r.Workers != 2 || r.Restart.Revision != r.Revision+1 || r.Verified == 0 {
 		t.Fatalf("result %+v", r)
+	}
+}
+
+// writes through the real binary prints its table and writes its result.
+func TestWritesMode(t *testing.T) {
+	if code, _, errs := runDisk(t, "writes", "-dir", t.TempDir()); code != 2 || !strings.Contains(errs, "-authz for serve and writes") {
+		t.Fatalf("writes without -authz: exit %d\n%s", code, errs)
+	}
+	if code, _, errs := runDisk(t, "writes", "-dir", t.TempDir(), "-authz", "x", "-storage", "memory"); code != 1 || !strings.Contains(errs, `storage "memory": want log or disk`) {
+		t.Fatalf("a bad storage: exit %d\n%s", code, errs)
+	}
+	if testing.Short() {
+		t.Skip("builds authz")
+	}
+	bin := filepath.Join(t.TempDir(), "authz")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/authz")
+	build.Dir = filepath.Join("..", "..", "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	result := filepath.Join(t.TempDir(), "writes.json")
+	code, out, errs := runDisk(t, "writes", "-dir", t.TempDir(), "-authz", bin, "-label", "after", "-storage", "disk",
+		"-writers", "1, 4", "-duration", "200ms", "-warmup", "20ms", "-o", result)
+	if code != 0 || !strings.Contains(errs, "storage  writers  writes/s") {
+		t.Fatalf("writes: exit %d\n%s", code, errs)
+	}
+	var r disk.WritesResult
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(result); err != nil || string(b) != out {
+		t.Fatalf("result file %q, %v", b, err)
+	}
+	if r.Label != "after" || len(r.Steps) != 2 || r.Steps[0].Writers != 1 || r.Steps[1].Writers != 4 || r.Steps[1].Storage != "disk" ||
+		r.Steps[1].Writes <= 0 || r.Steps[1].Restarted != r.Steps[1].Revision {
+		t.Fatalf("result %+v", r)
+	}
+	for _, line := range []string{"disk        1 ", "disk        4 "} {
+		if !strings.Contains(errs, line) {
+			t.Errorf("table lacks %q:\n%s", line, errs)
+		}
 	}
 }

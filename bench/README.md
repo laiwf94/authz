@@ -17,7 +17,7 @@ report.
 | `hdr` | High dynamic range latency histogram (standard library only) |
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
 | `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression, and holds the store on disk at scale to absolute limits |
-| `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89) |
+| `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89); measures write throughput through an authz binary (#92) |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
@@ -454,6 +454,74 @@ number is over its limit or was not measured (no `/proc`, say). The bench
 workflow's `disk` job runs it at 10m on every push and pull request, in
 about two minutes; dispatched by hand with `disk_100m`, it runs at 100m
 instead (about 3.3 GB on disk, a quarter of an hour).
+
+## Write throughput
+
+`authzdisk writes` measures relationship writes end to end through an
+`authz` binary, so two builds can be compared on the same disk (#92):
+
+```
+go build -o authzdisk ./bench/cmd/authzdisk
+git worktree add /tmp/before 92941a1 && (cd /tmp/before && go build -o /tmp/authz-before ./cmd/authz)
+go build -o /tmp/authz-after ./cmd/authz
+for b in before after; do
+  ./authzdisk writes -dir /data/writes -authz /tmp/authz-$b -label $b -o $b.json
+done
+```
+
+For each storage (`-storage log,disk`) and each number of writers
+(`-writers 1,4,16,64,256`) it starts `authz serve` over a new directory
+under `-dir`, writes the dataset schema, and runs that many clients in a
+closed loop for `-warmup` (2 s, not timed) and then `-duration` (10 s).
+Each client sends `POST /v1/relationships/write` with one `touch` of a
+relationship no other client writes, and waits for the answer before it
+sends the next. The server fsyncs every commit, which is its default, so
+one writer pays at least one fsync per write. More writers gain only as
+far as the server lets concurrent writes share fsyncs. Writes per second
+count the writes that began and ended inside the timed window.
+
+Each step also checks durability. The head must have moved by exactly the
+writes acknowledged, warmup included. Then `authz serve` is stopped with
+SIGTERM, which must exit 0, and a restarted server must open at the same
+head. Any failed write fails the run. The step's directory is removed
+afterwards.
+
+**Figures**, before group commit (92941a1) and after (#92), alternated
+twice on the dev container, with the client and server on the same 4 vCPUs
+(Intel Xeon @ 2.30GHz, go1.27.5, the same virtual disk, where one fsync
+takes about 0.3 ms). Each figure is the mean of the two runs:
+
+| storage | writers | writes/s before | writes/s after | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | --- | --- |
+| log | 1 | 2,524 | 2,590 | 0.40 → 0.37 | 0.7 → 0.7 |
+| log | 4 | 4,984 | 5,564 | 0.77 → 0.68 | 2.0 → 1.7 |
+| log | 16 | 6,445 | 7,832 | 2.42 → 1.96 | 4.8 → 4.6 |
+| log | 64 | 6,342 | 8,332 | 9.98 → 4.24 | 16.1 → 63.1 |
+| log | 256 | 6,487 | 7,627 | 39.5 → 11.9 | 59.9 → 148 |
+| disk | 1 | 2,650 | 2,666 | 0.36 → 0.36 | 0.7 → 0.8 |
+| disk | 4 | 5,144 | 7,278 | 0.75 → 0.50 | 1.9 → 1.5 |
+| disk | 16 | 6,121 | 15,097 | 2.53 → 0.89 | 5.5 → 5.1 |
+| disk | 64 | 6,297 | 17,873 | 9.92 → 3.07 | 17.1 → 12.3 |
+| disk | 256 | 5,856 | 20,887 | 43.5 → 11.2 | 60.2 → 30.3 |
+
+Before, throughput stops growing at about 6,400 writes per second from 16
+writers on, the rate at which one fsync follows another. On the disk
+store, after, 256 writers reach 3.6 times that, at a quarter of the median
+latency. One writer gains nothing, as expected: it has nobody to share an
+fsync with.
+
+On the log store, the steps from 64 writers on cross 100,000 revisions
+during the window (heads of about 108,000 to 122,000 after). That is
+`GRANTD_RETENTION`'s default. Past it, the log store's history collection
+walks the whole index under the write lock every 128 revisions. That bug
+predates group commit and is
+[#288](https://github.com/laiwf94/authz/issues/288). The before binary
+does not reach the window in 10 s (heads below 81,000). Given 20 s to get
+there, it drops from 6,440 to 5,009 writes per second with a p99 of 61 ms.
+The after binary, timed for 5 s at 64 writers and ending at revision
+85,653, inside the window, does 14,368 writes per second at p50 4.2 ms and
+p99 10.5 ms. The log store's p99 and throughput at 64 and 256 writers
+should be read again once #288 is fixed.
 
 ## The report
 
