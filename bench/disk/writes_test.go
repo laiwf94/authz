@@ -33,9 +33,12 @@ func TestMain(m *testing.M) {
 // GRANTD_DATA_DIR, like a store, except as mode says:
 //
 //	ok       every acknowledged write moves the head and is kept
-//	lose     the tenth write is acknowledged but does not move the head
+//	lose     the first relationship write is acknowledged but does not move the head
 //	forget   a restart opens one revision behind the head
-//	refuse   the tenth write is refused with 503
+//	refuse   the first relationship write is refused with 503
+//
+// lose and refuse act on the first write, which every step makes, so a
+// runner too slow for many writes in the window still sees them (#291).
 //	badstop  SIGTERM exits 1
 func fakeServe(mode string) {
 	dir := os.Getenv("GRANTD_DATA_DIR")
@@ -75,10 +78,10 @@ func fakeServe(mode string) {
 	mux.HandleFunc("POST /v1/relationships/write", auth(func(w http.ResponseWriter, r *http.Request) {
 		writes++
 		switch {
-		case writes == 10 && mode == "refuse":
+		case writes == 1 && mode == "refuse":
 			http.Error(w, `{"error":{"code":"unavailable"}}`, http.StatusServiceUnavailable)
 			return
-		case writes == 10 && mode == "lose":
+		case writes == 1 && mode == "lose":
 		default:
 			commit()
 		}
