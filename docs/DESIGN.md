@@ -1117,6 +1117,46 @@ For storage beyond memory, the map store can be swapped for an LSM or a SQL
 table keyed by `(type, id, relation, subject, created_revision)`. The `Reader`
 interface the engine depends on is a single method.
 
+### Replication stream (internal/platform/replication)
+
+The first piece of read replicas (#95) is the stream a follower reads. A
+leader serves its `storage.MVCC` with `replication.Server`: `GET
+<url>?after=<revision>` with a bearer token answers with a chunked
+response that carries every batch committed after the revision, in order,
+as soon as each commits, and runs until either side stops. Each stream is
+a `Subscription` that sleeps on the store's `Wait` and reads what committed
+with `Changes`, up to 256 batches at a time, so an idle stream costs the
+leader nothing and a busy one a read per group of commits.
+
+The body is the preamble `AZREPL1\n` and then frames of a kind byte, a
+4-byte length, the payload and a CRC-32C of all three. A change frame is
+one batch: its revision and its effective mutations in key order. A
+heartbeat frame carries the leader's head, minimum revision and clock; one
+opens every stream and one follows every second, idle or busy, so a
+follower always knows how far behind it is and can tell a quiet leader
+from a lost one. An error frame ends a stream with a reason:
+`snapshot_expired` when the store compacted past a slow follower,
+`unavailable` when it closed. A request outside the window is refused
+before the stream starts: 410 `snapshot_expired` below the minimum
+revision (the follower needs a checkpoint), 409 `revision_ahead` past the
+head (it followed another leader). Each write to a follower is bounded
+(10 s), so one that stops reading loses its stream, at most 64 streams
+are open, and `Server.Close` ends them all for a leader shutting down or
+stepping down.
+
+`replication.Client.Follow` reads streams for as long as its context
+lasts, opening the next after the last revision it applied, with jittered
+backoff, when one breaks, stalls (no frame for 5 s) or is refused for the
+moment, and stops on what retrying cannot fix. The reader checks every
+checksum and payload and the client that revisions follow on without a
+gap, so a damaged stream fails rather than applies something else; the
+tests flip and cut a stream at every byte, cut live HTTP streams at random
+points (some inside a frame) while the leader commits and check the
+follower applies all 300 revisions exactly once, and stream a disk store
+that flushes and compacts under eight writers into a memory store that
+then matches it at every revision. `replication.Apply` commits a change to
+a follower store and checks it gets the leader's revision.
+
 ## One binary (authz serve)
 
 grantd's packages moved to `internal/authz/{api,check,schema,store,token}`

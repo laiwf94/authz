@@ -20,6 +20,7 @@ TARGETS=(
   "./internal/platform/storage/wal FuzzScan 20s"
   "./internal/platform/storage FuzzTuple 10s"
   "./internal/platform/events FuzzEvent 20s"
+  "./internal/platform/replication FuzzFrame 10s"
   "./internal/platform/segment FuzzOpen 20s"
   "./internal/platform/jose FuzzParse$ 20s"
   "./internal/platform/jose FuzzParseKeySet 20s"

@@ -1,0 +1,356 @@
+package replication
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/laiwf94/authz/internal/platform/storage"
+)
+
+// ContentType is the media type of a replication stream.
+const ContentType = "application/vnd.authz.replication"
+
+// Header names a stream's response carries.
+const (
+	// HeadHeader is the leader's head when the stream started.
+	HeadHeader = "Authz-Replication-Head"
+	// MinRevisionHeader is the leader's minimum revision when the stream
+	// started, or when it refused one for being behind it.
+	MinRevisionHeader = "Authz-Replication-Min-Revision"
+)
+
+// Stream error codes, in error frames and in the JSON body of a refused
+// request.
+const (
+	CodeSnapshotExpired = "snapshot_expired" // ErrBehind
+	CodeRevisionAhead   = "revision_ahead"   // ErrAhead
+	CodeUnauthenticated = "unauthenticated"  // ErrUnauthorized
+	CodeInvalidArgument = "invalid_argument"
+	CodeUnavailable     = "unavailable"
+)
+
+// StreamError is the reason a leader refused or ended a stream.
+type StreamError struct {
+	Code    string
+	Message string
+}
+
+func (e *StreamError) Error() string {
+	return fmt.Sprintf("replication: leader: %s: %s", e.Code, e.Message)
+}
+
+// Unwrap maps the code to the error a follower acts on.
+func (e *StreamError) Unwrap() error {
+	switch e.Code {
+	case CodeSnapshotExpired:
+		return ErrBehind
+	case CodeRevisionAhead:
+		return ErrAhead
+	case CodeUnauthenticated:
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// Server defaults.
+const (
+	DefaultHeartbeat    = time.Second
+	DefaultWriteTimeout = 10 * time.Second
+	DefaultMaxStreams   = 64
+)
+
+// ServerOptions configures a Server.
+type ServerOptions struct {
+	// Source is the leader's store. Required.
+	Source Source
+	// Tokens are the bearer tokens a follower may present; at least one.
+	Tokens []string
+	// Heartbeat is how often a stream sends a heartbeat: when idle, and
+	// between batches when changes keep it busy. Default 1s.
+	Heartbeat time.Duration
+	// WriteTimeout bounds each write to a follower; one that does not
+	// take a frame in time loses its stream. Default 10s.
+	WriteTimeout time.Duration
+	// MaxStreams is how many streams may be open at once; more are
+	// refused with 503. Default 64.
+	MaxStreams int
+	// BatchLimit caps the batches read from the source at a time.
+	// Default DefaultBatchLimit.
+	BatchLimit int
+	// Logger receives one line per stream that ends with an error.
+	// Default slog.Default().
+	Logger *slog.Logger
+}
+
+// Server serves a Source as a replication stream over HTTP.
+//
+// A follower sends GET with ?after=<revision> and a bearer token. The
+// response is 200 with ContentType, then Preamble, a heartbeat, and from
+// then on a change frame for every batch committed after the revision, in
+// order, with a heartbeat every Heartbeat. The stream runs until the
+// follower goes away, a write to it times out, the server is closed, or
+// the leader cannot go on, which it says in a final error frame (the
+// source compacted past the stream: snapshot_expired; the source closed:
+// unavailable). A request it refuses gets a JSON error body
+// {"error":{"code","message"}}: 401 unauthenticated, 400 invalid_argument,
+// 410 snapshot_expired when after is below the minimum revision, 409
+// revision_ahead when it is past the head, 503 unavailable when the
+// server is closed or MaxStreams are open.
+type Server struct {
+	o      ServerOptions
+	sums   [][sha256.Size]byte
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	streams int
+	wg      sync.WaitGroup
+}
+
+// NewServer checks o and returns a Server.
+func NewServer(o ServerOptions) (*Server, error) {
+	if o.Source == nil {
+		return nil, errors.New("replication: no source")
+	}
+	if len(o.Tokens) == 0 {
+		return nil, errors.New("replication: no tokens")
+	}
+	s := &Server{}
+	for _, t := range o.Tokens {
+		if t == "" {
+			return nil, errors.New("replication: empty token")
+		}
+		s.sums = append(s.sums, sha256.Sum256([]byte(t)))
+	}
+	if o.Heartbeat <= 0 {
+		o.Heartbeat = DefaultHeartbeat
+	}
+	if o.WriteTimeout <= 0 {
+		o.WriteTimeout = DefaultWriteTimeout
+	}
+	if o.MaxStreams <= 0 {
+		o.MaxStreams = DefaultMaxStreams
+	}
+	if o.BatchLimit <= 0 {
+		o.BatchLimit = DefaultBatchLimit
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	s.o = o
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s, nil
+}
+
+// Streams is how many streams are open.
+func (s *Server) Streams() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.streams
+}
+
+// Close ends every open stream, waits for their handlers to return, and
+// refuses new streams with 503. A server shutting down calls it before
+// draining, since a stream otherwise runs until the drain times out.
+func (s *Server) Close() {
+	// Under mu, so no stream enters between the cancel and the wait.
+	s.mu.Lock()
+	s.cancel()
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+func (s *Server) authorized(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	match := 0
+	for _, k := range s.sums {
+		match |= subtle.ConstantTimeCompare(sum[:], k[:])
+	}
+	return match == 1
+}
+
+func refuse(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": msg}})
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		refuse(w, http.StatusMethodNotAllowed, CodeInvalidArgument, "use GET")
+		return
+	}
+	if !s.authorized(r) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="replication"`)
+		refuse(w, http.StatusUnauthorized, CodeUnauthenticated, "a valid replication token is required")
+		return
+	}
+	after, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, CodeInvalidArgument, "after must be a revision")
+		return
+	}
+	if !s.enter() {
+		refuse(w, http.StatusServiceUnavailable, CodeUnavailable, "no more replication streams are accepted")
+		return
+	}
+	defer s.leave()
+
+	min, head := s.o.Source.MinRevision(), s.o.Source.Head()
+	sub, err := Subscribe(s.o.Source, storage.Revision(after), s.o.BatchLimit)
+	switch {
+	case errors.Is(err, ErrBehind):
+		w.Header().Set(MinRevisionHeader, strconv.FormatUint(uint64(min), 10))
+		refuse(w, http.StatusGone, CodeSnapshotExpired, err.Error())
+		return
+	case errors.Is(err, ErrAhead):
+		w.Header().Set(HeadHeader, strconv.FormatUint(uint64(head), 10))
+		refuse(w, http.StatusConflict, CodeRevisionAhead, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(s.ctx, cancel)()
+
+	h := w.Header()
+	h.Set("Content-Type", ContentType)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(HeadHeader, strconv.FormatUint(uint64(head), 10))
+	h.Set(MinRevisionHeader, strconv.FormatUint(uint64(min), 10))
+	w.WriteHeader(http.StatusOK)
+	st := &stream{s: s, w: w, rc: http.NewResponseController(w), bw: bufio.NewWriterSize(w, 64<<10)}
+	if err := st.run(ctx, sub); err != nil && ctx.Err() == nil {
+		s.o.Logger.Warn("replication stream ended", "after", after, "revision", sub.Revision(), "remote", r.RemoteAddr, "error", err.Error())
+	}
+}
+
+func (s *Server) enter() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || s.streams >= s.o.MaxStreams {
+		return false
+	}
+	s.streams++
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) leave() {
+	s.mu.Lock()
+	s.streams--
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+type stream struct {
+	s   *Server
+	w   http.ResponseWriter
+	rc  *http.ResponseController
+	bw  *bufio.Writer
+	buf []byte
+}
+
+// flush writes what is buffered within the write timeout.
+func (st *stream) flush() error {
+	if err := st.rc.SetWriteDeadline(time.Now().Add(st.s.o.WriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if err := st.bw.Flush(); err != nil {
+		return err
+	}
+	return st.rc.Flush()
+}
+
+func (st *stream) write(b []byte) error {
+	_, err := st.bw.Write(b)
+	return err
+}
+
+func (st *stream) heartbeat() error {
+	src := st.s.o.Source
+	// Read the minimum first: it only grows, so it never passes the head.
+	min := src.MinRevision()
+	st.buf = AppendHeartbeat(st.buf[:0], Heartbeat{Head: src.Head(), MinRevision: min, Time: time.Now()})
+	return st.write(st.buf)
+}
+
+func (st *stream) run(ctx context.Context, sub *Subscription) error {
+	if err := st.write([]byte(Preamble)); err != nil {
+		return err
+	}
+	if err := st.heartbeat(); err != nil {
+		return err
+	}
+	if err := st.flush(); err != nil {
+		return err
+	}
+	beat := st.s.o.Heartbeat
+	last := time.Now()
+	for {
+		wait := beat - time.Since(last)
+		var cs []storage.Change
+		var err error
+		if wait > 0 {
+			wctx, cancel := context.WithTimeout(ctx, wait)
+			cs, err = sub.Next(wctx)
+			cancel()
+		} else {
+			err = context.DeadlineExceeded
+		}
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err == nil:
+			for _, c := range cs {
+				if st.buf, err = AppendChange(st.buf[:0], c); err != nil {
+					return st.fail(CodeUnavailable, err)
+				}
+				if err := st.write(st.buf); err != nil {
+					return err
+				}
+			}
+		case errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, ErrBehind):
+			return st.fail(CodeSnapshotExpired, err)
+		default:
+			return st.fail(CodeUnavailable, err)
+		}
+		if time.Since(last) >= beat {
+			if err := st.heartbeat(); err != nil {
+				return err
+			}
+			last = time.Now()
+		}
+		if err := st.flush(); err != nil {
+			return err
+		}
+	}
+}
+
+// fail ends the stream with an error frame and returns cause.
+func (st *stream) fail(code string, cause error) error {
+	st.buf = AppendError(st.buf[:0], &StreamError{Code: code, Message: cause.Error()})
+	if err := st.write(st.buf); err == nil {
+		_ = st.flush()
+	}
+	return cause
+}
