@@ -36,10 +36,10 @@ func TestMain(m *testing.M) {
 //	lose     the first relationship write is acknowledged but does not move the head
 //	forget   a restart opens one revision behind the head
 //	refuse   the first relationship write is refused with 503
+//	badstop  SIGTERM exits 1
 //
 // lose and refuse act on the first write, which every step makes, so a
 // runner too slow for many writes in the window still sees them (#291).
-//	badstop  SIGTERM exits 1
 func fakeServe(mode string) {
 	dir := os.Getenv("GRANTD_DATA_DIR")
 	headFile := filepath.Join(dir, "head")
