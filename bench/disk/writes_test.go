@@ -88,10 +88,12 @@ func fakeServe(mode string) {
 	if err != nil {
 		os.Exit(3)
 	}
-	fmt.Printf(`{"msg":"listening","addr":%q}`+"\n", ln.Addr().String())
-	go func() { _ = http.Serve(ln, mux) }()
+	// SIGTERM is caught before the listening line: the harness may stop
+	// a server as soon as it reads that line (the reopen check does).
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
+	fmt.Printf(`{"msg":"listening","addr":%q}`+"\n", ln.Addr().String())
+	go func() { _ = http.Serve(ln, mux) }()
 	<-stop
 	if mode == "badstop" {
 		os.Exit(1)
