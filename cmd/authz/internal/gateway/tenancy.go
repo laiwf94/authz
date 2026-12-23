@@ -8,10 +8,13 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
+	"github.com/laiwf94/authz/internal/authn/orgs"
 	"github.com/laiwf94/authz/internal/authn/server"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authn/tenantconfig"
+	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/diskstore"
+	"github.com/laiwf94/authz/internal/platform/seal"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
 	"github.com/laiwf94/authz/internal/platform/tenant"
@@ -101,7 +104,7 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 // sessions in it.
 func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string, timeouts session.Options) (*sessionStorage, error) {
 	ten, publicURL := &cfg.Tenancy, cfg.PublicURL
-	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig}})
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers}})
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +209,31 @@ func seedTenant(ts *tenant.Store, objs *tenantconfig.Store, cfg *config.Config, 
 	}
 	return err
 }
+
+// openOrgs keeps the members and invitations of the tenants'
+// organizations in the registry's MVCC, invitation links sealed with
+// keys (the cookie key ring, so a link stops opening once the keys that
+// sealed it are rotated out), on the server's Tenancy. Without tenancy
+// there are no organizations to keep.
+func (ss *sessionStorage) openOrgs(keys *seal.Keyring, now func() time.Time) error {
+	if ss.tenancy == nil {
+		return nil
+	}
+	st, err := orgs.New(ss.tenants, keys, orgs.Options{Clock: nowClock{Clock: clock.Real(), now: now}})
+	if err != nil {
+		return fmt.Errorf("organizations: %w", err)
+	}
+	ss.tenancy.Orgs = st
+	return nil
+}
+
+// nowClock is the real clock telling the gateway's time.
+type nowClock struct {
+	clock.Clock
+	now func() time.Time
+}
+
+func (c nowClock) Now() time.Time { return c.now() }
 
 // tenancyChanges lists what a reloaded configuration changes that the
 // running resolver was built from, which applies on restart.

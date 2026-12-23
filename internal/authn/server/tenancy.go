@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
+	"github.com/laiwf94/authz/internal/authn/orgs"
 	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authn/tenantconfig"
@@ -67,6 +68,13 @@ type Tenancy struct {
 	// configuration. The store's OnChange should call TenantChanged and
 	// Config should read from it. Nil answers those calls with 404.
 	Objects *tenantconfig.Store
+	// Orgs, when set, keeps organizations' members and invitations: the
+	// admin API lists, stores and removes them under
+	// /admin/tenants/{tenant}/orgs/{org}/ (members, invitations), and
+	// GET /invitation at an organization's address lets a user sign in
+	// with one of the tenant's providers and accept an invitation (orgs.go).
+	// Nil answers those with 404.
+	Orgs *orgs.Store
 }
 
 // tenantRetry is how long a tenant whose configuration could not be

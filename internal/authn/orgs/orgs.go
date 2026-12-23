@@ -342,6 +342,15 @@ func normalRoles(roles []string) ([]string, error) {
 	return out, nil
 }
 
+// Organization returns the registry's record of organization sc, for a
+// page that names it: its display name and whether it is disabled.
+func (s *Store) Organization(sc tenant.Scope) (tenant.Organization, error) {
+	if err := orgScope(sc); err != nil {
+		return tenant.Organization{}, err
+	}
+	return s.ts.Org(sc.Tenant, sc.Org)
+}
+
 // PutMember makes m a member of organization sc with exactly m's roles,
 // replacing what an existing membership holds except when it was added
 // and the invitation it came with. Added is set from the clock for a new

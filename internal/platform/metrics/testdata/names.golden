@@ -78,6 +78,7 @@ wicket_bearer_tokens_total counter result
 wicket_http_request_duration_seconds histogram route
 wicket_http_requests_total counter code route
 wicket_logins_total counter reason result
+wicket_org_invitations_accepted_total counter reason result
 wicket_rate_limited_total counter
 wicket_relationship_checks_total counter result
 wicket_revalidations_total counter provider result

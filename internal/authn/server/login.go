@@ -196,6 +196,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if su != nil {
 		st.StepUp, st.MaxAge, st.ACR = stepRule, max(su.MaxAgeSeconds(), 0), su.ACRValues
 	}
+	s.beginLogin(w, r, rt, here, p, st, su)
+}
+
+// beginLogin sends the browser to provider p with a new login whose
+// state is st, asking for what step-up su needs when it is not nil, and
+// keeps st in the browser's login cookie for the answer.
+func (s *Server) beginLogin(w http.ResponseWriter, r *http.Request, rt *runtime, here *site, p *provider, st *loginState, su *policy.StepUp) {
 	var target string
 	var err error
 	sameSite := http.SameSiteLaxMode
@@ -235,7 +242,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		target, err = sp.AuthnRequestURLWith(st.RequestID, st.State, o)
 	}
 	if err != nil {
-		s.loginFailed(w, r, rt, p.id, a.id, reasonOf(err), err)
+		s.loginFailed(w, r, rt, p.id, st.App, reasonOf(err), err)
 		return
 	}
 	s.setLoginCookie(w, r, here, st, sameSite)
@@ -446,7 +453,12 @@ func (s *Server) finishLogin(w http.ResponseWriter, r *http.Request, rt *runtime
 		Path: "/", Domain: here.domain, Expires: sess.ExpiresAt, Secure: true, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode})
 	ip := clientIP(r, s.opts.TrustedProxies)
-	s.audit(r.Context(), audit.Envelope{Actor: id.Subject, Subject: "app:" + st.App, Action: "login", Decision: audit.Allow},
+	// A login an invitation page started is for no app.
+	subject := "invitation"
+	if st.App != "" {
+		subject = "app:" + st.App
+	}
+	s.audit(r.Context(), audit.Envelope{Actor: id.Subject, Subject: subject, Action: "login", Decision: audit.Allow},
 		audit.LoginSucceeded{Provider: id.Provider, App: st.App, Session: sess.ID, Email: id.Email, ClientIP: ip},
 		slog.String("provider", id.Provider), slog.String("app", st.App),
 		slog.String("sub", id.Subject), slog.String("email", id.Email), slog.String("session", sess.ID),

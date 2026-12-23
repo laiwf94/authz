@@ -63,6 +63,14 @@ func mixedEvents() []struct {
 			TenantConfigWritten{Kind: "app", ID: "wiki", Revision: 7}},
 		{Envelope{Tenant: "acme", Actor: "admin", Subject: "provider:corp", Action: "tenant_config.delete", Decision: Deny},
 			TenantConfigRejected{Kind: "provider", ID: "corp", Reason: "invalid_config", Error: "$.apps[0].providers[0]: no such provider"}},
+		{Envelope{Tenant: "acme/eng", Actor: "admin", Subject: "member:corp/alice", Action: "org_member.put"},
+			OrgMemberWritten{Provider: "corp", Subject: "alice", Op: "put", Roles: []string{"admin"}}},
+		{Envelope{Tenant: "acme/eng", Actor: "admin", Subject: "invitation:0f", Action: "org_invitation.create"},
+			OrgInvitationWritten{ID: "0f", Op: "create", Email: "bob@example.com", Roles: []string{"dev"}, Expires: 1700000000}},
+		{Envelope{Tenant: "acme/eng", Actor: "bob", Subject: "invitation:0f", Action: "org_invitation.accept", Decision: Allow},
+			OrgInvitationAccepted{ID: "0f", Provider: "corp", Email: "bob@example.com", Roles: []string{"dev"}}},
+		{Envelope{Tenant: "acme/eng", Subject: "invitation", Action: "org_invitation.accept", Decision: Deny},
+			OrgRequestRejected{Kind: "accept", Reason: "invalid_token"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }

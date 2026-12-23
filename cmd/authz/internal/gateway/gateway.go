@@ -584,6 +584,9 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		return err
 	}
 	defer stored.close()
+	if err := stored.openOrgs(cookies, clk); err != nil {
+		return err
+	}
 	sessions := stored.sessions
 	// A malformed signing key stops the subcommand even without a log of
 	// its own to sign: the key is the platform's.

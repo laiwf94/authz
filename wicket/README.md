@@ -256,6 +256,12 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `GET /admin/tenants/{tenant}/providers`, `.../apps` | The tenant's own providers, or apps. |
 | `PUT /admin/tenants/{tenant}/providers/{id}`, `.../apps/{id}` | Store one provider or app (the body, as the file writes it). |
 | `DELETE /admin/tenants/{tenant}/providers/{id}`, `.../apps/{id}` | Remove one. |
+| `GET /admin/tenants/{tenant}/orgs/{org}/members` | The organization's members, with their roles. |
+| `PUT /admin/tenants/{tenant}/orgs/{org}/members/{provider}/{sub}` `{"roles","email"}` | Make a user of one of the tenant's providers a member with exactly these roles. |
+| `DELETE /admin/tenants/{tenant}/orgs/{org}/members/{provider}/{sub}` | Remove a member. |
+| `GET /admin/tenants/{tenant}/orgs/{org}/invitations[/{id}]` | The organization's invitations (or one), each with its state: `pending`, `accepted`, `revoked` or `expired`. |
+| `POST /admin/tenants/{tenant}/orgs/{org}/invitations` `{"email","roles","ttl_seconds","invited_by"}` | Make an invitation; 201 with its `token` and `url`, the accept page at the organization's address, shown only here. |
+| `DELETE /admin/tenants/{tenant}/orgs/{org}/invitations/{id}` | Revoke an invitation; an accepted one is 409 `already_accepted`. |
 | `GET /metrics` | Prometheus metrics. |
 
 With tenancy on, `tenant` (`acme` or `acme/eng`) makes a call work on
@@ -274,6 +280,24 @@ Since a tenant's first provider replaces the file's providers the file's
 apps accept, a tenant moves to its own with one `PUT .../config` holding
 both. Each write is audited as `authn.tenant_config_written` or
 `authn.tenant_config_rejected` with the tenant.
+
+An organization keeps members and invitations in the same store. An
+invitation offers roles for `ttl_seconds` (7 days by default, at most
+30), to whoever holds its link or, with `email`, only to a user whose
+provider asserts that address. Its `url` opens `/invitation` at the
+organization's address (`https://login.example.com/t/acme/o/eng/invitation?token=...`;
+the same link at another address is sent there, so give organizations a
+path prefix or a host): the page names the organization and the roles,
+lets the user sign in with any of the tenant's providers and come back,
+and accepts with one button. A link is used once; revoked, expired and
+used links get a page that says so, and a user whose sign-in asserts
+another address than the invitation's is not accepted. Links are sealed
+with the cookie keys, so they stop opening once those keys are rotated
+out. Admin writes are audited as `authn.org_member_written` and
+`authn.org_invitation_written`, acceptances as
+`authn.org_invitation_accepted`, and refusals of either as
+`authn.org_request_rejected` with the reason, each with the
+organization (`acme/eng`) as the tenant.
 
 Each tenant's address is a SAML service provider of its own: at
 `https://login.example.com/t/acme` the partner provider's entity ID is

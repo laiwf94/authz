@@ -160,6 +160,53 @@ type TenantConfigRejected struct {
 	Error  string `json:"error,omitempty"` // the problems, for invalid_config
 }
 
+// OrgMemberWritten is a change to an organization's members through the
+// admin API: a member stored with exactly Roles, or removed. Envelope:
+// tenant "tenant/org", actor "admin", subject "member:<provider>/<sub>",
+// action "org_member.put" or "org_member.remove".
+type OrgMemberWritten struct {
+	Provider string   `json:"provider"`
+	Subject  string   `json:"sub"`
+	Op       string   `json:"op"` // put, remove
+	Roles    []string `json:"roles,omitempty"`
+}
+
+// OrgInvitationWritten is an invitation to an organization made or
+// revoked through the admin API. Envelope: tenant "tenant/org", actor
+// "admin", subject "invitation:<id>", action "org_invitation.create" or
+// "org_invitation.revoke".
+type OrgInvitationWritten struct {
+	ID      string   `json:"id"`
+	Op      string   `json:"op"` // create, revoke
+	Email   string   `json:"email,omitempty"`
+	Roles   []string `json:"roles,omitempty"`
+	Expires int64    `json:"expires,omitempty"` // Unix seconds
+}
+
+// OrgInvitationAccepted is a signed-in user accepting an invitation on
+// the organization's accept page. Roles are the member's roles after it.
+// Envelope: tenant "tenant/org", actor the user's subject, subject
+// "invitation:<id>", action "org_invitation.accept", decision allow.
+type OrgInvitationAccepted struct {
+	ID       string   `json:"id"`
+	Provider string   `json:"provider"`
+	Email    string   `json:"email,omitempty"`
+	Roles    []string `json:"roles,omitempty"`
+}
+
+// OrgRequestRejected is a refused change to an organization: an admin
+// write to its members or invitations (kind member or invitation), or an
+// acceptance on its accept page (kind accept). Envelope as for the
+// change, decision deny; an acceptance whose user is not yet known has
+// no actor.
+type OrgRequestRejected struct {
+	Kind     string `json:"kind"`
+	ID       string `json:"id,omitempty"` // invitation ID, or provider/sub of a member
+	Reason   string `json:"reason"`
+	Provider string `json:"provider,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // --- agents track (toolgate, authz mcp) ---
 
 // ToolCall is one stage of a tool call: refused, started or completed.
@@ -384,8 +431,12 @@ const (
 	EventConfigLoaded     = "authn.config_loaded"
 	EventConfigLoadFailed = "authn.config_load_failed"
 
-	EventTenantConfigWritten  = "authn.tenant_config_written"
-	EventTenantConfigRejected = "authn.tenant_config_rejected"
+	EventTenantConfigWritten   = "authn.tenant_config_written"
+	EventTenantConfigRejected  = "authn.tenant_config_rejected"
+	EventOrgMemberWritten      = "authn.org_member_written"
+	EventOrgInvitationWritten  = "authn.org_invitation_written"
+	EventOrgInvitationAccepted = "authn.org_invitation_accepted"
+	EventOrgRequestRejected    = "authn.org_request_rejected"
 
 	EventToolCall          = "tool_call"
 	EventResourceRead      = "resource_read"
@@ -403,35 +454,39 @@ const (
 	EventStaticKeyRevoked  = "static_key_revoked"
 )
 
-func (SchemaWritten) AuditEvent() string        { return EventSchemaWritten }
-func (RelationshipsWritten) AuditEvent() string { return EventRelationshipsWritten }
-func (CheckDecided) AuditEvent() string         { return EventCheckDecided }
-func (LoginSucceeded) AuditEvent() string       { return EventLoginSucceeded }
-func (LoginFailed) AuditEvent() string          { return EventLoginFailed }
-func (LoginRejected) AuditEvent() string        { return EventLoginRejected }
-func (Logout) AuditEvent() string               { return EventLogout }
-func (LogoutRejected) AuditEvent() string       { return EventLogoutRejected }
-func (SessionRevoked) AuditEvent() string       { return EventSessionRevoked }
-func (SessionEnded) AuditEvent() string         { return EventSessionEnded }
-func (AccessDenied) AuditEvent() string         { return EventAccessDenied }
-func (ConfigLoaded) AuditEvent() string         { return EventConfigLoaded }
-func (ConfigLoadFailed) AuditEvent() string     { return EventConfigLoadFailed }
-func (TenantConfigWritten) AuditEvent() string  { return EventTenantConfigWritten }
-func (TenantConfigRejected) AuditEvent() string { return EventTenantConfigRejected }
-func (ToolCall) AuditEvent() string             { return EventToolCall }
-func (ResourceRead) AuditEvent() string         { return EventResourceRead }
-func (ApprovalRequested) AuditEvent() string    { return EventApprovalRequested }
-func (ApprovalDecided) AuditEvent() string      { return EventApprovalDecided }
-func (ToolApproved) AuditEvent() string         { return EventToolApproved }
-func (ToolQuarantined) AuditEvent() string      { return EventToolQuarantined }
-func (PromptGet) AuditEvent() string            { return EventPromptGet }
-func (PromptApproved) AuditEvent() string       { return EventPromptApproved }
-func (PromptQuarantined) AuditEvent() string    { return EventPromptQuarantined }
-func (PolicyApplied) AuditEvent() string        { return EventPolicyApplied }
-func (PolicyRejected) AuditEvent() string       { return EventPolicyRejected }
-func (StaticKeyCreated) AuditEvent() string     { return EventStaticKeyCreated }
-func (StaticKeyRotated) AuditEvent() string     { return EventStaticKeyRotated }
-func (StaticKeyRevoked) AuditEvent() string     { return EventStaticKeyRevoked }
+func (SchemaWritten) AuditEvent() string         { return EventSchemaWritten }
+func (RelationshipsWritten) AuditEvent() string  { return EventRelationshipsWritten }
+func (CheckDecided) AuditEvent() string          { return EventCheckDecided }
+func (LoginSucceeded) AuditEvent() string        { return EventLoginSucceeded }
+func (LoginFailed) AuditEvent() string           { return EventLoginFailed }
+func (LoginRejected) AuditEvent() string         { return EventLoginRejected }
+func (Logout) AuditEvent() string                { return EventLogout }
+func (LogoutRejected) AuditEvent() string        { return EventLogoutRejected }
+func (SessionRevoked) AuditEvent() string        { return EventSessionRevoked }
+func (SessionEnded) AuditEvent() string          { return EventSessionEnded }
+func (AccessDenied) AuditEvent() string          { return EventAccessDenied }
+func (ConfigLoaded) AuditEvent() string          { return EventConfigLoaded }
+func (ConfigLoadFailed) AuditEvent() string      { return EventConfigLoadFailed }
+func (TenantConfigWritten) AuditEvent() string   { return EventTenantConfigWritten }
+func (TenantConfigRejected) AuditEvent() string  { return EventTenantConfigRejected }
+func (OrgMemberWritten) AuditEvent() string      { return EventOrgMemberWritten }
+func (OrgInvitationWritten) AuditEvent() string  { return EventOrgInvitationWritten }
+func (OrgInvitationAccepted) AuditEvent() string { return EventOrgInvitationAccepted }
+func (OrgRequestRejected) AuditEvent() string    { return EventOrgRequestRejected }
+func (ToolCall) AuditEvent() string              { return EventToolCall }
+func (ResourceRead) AuditEvent() string          { return EventResourceRead }
+func (ApprovalRequested) AuditEvent() string     { return EventApprovalRequested }
+func (ApprovalDecided) AuditEvent() string       { return EventApprovalDecided }
+func (ToolApproved) AuditEvent() string          { return EventToolApproved }
+func (ToolQuarantined) AuditEvent() string       { return EventToolQuarantined }
+func (PromptGet) AuditEvent() string             { return EventPromptGet }
+func (PromptApproved) AuditEvent() string        { return EventPromptApproved }
+func (PromptQuarantined) AuditEvent() string     { return EventPromptQuarantined }
+func (PolicyApplied) AuditEvent() string         { return EventPolicyApplied }
+func (PolicyRejected) AuditEvent() string        { return EventPolicyRejected }
+func (StaticKeyCreated) AuditEvent() string      { return EventStaticKeyCreated }
+func (StaticKeyRotated) AuditEvent() string      { return EventStaticKeyRotated }
+func (StaticKeyRevoked) AuditEvent() string      { return EventStaticKeyRevoked }
 
 // Defs are the definitions Default registers, in track order.
 func Defs() []Def {
@@ -452,6 +507,10 @@ func Defs() []Def {
 		{TrackAuthn, ConfigLoadFailed{}, NeedAction},
 		{TrackAuthn, TenantConfigWritten{}, NeedActor | NeedSubject | NeedAction},
 		{TrackAuthn, TenantConfigRejected{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
+		{TrackAuthn, OrgMemberWritten{}, NeedActor | NeedSubject | NeedAction},
+		{TrackAuthn, OrgInvitationWritten{}, NeedActor | NeedSubject | NeedAction},
+		{TrackAuthn, OrgInvitationAccepted{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
+		{TrackAuthn, OrgRequestRejected{}, NeedSubject | NeedAction | NeedDecision},
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},

@@ -272,6 +272,7 @@ func (s *Server) routes() {
 	s.route(s.adminMux, "POST /admin/reload", s.adminOnly(s.handleReload))
 	s.route(s.adminMux, "POST /admin/explain", s.adminOnly(s.handleExplain))
 	s.tenantObjectRoutes()
+	s.orgRoutes()
 	s.route(s.adminMux, "GET /metrics", s.adminOnly(s.handleMetrics))
 	s.route(s.adminMux, "GET /healthz", s.handleHealth)
 	s.route(s.adminMux, "/", func(w http.ResponseWriter, r *http.Request) {

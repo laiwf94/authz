@@ -4026,6 +4026,53 @@ tampered, foreign, forged and moved tokens, key rotation, a deleted and
 recreated organization, 16 concurrent acceptances of one link, pruning,
 damaged records and a store reopened from disk.
 
+**In the gateway.** `authz gateway` with tenancy keeps an `orgs.Store`
+over the tenant registry's MVCC (now scoping `SpaceMembers` too), sealing
+links with the cookie key ring, and serves it as `server.Tenancy.Orgs`:
+
+- **Admin API** under `/admin/tenants/{tenant}/orgs/{org}/`: list, put
+  and remove `members/{provider}/{sub}` (the subject takes the rest of the
+  path, so it may hold a slash), and list, make, read and revoke
+  `invitations`. A member's provider must be one the tenant is served
+  with. Making an invitation answers its token and `url`, the accept page
+  at the organization's address (`tenant.Resolver.Address`); listings
+  never show tokens again. Bodies are strict JSON of at most 16 KiB. The
+  organization is checked with the registry first, so a missing or
+  disabled one (or tenant) is refused as its public requests are; store
+  errors map to 400 `invalid_argument`, 404 `not_found` and 409
+  `already_accepted`.
+- **Accept page.** `GET /invitation?token=` at the organization's address
+  opens the token (`Store.Open`), and a request at another scope's
+  address is redirected to the organization's. A user not signed in
+  there, or signed in with an account whose email is not the
+  invitation's, gets the tenant's providers; `&provider=P` starts a
+  login at P whose sealed state returns to the page (the login names no
+  app, and is audited with the subject `invitation`). A signed-in user
+  gets a form whose CSRF token seals the session ID and the invitation
+  ID under `org_accept` and the scope's purpose tag, so it accepts that
+  invitation only, for that session only, at that address only.
+  `POST /invitation/accept` checks the origin, the scope, the session and
+  the token, then calls `Store.Accept` with the session's provider,
+  subject and email (an OpenID provider's email is kept only when it is
+  verified). Both are behind the login rate limit.
+- **Audit.** `authn.org_member_written` (op `put` with the roles, or
+  `remove`), `authn.org_invitation_written` (op `create` with the email,
+  roles and expiry, or `revoke`), `authn.org_invitation_accepted` (the
+  member's roles after it) and `authn.org_request_rejected` (kind
+  `member`, `invitation` or `accept`, with the reason: `invalid_argument`,
+  `not_found`, `already_accepted`, `invalid_token`, `expired`, `revoked`,
+  `wrong_user`, `csrf_token_invalid`, `not_signed_in`). The envelope's
+  tenant is the organization's scope (`acme/eng`); the actor is `admin`
+  or the accepting user's subject. `wicket_org_invitations_accepted_total`
+  counts acceptances by result and reason.
+
+`TestOrgInvitationAccept` signs a user in from the page through the fake
+provider and accepts, then refuses the used link, an invitation for
+another address (which stays pending) and a form token of another
+invitation; `TestOrgInvitationRefusals` and `TestOrgMembersAdmin` cover
+the refusals; `TestRunOrgMembersAdmin` runs through `authz gateway`'s
+listeners and keeps members and invitations on disk across a restart.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit

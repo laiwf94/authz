@@ -101,6 +101,20 @@ var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctyp
 {{if .Others}}<form class="all" method="post" action="{{.EndURL}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="all" value="others"><button class="primary" type="submit">End all other sessions</button></form>{{end}}
 {{template "bottom" .}}{{end}}
 
+{{define "invite"}}{{template "top" .}}
+<h1>Join {{.Org}}</h1>
+<p>You are invited to join <span class="who">{{.Org}}</span>{{if .Roles}} as {{.Roles}}{{end}}.{{if .Email}} The invitation is for {{.Email}}.{{end}}</p>
+{{if .User}}<p>You are signed in as <span class="who">{{.User}}</span>.</p>{{end}}
+{{if .AcceptURL}}<form method="post" action="{{.AcceptURL}}"><input type="hidden" name="token" value="{{.Token}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="primary" type="submit">Accept invitation</button></form>{{end}}
+{{if .Wrong}}<p>This account is not the one the invitation was sent to. Sign in with that account to accept.</p>{{end}}
+{{if .Providers}}{{if not .Wrong}}<p>Sign in to accept.</p>{{end}}<div class="list">{{range .Providers}}<a class="btn" href="{{.URL}}">{{.Name}}</a>{{end}}</div>{{end}}
+<p class="code">Expires {{.Expires}}</p>
+{{template "bottom" .}}{{end}}
+
+{{define "joined"}}{{template "top" .}}
+<h1>You joined {{.Org}}</h1><p>You are a member as <span class="who">{{.User}}</span>{{if .Roles}}, with the roles {{.Roles}}{{end}}. You can close this window.</p>
+{{template "bottom" .}}{{end}}
+
 {{define "loggedout"}}{{template "top" .}}
 <h1>You are signed out</h1><p>You can close this window.</p>
 {{template "bottom" .}}{{end}}

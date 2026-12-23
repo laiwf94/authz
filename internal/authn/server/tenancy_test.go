@@ -17,8 +17,10 @@ import (
 
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/fakeidp"
+	"github.com/laiwf94/authz/internal/authn/orgs"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authn/tenantconfig"
+	pclock "github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
@@ -49,7 +51,18 @@ type tenantHarness struct {
 	configMu    sync.Mutex
 	configErr   error
 	configCalls map[string]int
+	// orgs keeps the organizations' members and invitations
+	// (Tenancy.Orgs), on the harness's clock.
+	orgs *orgs.Store
 }
+
+// harnessClock is the real clock telling the harness's time.
+type harnessClock struct {
+	pclock.Clock
+	c *clock
+}
+
+func (hc harnessClock) Now() time.Time { return hc.c.Now() }
 
 // tenantSites are the path prefixes of the scopes other than default.
 var tenantSites = []string{"/t/acme", "/t/globex", "/t/acme/o/eng"}
@@ -95,7 +108,7 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 		}
 	}
 	th := &tenantHarness{harness: h, opened: map[tenant.Scope]*session.Store{}, configCalls: map[string]int{}}
-	ts, err := tenant.New(memstore.New(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig}})
+	ts, err := tenant.New(memstore.New(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +140,10 @@ func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
 	t.Cleanup(func() { sessions.Close() })
 	so := h.srv.opts
 	so.Sessions, so.Metrics = sessions, metrics.New()
-	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open, Config: th.config, Objects: th.objects}
+	if th.orgs, err = orgs.New(ts, so.Keys, orgs.Options{Clock: harnessClock{Clock: pclock.Real(), c: h.clk}}); err != nil {
+		t.Fatal(err)
+	}
+	so.Tenancy = &Tenancy{Resolver: th.resolver, Sessions: th.open, Config: th.config, Objects: th.objects, Orgs: th.orgs}
 	srv, err := New(so)
 	if err != nil {
 		t.Fatal(err)

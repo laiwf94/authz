@@ -792,3 +792,26 @@ func TestOnDisk(t *testing.T) {
 		t.Fatalf("%+v, %v", m, err)
 	}
 }
+
+// TestOrganization reads the registry's record of an organization, for a
+// page that names it, and refuses a tenant's scope and a missing
+// organization.
+func TestOrganization(t *testing.T) {
+	e := newEnv(t, nil, nil)
+	if _, err := e.ts.UpdateOrg("acme", "eng", func(o *tenant.Organization) error {
+		o.DisplayName = "Engineering"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := e.os.Organization(eng)
+	if err != nil || o.DisplayName != "Engineering" || o.Tenant != "acme" || o.ID != "eng" {
+		t.Fatalf("%+v %v", o, err)
+	}
+	if _, err := e.os.Organization(tenant.In("acme")); !errors.Is(err, orgs.ErrInvalid) {
+		t.Fatalf("tenant scope: %v", err)
+	}
+	if _, err := e.os.Organization(tenant.InOrg("acme", "ops")); !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("missing organization: %v", err)
+	}
+}

@@ -732,7 +732,10 @@ provider refused or could not vouch for at revalidation, or ended with a
 back-channel logout or a SAML LogoutRequest, with its reason),
 `config_loaded`, `config_load_failed`, `tenant_config_written`,
 `tenant_config_rejected` (writes to a tenant's own providers and apps on
-the admin API).
+the admin API), `org_member_written`, `org_invitation_written` (an
+organization's members and invitations changed on the admin API),
+`org_invitation_accepted` and `org_request_rejected` (an acceptance on the
+accept page, or a refused admin write or acceptance, with its reason).
 Entries carry the request id, provider, subject, email, public session id and
 client address. They contain personal data; the session log does too, and is
 created with mode 0600.
