@@ -172,6 +172,9 @@ func restartOnly(a, b config) []string {
 	if !a.auditShip.Equal(b.auditShip) {
 		out = append(out, "audit_ship")
 	}
+	if !a.events.equal(b.events) {
+		out = append(out, "events")
+	}
 	if a.keyLimit.Rate != b.keyLimit.Rate {
 		out = append(out, "key_rate")
 	}

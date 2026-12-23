@@ -614,6 +614,34 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Event stream for the platform: webhooks, SIEM shipping and the relationship change feed** ([#99](https://github.com/laiwf94/authz/issues/99)).
+  Week 9 has one task left: the dead-letter console page, which waits on
+  the console shell (#121).
+  - `internal/platform/events`: subscriptions that select events by track,
+    tenant, type and a CEL filter, each with a durable, ordered queue in the
+    shared storage, delivered as signed webhooks (the Standard Webhooks
+    scheme, HMAC over the raw body with a timestamp) with backoff, through
+    the egress guard and without redirects. An event the receiver refuses
+    for good, or that runs out of tries, becomes a dead letter that can be
+    replayed or discarded. `authz_events_*` metrics report deliveries,
+    pending events and lag, with a per-subscription lag bound.
+  - Relationship changes as events: `relationship.written`,
+    `relationship.deleted` and `relationship.resync`, each with the
+    consistency token of its revision, queued exactly once through a
+    producer cursor kept in the bus.
+  - `authz serve` runs it from `$.serve.events`: the file's subscriptions,
+    each with its own signing secret, the bus in `data_dir/events`, the
+    bridge, the sender and the monitor. A restart or a crash delivers what
+    was left. On the log store a crash costs consumers one resync, because
+    the store keeps no history across a restart (#289).
+  - Audit shipping from `authz serve`, `gateway` and `mcp` (`audit_ship`)
+    to an append-only sink such as `authz-sink`, which refuses gaps and
+    checks the chain's head hash. The acknowledged position survives
+    restarts.
+  - End to end: a SIEM fed by audit batches through `authz run` across
+    SIGTERM, an outage and SIGKILL, and a search index fed by relationship
+    webhooks through `authz serve` across SIGTERM, an outage and SIGKILL, on
+    both storages.
 - **Observability for the whole platform: tracing, stage metrics, upstream health and live reload** ([#96](https://github.com/laiwf94/authz/issues/96)).
   Week 8 is complete.
   - W3C trace context on every listener: `traceparent` and `tracestate`

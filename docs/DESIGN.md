@@ -4557,6 +4557,81 @@ acknowledged), and SIGKILL while every part writes. Both logs end in the
 sink byte for byte, each batch starting right after the one before, and
 `authz audit verify` passes on each copy.
 
+### The event stream in authz serve
+
+`authz serve` runs the event stream when `$.serve.events.subscriptions`
+lists any (`cmd/authz/internal/serve/events.go`). It has no `GRANTD_`
+variable: a list of subscriptions with secrets does not fit in one, and
+the members outside the list are `AUTHZ_SERVE_EVENTS_` overrides.
+
+| Member | Meaning |
+| --- | --- |
+| `subscriptions[]` | `id`, `tracks`, `tenants`, `types`, `filter`, `endpoint`, `disabled`, `max_pending` and `max_lag_seconds` as in `events.Subscription`, and `secret` (at least 32 bytes) with `previous_secret`, which signs as well while the receiver's secret is rotated |
+| `ca_file` | CAs receivers' certificates must chain to, instead of the system's |
+| `private_networks` | ranges the egress guard lets the sender reach (at most 16) |
+| `max_lag` | the lag bound of a subscription without `max_lag_seconds` (default 5 m) |
+| `max_attempts`, `min_backoff`, `max_backoff` | tries of one event before it is a dead letter (default 8, at most 100) and the wait between them (default 1 s to 5 min) |
+
+The file's subscriptions are the bus's: at start each one listed is
+created, or updated when it changed (its queue is kept), and a stored one
+the file no longer lists is deleted with its queue; the log line `event
+stream` gives the counts. A subscription's secret is handed to its
+receiver as it is, rather than derived from a master key, because the
+operator writes it into both places anyway. `authz check -config` applies
+every rule `Compile` applies, and the ones above, with the path of each
+problem (`$.serve.events.subscriptions[1].id: repeats the id "search" of
+subscription 0`). A change applies on restart.
+
+The bus is kept in a disk store of its own in `data_dir/events`, whatever
+`storage` says, with a 4 MiB memtable: the queues are short-lived, and
+keeping them apart from the relationships keeps the store's retention, its
+revision numbers and its compaction independent of delivery traffic.
+Without `data_dir` it is a `memstore`, as the relationships are. authz
+serve owns the bus's MVCC and discards its history every 10 s up to the
+head it saw 10 s before, since the bus reads only at the head.
+
+On start, after the API is built and before it serves, authz serve
+synchronises the subscriptions, starts the `Sender` (with the `Monitor`'s
+`OnResult` and `OnTry`, so `authz_events_*` are on `/metrics`), the
+`Monitor` and the `Bridge` of the Default tenant, and runs the bridge's
+first round itself: a bus with no cursor starts at the store's head, and a
+write the API accepts afterwards is then always after the cursor. On
+SIGTERM, after the API has drained, the bridge runs one more round (up to
+5 s) so every accepted change is queued, then everything stops and the
+bus closes before the store does. Queued events are delivered after the
+next start.
+
+A crash is covered by the cursor: changes the API acknowledged but the
+bridge had not queued are still in the store's history after a restart on
+the disk store, and are published then. The log store checkpoints its
+write-ahead log when it opens and keeps no history from before that, so
+there the bridge finds the changes after its cursor gone and sends
+`relationship.resync` (`expired`) with the token of the restarted store's
+head; the consumer reads what it mirrors at that token and loses nothing.
+A clean stop never needs it, because of the last round. Keeping the
+replayed tail as history is #289.
+
+`TestServeDeliversRelationshipEvents` runs authz serve from a file on both
+storages with two subscriptions, one filtered to deletes, against a
+receiver that verifies every signature: every change arrives in queue
+order, the filtered one gets only deletes, the token of the last change
+reads the store at what the receiver holds, and events queued while the
+receiver is down, and changes written after a restart, arrive once it is
+back. `TestStartEventsInMemory`, `TestStartEventsFailures`,
+`TestSyncSubscriptions`, `TestCompactEvents` and the section tests cover
+the in-memory bus, a bus directory that is a file, a bus with a record
+that does not decode, every rule of the section and the reconciliation.
+`TestServeFeedsSearchIndexThroughRestart` is the search index fed by
+relationship webhooks: the built binary, `authz serve -config` on a data
+directory of each storage, delivering over TLS through the egress guard
+to an index that verifies every signature and mirrors the relationships,
+through SIGTERM while the index is down (no resync), a restart, and
+SIGKILL while three clients write. At the end the index holds exactly the
+store's relationships, every acknowledged write among them, every
+delivery came in sequence with no gap, and its last token reads the store
+at exactly what it holds; on the log store the kill costs one resync,
+which the index applies from the store.
+
 ## One clock (internal/platform/clock)
 
 Code that reads the time or waits on it takes a `clock.Clock` (week 2,

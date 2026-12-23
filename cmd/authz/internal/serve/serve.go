@@ -96,6 +96,9 @@ Runs the authorization API: schema, relationships, checks, lookups and watch.
                 names are watched: api_keys and log_level changes apply
                 within seconds, an invalid change is refused and the running
                 configuration kept, and the other members apply on restart.
+                Its events member delivers relationship changes as signed
+                webhooks to the subscriptions it lists; the bus is kept in
+                data_dir/events. There is no GRANTD_ variable for it.
 
 Without a file, configuration comes from the environment, as grantd's did:
 
@@ -244,6 +247,7 @@ type config struct {
 	auditChk    bool           // GRANTD_AUDIT_CHECKS
 	auditRot    audit.Rotation // GRANTD_AUDIT_ROTATE_BYTES and _AGE
 	auditShip   part.AuditShip // GRANTD_AUDIT_SHIP_*
+	events      eventsConfig   // $.serve.events; none from the environment
 	keyLimit    ratelimit.Limit
 	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
 	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
@@ -631,6 +635,12 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// Under "authz run" the gateway and mcp parts ask this engine in
 	// process, with the tokens the API returns.
 	h.ProvideEngine(srv.Engine())
+	// Stopped after the API has drained and before the store closes.
+	stopEvents, err := startEvents(cfg.events, cfg.dataDir, st, tokens, reg, log)
+	if err != nil {
+		return err
+	}
+	defer stopEvents()
 	g, err := h.Binder()(cfg.http, httpserver.Spec{
 		Name:    "api",
 		Addr:    cfg.addr,

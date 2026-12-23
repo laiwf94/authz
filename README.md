@@ -82,6 +82,37 @@ Around that sit API keys checked in constant time, limits on request size
 and work, deadlines, structured JSON logs with request IDs, Prometheus metrics
 and graceful shutdown.
 
+### Relationship webhooks
+
+Instead of polling watch, a consumer can be pushed every change. With a
+configuration file, `events` in the serve section lists webhook
+subscriptions; each change goes to every subscription that selects it,
+signed with that subscription's secret, in order and at least once, with
+its consistency token:
+
+```json
+{"version": 1, "serve": {"data_dir": "/var/lib/authz", "token_key": {"file": "/run/secrets/token-key"},
+  "api_keys": {"file": "/run/secrets/api-keys"},
+  "events": {"ca_file": "/etc/authz/index-ca.pem", "private_networks": ["10.20.0.0/16"],
+    "subscriptions": [{"id": "search", "tracks": ["authz"], "types": ["relationship.*"],
+      "endpoint": "https://index.internal/hooks/authz", "secret": {"file": "/run/secrets/search-hook"}}]}}}
+```
+
+A delivery is a POST of `{"subscription", "sequence", "event"}` with
+`webhook-id`, `webhook-timestamp` and `webhook-signature` headers (the
+Standard Webhooks scheme, HMAC-SHA256 over the raw body). Events are
+`relationship.written` and `relationship.deleted`, whose data carries the
+relationship, its parts and the change's token, and `relationship.resync`
+when changes were lost to the feed: the consumer then reads what it mirrors
+at the event's token and carries on. The queue and the place in the change
+feed are kept in `data_dir/events`, so a restart, or a crash, delivers what
+was left. A filter in CEL narrows a subscription, such as
+`data.relation == "owner"`. Requests go through the egress guard, and a
+receiver that refuses an event for good, or keeps failing, gets it set
+aside as a dead letter. `authz_events_deliveries_total`,
+`authz_events_pending` and `authz_events_lag_seconds` show how each
+subscription keeps up.
+
 ### Conditions and expiry
 
 Access can depend on the request and on time. A schema declares **caveats**,

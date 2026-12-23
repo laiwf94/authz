@@ -75,6 +75,9 @@ type Settings struct {
 	// AuditShip is the GRANTD_AUDIT_SHIP_ variables: the sink audit_log
 	// is shipped to (part.ShipSettings).
 	AuditShip part.ShipSettings `json:"audit_ship"`
+	// Events is the event stream: webhook subscriptions to relationship
+	// changes (EventsSettings). It has no GRANTD_ variable.
+	Events EventsSettings `json:"events"`
 	// KeyRate is GRANTD_KEY_RATE: requests per second per API key; 0 sets
 	// no limit.
 	KeyRate float64 `json:"key_rate"`
@@ -198,6 +201,7 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
+	checkEvents(c, s.Events)
 	if s.KeyRate < 0 {
 		c.Errorf(c.Field("key_rate"), "must not be negative (0 sets no limit)")
 	}
@@ -253,6 +257,9 @@ func settingsConfig(s *Settings) (config, error) {
 	var err error
 	if c.auditShip, err = s.AuditShip.Ship(s.AuditLog); err != nil {
 		return c, fmt.Errorf("$.serve.%v", err)
+	}
+	if c.events, err = s.Events.config(); err != nil {
+		return c, err
 	}
 	c.keysFile, c.tokenPolicy = s.KeysFile, s.tokenPolicy()
 	if s.TokenKey.IsSet() {
