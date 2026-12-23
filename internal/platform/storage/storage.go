@@ -394,3 +394,23 @@ func (h headKV) Apply(b *Batch, conds ...Condition) error {
 }
 
 func (h headKV) Close() error { return h.m.Close() }
+
+// CheckRestoreItem checks one item of a store's state at revision rev as
+// a restore takes it (memstore.Restore, diskstore.Restore): a valid key
+// after prev, the key before it (nil for the first item), a value within
+// the limits, and a ModRevision from 1 to rev.
+func CheckRestoreItem(prev []byte, it Item, rev Revision) error {
+	if err := ValidateKey(it.Key); err != nil {
+		return err
+	}
+	if prev != nil && bytes.Compare(prev, it.Key) >= 0 {
+		return fmt.Errorf("%w: key %q does not follow %q", ErrInvalid, it.Key, prev)
+	}
+	if len(it.Value) > MaxValueSize {
+		return fmt.Errorf("%w: value of %d bytes exceeds %d", ErrInvalid, len(it.Value), MaxValueSize)
+	}
+	if it.ModRevision == 0 || it.ModRevision > rev {
+		return fmt.Errorf("%w: key %q written at revision %d, restoring revision %d", ErrInvalid, it.Key, it.ModRevision, rev)
+	}
+	return nil
+}

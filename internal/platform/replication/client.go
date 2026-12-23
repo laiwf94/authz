@@ -83,60 +83,21 @@ type Client struct {
 // ErrCorrupt, an *ApplyError wrapping fn's error, a *StatusError, a
 // *StreamError, ctx's error, or the transport's.
 func (c *Client) Stream(ctx context.Context, after storage.Revision, fn func(Frame) error) (storage.Revision, error) {
-	idle := c.IdleTimeout
-	if idle <= 0 {
-		idle = DefaultIdleTimeout
-	}
-	u, err := url.Parse(c.URL)
+	o, err := c.open(ctx, "after", strconv.FormatUint(uint64(after), 10))
 	if err != nil {
-		return after, fmt.Errorf("replication: leader URL: %w", err)
+		return after, err
 	}
-	q := u.Query()
-	q.Set("after", strconv.FormatUint(uint64(after), 10))
-	u.RawQuery = q.Encode()
-
-	sctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	// The watchdog cancels the request when no frame arrives in time; it
-	// is reset after every frame.
-	watchdog := time.AfterFunc(idle, func() { cancel(ErrStalled) })
-	defer watchdog.Stop()
-
-	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return after, fmt.Errorf("replication: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("Accept", ContentType)
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return after, streamCause(sctx, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return after, refusal(resp)
-	}
-	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != ContentType {
-		return after, fmt.Errorf("%w: response is %q, not a replication stream", ErrCorrupt, resp.Header.Get("Content-Type"))
-	}
-	fr := NewFrameReader(resp.Body)
-	if err := fr.ReadPreamble(); err != nil {
-		return after, streamCause(sctx, err)
-	}
+	defer o.close()
 	last := after
 	for {
-		f, err := fr.Read()
+		f, err := o.fr.Read()
 		if err != nil {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF // the leader ends a stream with an error frame
 			}
-			return last, streamCause(sctx, err)
+			return last, streamCause(o.ctx, err)
 		}
-		watchdog.Reset(idle)
+		o.watchdog.Reset(o.idle)
 		switch f.Kind {
 		case FrameError:
 			return last, f.Err
@@ -148,6 +109,8 @@ func (c *Client) Stream(ctx context.Context, after storage.Revision, fn func(Fra
 			if f.Heartbeat.Head < last {
 				return last, fmt.Errorf("%w: leader's head %d, applied %d", ErrAhead, f.Heartbeat.Head, last)
 			}
+		default:
+			return last, fmt.Errorf("%w: %s frame in a stream", ErrCorrupt, f.Kind)
 		}
 		if err := fn(f); err != nil {
 			return last, &ApplyError{Err: err}
@@ -156,6 +119,82 @@ func (c *Client) Stream(ctx context.Context, after storage.Revision, fn func(Fra
 			last = f.Change.Revision
 		}
 	}
+}
+
+// opened is a stream the leader accepted, read up to its first frame.
+type opened struct {
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	watchdog *time.Timer
+	idle     time.Duration
+	body     io.Closer
+	fr       *FrameReader
+}
+
+func (o *opened) close() {
+	o.watchdog.Stop()
+	o.body.Close()
+	o.cancel(nil)
+}
+
+// open sends the request with query parameter key set to value and reads
+// the preamble. The stream's context is cancelled with ErrStalled when no
+// frame arrives for IdleTimeout; the caller resets the watchdog after
+// every frame and closes what open returns.
+func (c *Client) open(ctx context.Context, key, value string) (_ *opened, err error) {
+	idle := c.IdleTimeout
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return nil, fmt.Errorf("replication: leader URL: %w", err)
+	}
+	q := u.Query()
+	q.Del("after")
+	q.Del("checkpoint")
+	q.Set(key, value)
+	u.RawQuery = q.Encode()
+
+	sctx, cancel := context.WithCancelCause(ctx)
+	// The watchdog cancels the request when no frame arrives in time.
+	watchdog := time.AfterFunc(idle, func() { cancel(ErrStalled) })
+	defer func() {
+		if err != nil {
+			watchdog.Stop()
+			cancel(nil)
+		}
+	}()
+	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("replication: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Accept", ContentType)
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, streamCause(sctx, err)
+	}
+	defer func() {
+		if err != nil {
+			resp.Body.Close()
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, refusal(resp)
+	}
+	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != ContentType {
+		return nil, fmt.Errorf("%w: response is %q, not a replication stream", ErrCorrupt, resp.Header.Get("Content-Type"))
+	}
+	fr := NewFrameReader(resp.Body)
+	if err := fr.ReadPreamble(); err != nil {
+		return nil, streamCause(sctx, err)
+	}
+	return &opened{ctx: sctx, cancel: cancel, watchdog: watchdog, idle: idle, body: resp.Body, fr: fr}, nil
 }
 
 // streamCause prefers the reason the stream's context ended, such as the
@@ -214,13 +253,7 @@ func Terminal(err error) bool {
 // ctx's error, or with the first error Terminal reports, such as ErrBehind
 // for a follower that must start again from a checkpoint.
 func (c *Client) Follow(ctx context.Context, after storage.Revision, fn func(Frame) error) (storage.Revision, error) {
-	minB, maxB := c.MinBackoff, c.MaxBackoff
-	if minB <= 0 {
-		minB = DefaultMinBackoff
-	}
-	if maxB < minB {
-		maxB = max(DefaultMaxBackoff, minB)
-	}
+	minB, maxB := c.minBackoff(), c.maxBackoff()
 	backoff := minB
 	for {
 		last, err := c.Stream(ctx, after, func(f Frame) error {
@@ -247,4 +280,18 @@ func (c *Client) Follow(ctx context.Context, after storage.Revision, fn func(Fra
 		case <-t.C:
 		}
 	}
+}
+
+func (c *Client) minBackoff() time.Duration {
+	if c.MinBackoff <= 0 {
+		return DefaultMinBackoff
+	}
+	return c.MinBackoff
+}
+
+func (c *Client) maxBackoff() time.Duration {
+	if minB := c.minBackoff(); c.MaxBackoff < minB {
+		return max(DefaultMaxBackoff, minB)
+	}
+	return c.MaxBackoff
 }

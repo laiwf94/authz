@@ -1157,6 +1157,33 @@ that flushes and compacts under eight writers into a memory store that
 then matches it at every revision. `replication.Apply` commits a change to
 a follower store and checks it gets the leader's revision.
 
+A follower behind the window starts again from a checkpoint (#95): `GET
+<url>?checkpoint` answers with the same preamble and framing, a checkpoint
+frame naming the leader's head, items frames holding every item at that
+revision in key order with the revision that last wrote it (cut at about
+1 MiB), and an end frame with the count; an error frame when the scan
+fails or the store compacts past the revision while it is read.
+`Client.Checkpoint` hands the items to a restore function as they arrive
+and checks the key order across frames, that no item is newer than the
+checkpoint and the count, so neither side holds the state whole.
+`memstore.Restore` and `diskstore.Restore` build a store whose head and
+minimum revision are the checkpoint's: the disk store writes the items
+straight to bottom-level segments cut at the target file size and the
+manifest last, writes no log, and removes what it wrote when it fails, so
+a directory is a store only when the whole checkpoint is in it. Every item
+keeps its own revision, so reads and conditions on the follower see the
+leader's. `replication.Follower` ties it together: it applies the stream
+to its store, and on `ErrBehind` restores a checkpoint into a new store,
+switches readers to it, closes the old one and streams on from the
+checkpoint's revision, as many times as it falls behind; a checkpoint
+refused for the moment is asked for again with backoff. The tests flip
+every byte of a checkpoint and cut downloads at random points while the
+leader commits (no cut or flipped download restores a store), feed
+checkpoints that are wrong as a whole (items past the revision, out of
+order across frames, a wrong count), and run memory and disk followers
+from behind the window through four writers and a leader compacting to a
+150-revision window, twice, to the leader's state at its head.
+
 ## One binary (authz serve)
 
 grantd's packages moved to `internal/authz/{api,check,schema,store,token}`

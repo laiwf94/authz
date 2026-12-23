@@ -12,6 +12,7 @@ import (
 type Source interface {
 	Head() storage.Revision
 	MinRevision() storage.Revision
+	Snapshot(rev storage.Revision) (storage.Reader, error)
 	Changes(after storage.Revision, limit int) ([]storage.Change, error)
 	Wait(ctx context.Context, after storage.Revision) error
 }

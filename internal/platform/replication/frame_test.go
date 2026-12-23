@@ -87,6 +87,19 @@ func sameFrame(a, b Frame) bool {
 		return a.Heartbeat.Head == b.Heartbeat.Head && a.Heartbeat.MinRevision == b.Heartbeat.MinRevision && a.Heartbeat.Time.Equal(b.Heartbeat.Time)
 	case FrameError:
 		return *a.Err == *b.Err
+	case FrameCheckpoint, FrameCheckpointEnd:
+		return a.Checkpoint == b.Checkpoint
+	case FrameItems:
+		if len(a.Items) != len(b.Items) {
+			return false
+		}
+		for i := range a.Items {
+			x, y := a.Items[i], b.Items[i]
+			if !bytes.Equal(x.Key, y.Key) || !bytes.Equal(x.Value, y.Value) || x.ModRevision != y.ModRevision {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -235,6 +248,8 @@ func FuzzFrame(f *testing.F) {
 	b, _ := encodeStream(f, rng, 4)
 	f.Add(b[len(Preamble):])
 	f.Add(AppendHeartbeat(nil, Heartbeat{Head: 9, MinRevision: 3, Time: time.Unix(5, 0)}))
+	cp, _ := encodeCheckpoint(f, rng, 5)
+	f.Add(cp[len(Preamble):])
 	f.Fuzz(func(t *testing.T, data []byte) {
 		fr := NewFrameReader(bytes.NewReader(data))
 		for {
@@ -253,6 +268,14 @@ func FuzzFrame(f *testing.F) {
 				out = AppendHeartbeat(nil, fm.Heartbeat)
 			case FrameError:
 				out = AppendError(nil, fm.Err)
+			case FrameCheckpoint:
+				out = AppendCheckpoint(nil, fm.Checkpoint)
+			case FrameCheckpointEnd:
+				out = AppendCheckpointEnd(nil, fm.Checkpoint)
+			case FrameItems:
+				if out, err = AppendItems(nil, fm.Items); err != nil {
+					t.Fatalf("decoded items do not encode: %v", err)
+				}
 			}
 			back, err := NewFrameReader(bytes.NewReader(out)).Read()
 			if err != nil || !sameFrame(back, fm) {

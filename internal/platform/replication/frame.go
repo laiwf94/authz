@@ -36,6 +36,13 @@ const (
 	FrameHeartbeat FrameKind = 'H'
 	// FrameError ends a stream with the reason the leader stopped it.
 	FrameError FrameKind = 'E'
+	// FrameCheckpoint opens a checkpoint: the revision it holds and the
+	// leader's minimum revision and head when it started.
+	FrameCheckpoint FrameKind = 'S'
+	// FrameItems carries items of a checkpoint, in key order.
+	FrameItems FrameKind = 'I'
+	// FrameCheckpointEnd closes a checkpoint with how many items it held.
+	FrameCheckpointEnd FrameKind = 'D'
 )
 
 func (k FrameKind) String() string {
@@ -46,6 +53,12 @@ func (k FrameKind) String() string {
 		return "heartbeat"
 	case FrameError:
 		return "error"
+	case FrameCheckpoint:
+		return "checkpoint"
+	case FrameItems:
+		return "items"
+	case FrameCheckpointEnd:
+		return "checkpoint end"
 	}
 	return fmt.Sprintf("FrameKind(%#x)", byte(k))
 }
@@ -59,13 +72,26 @@ type Heartbeat struct {
 	Time        time.Time
 }
 
-// Frame is one decoded frame. Exactly one of Change, Heartbeat and Err is
-// meaningful, as Kind says.
+// Checkpoint describes a checkpoint: its opening frame gives Revision,
+// MinRevision and Head, its closing frame Revision and Items.
+type Checkpoint struct {
+	// Revision is the revision whose state the checkpoint holds.
+	Revision storage.Revision
+	// MinRevision and Head are the leader's when the checkpoint started.
+	MinRevision, Head storage.Revision
+	// Items is how many items the checkpoint held.
+	Items uint64
+}
+
+// Frame is one decoded frame. Exactly one of Change, Heartbeat, Err,
+// Checkpoint and Items is meaningful, as Kind says.
 type Frame struct {
-	Kind      FrameKind
-	Change    storage.Change
-	Heartbeat Heartbeat
-	Err       *StreamError
+	Kind       FrameKind
+	Change     storage.Change
+	Heartbeat  Heartbeat
+	Err        *StreamError
+	Checkpoint Checkpoint
+	Items      []storage.Item
 }
 
 // ErrCorrupt means a stream's bytes are not a valid frame: a bad checksum,
@@ -142,6 +168,63 @@ func AppendError(dst []byte, e *StreamError) []byte {
 	p = append(p, e.Code...)
 	p = append(p, e.Message...)
 	return appendFrame(dst, FrameError, p)
+}
+
+// AppendCheckpoint appends a checkpoint's opening frame.
+func AppendCheckpoint(dst []byte, c Checkpoint) []byte {
+	p := binary.AppendUvarint(nil, uint64(c.Revision))
+	p = binary.AppendUvarint(p, uint64(c.MinRevision))
+	p = binary.AppendUvarint(p, uint64(c.Head))
+	return appendFrame(dst, FrameCheckpoint, p)
+}
+
+// AppendCheckpointEnd appends a checkpoint's closing frame.
+func AppendCheckpointEnd(dst []byte, c Checkpoint) []byte {
+	p := binary.AppendUvarint(nil, uint64(c.Revision))
+	p = binary.AppendUvarint(p, c.Items)
+	return appendFrame(dst, FrameCheckpointEnd, p)
+}
+
+// ItemsSize is what an item adds to an items frame's payload.
+func ItemsSize(it storage.Item) int {
+	return 3*binary.MaxVarintLen64 + len(it.Key) + len(it.Value)
+}
+
+// AppendItems appends items as an items frame. It fails when there are
+// none, an item breaks the storage limits, the key order or has no
+// revision, or the frame would pass MaxFrameSize.
+func AppendItems(dst []byte, items []storage.Item) ([]byte, error) {
+	if len(items) == 0 {
+		return dst, errors.New("replication: items frame with no items")
+	}
+	size := binary.MaxVarintLen64
+	for i, it := range items {
+		if err := storage.ValidateKey(it.Key); err != nil {
+			return dst, err
+		}
+		if i > 0 && bytes.Compare(items[i-1].Key, it.Key) >= 0 {
+			return dst, fmt.Errorf("replication: checkpoint keys out of order at %q", it.Key)
+		}
+		if len(it.Value) > storage.MaxValueSize {
+			return dst, fmt.Errorf("%w: value of %d bytes", storage.ErrInvalid, len(it.Value))
+		}
+		if it.ModRevision == 0 {
+			return dst, fmt.Errorf("replication: checkpoint item %q has no revision", it.Key)
+		}
+		if size += ItemsSize(it); size > MaxFrameSize {
+			return dst, fmt.Errorf("replication: items frame is over %d bytes", MaxFrameSize)
+		}
+	}
+	p := make([]byte, 0, size)
+	p = binary.AppendUvarint(p, uint64(len(items)))
+	for _, it := range items {
+		p = binary.AppendUvarint(p, uint64(len(it.Key)))
+		p = append(p, it.Key...)
+		p = binary.AppendUvarint(p, uint64(it.ModRevision))
+		p = binary.AppendUvarint(p, uint64(len(it.Value)))
+		p = append(p, it.Value...)
+	}
+	return appendFrame(dst, FrameItems, p), nil
 }
 
 // FrameReader decodes frames from a stream.
@@ -246,6 +329,41 @@ func decodePayload(kind FrameKind, p []byte) (Frame, error) {
 			d.fail("minimum revision %d after head %d", f.Heartbeat.MinRevision, f.Heartbeat.Head)
 		}
 		f.Heartbeat.Time = time.Unix(0, ns)
+	case FrameCheckpoint:
+		f.Checkpoint.Revision = storage.Revision(d.uvarint())
+		f.Checkpoint.MinRevision = storage.Revision(d.uvarint())
+		f.Checkpoint.Head = storage.Revision(d.uvarint())
+		if c := f.Checkpoint; d.err == nil && (c.Revision < c.MinRevision || c.Revision > c.Head) {
+			d.fail("revision %d outside %d to %d", c.Revision, c.MinRevision, c.Head)
+		}
+	case FrameItems:
+		n := d.uvarint()
+		// An item takes at least three bytes.
+		if d.err == nil && (n == 0 || n > uint64(len(d.p))/3) {
+			d.fail("%d items", n)
+		}
+		if d.err == nil {
+			f.Items = make([]storage.Item, 0, n)
+		}
+		for i := uint64(0); i < n && d.err == nil; i++ {
+			var it storage.Item
+			it.Key = d.bytes(storage.MaxKeySize)
+			it.ModRevision = storage.Revision(d.uvarint())
+			it.Value = d.bytes(storage.MaxValueSize)
+			switch {
+			case d.err != nil:
+			case len(it.Key) == 0:
+				d.fail("empty key")
+			case it.ModRevision == 0:
+				d.fail("item with no revision")
+			case i > 0 && bytes.Compare(f.Items[i-1].Key, it.Key) >= 0:
+				d.fail("keys out of order")
+			}
+			f.Items = append(f.Items, it)
+		}
+	case FrameCheckpointEnd:
+		f.Checkpoint.Revision = storage.Revision(d.uvarint())
+		f.Checkpoint.Items = d.uvarint()
 	case FrameError:
 		code := d.bytes(64)
 		f.Err = &StreamError{Code: string(code), Message: string(d.p)}

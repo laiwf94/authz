@@ -88,6 +88,10 @@ type ServerOptions struct {
 	// BatchLimit caps the batches read from the source at a time.
 	// Default DefaultBatchLimit.
 	BatchLimit int
+	// CheckpointFrameSize is the payload size at which a checkpoint's
+	// items frame is cut: a frame holds items up to it, or one larger
+	// item. Default DefaultCheckpointFrameSize.
+	CheckpointFrameSize int
 	// Logger receives one line per stream that ends with an error.
 	// Default slog.Default().
 	Logger *slog.Logger
@@ -107,6 +111,16 @@ type ServerOptions struct {
 // 410 snapshot_expired when after is below the minimum revision, 409
 // revision_ahead when it is past the head, 503 unavailable when the
 // server is closed or MaxStreams are open.
+//
+// GET with ?checkpoint (and no other parameter) asks for a checkpoint
+// instead: the source's state at its head, for a follower behind the
+// minimum revision. The response is 200 with ContentType, then Preamble,
+// a checkpoint frame with the revision, items frames holding every item
+// at that revision in key order with the revision that last wrote it,
+// and a checkpoint end frame with how many there were; or an error frame
+// (unavailable) when the source fails or compacts past the revision
+// while it is read. A checkpoint counts against MaxStreams and ends on
+// Close like a stream.
 type Server struct {
 	o      ServerOptions
 	sums   [][sha256.Size]byte
@@ -144,6 +158,9 @@ func NewServer(o ServerOptions) (*Server, error) {
 	}
 	if o.BatchLimit <= 0 {
 		o.BatchLimit = DefaultBatchLimit
+	}
+	if o.CheckpointFrameSize <= 0 {
+		o.CheckpointFrameSize = DefaultCheckpointFrameSize
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
@@ -202,7 +219,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusUnauthorized, CodeUnauthenticated, "a valid replication token is required")
 		return
 	}
-	after, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	q := r.URL.Query()
+	if q.Has("checkpoint") {
+		if q.Has("after") || q.Get("checkpoint") != "" {
+			refuse(w, http.StatusBadRequest, CodeInvalidArgument, "ask for a checkpoint with ?checkpoint and nothing else")
+			return
+		}
+		if !s.enter() {
+			refuse(w, http.StatusServiceUnavailable, CodeUnavailable, "no more replication streams are accepted")
+			return
+		}
+		defer s.leave()
+		s.serveCheckpoint(w, r)
+		return
+	}
+	after, err := strconv.ParseUint(q.Get("after"), 10, 64)
 	if err != nil {
 		refuse(w, http.StatusBadRequest, CodeInvalidArgument, "after must be a revision")
 		return
@@ -353,4 +384,97 @@ func (st *stream) fail(code string, cause error) error {
 		_ = st.flush()
 	}
 	return cause
+}
+
+// DefaultCheckpointFrameSize is where a checkpoint's items frames are cut.
+const DefaultCheckpointFrameSize = 1 << 20
+
+// serveCheckpoint streams the source's state at its head: a checkpoint
+// frame, items frames in key order and a checkpoint end frame, or an
+// error frame when the source compacts past the checkpoint's revision or
+// fails while it is read.
+func (s *Server) serveCheckpoint(w http.ResponseWriter, r *http.Request) {
+	src := s.o.Source
+	// The minimum first: it only grows, so it never passes the head.
+	min := src.MinRevision()
+	head := src.Head()
+	snap, err := src.Snapshot(head)
+	if err != nil {
+		// Compacted to the head between the two reads, or closed: a
+		// later ask finds a newer head or another leader.
+		refuse(w, http.StatusServiceUnavailable, CodeUnavailable, err.Error())
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(s.ctx, cancel)()
+
+	h := w.Header()
+	h.Set("Content-Type", ContentType)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(HeadHeader, strconv.FormatUint(uint64(head), 10))
+	h.Set(MinRevisionHeader, strconv.FormatUint(uint64(min), 10))
+	w.WriteHeader(http.StatusOK)
+	st := &stream{s: s, w: w, rc: http.NewResponseController(w), bw: bufio.NewWriterSize(w, 64<<10)}
+	n, err := st.checkpoint(ctx, snap, Checkpoint{Revision: head, MinRevision: min, Head: head})
+	if err != nil && ctx.Err() == nil {
+		s.o.Logger.Warn("replication checkpoint ended", "revision", head, "items", n, "remote", r.RemoteAddr, "error", err.Error())
+	}
+}
+
+func (st *stream) checkpoint(ctx context.Context, snap storage.Reader, c Checkpoint) (uint64, error) {
+	if err := st.write([]byte(Preamble)); err != nil {
+		return 0, err
+	}
+	if err := st.write(AppendCheckpoint(nil, c)); err != nil {
+		return 0, err
+	}
+	if err := st.flush(); err != nil {
+		return 0, err
+	}
+	var (
+		items []storage.Item
+		size  int
+		werr  error // writing to the follower failed
+		ferr  error // the leader cannot go on: an item it cannot send
+	)
+	send := func() bool {
+		if st.buf, ferr = AppendItems(st.buf[:0], items); ferr != nil {
+			return false
+		}
+		c.Items += uint64(len(items))
+		items, size = items[:0], 0
+		if werr = st.write(st.buf); werr == nil {
+			werr = st.flush()
+		}
+		return werr == nil
+	}
+	serr := snap.Scan(storage.Range{}, func(it storage.Item) bool {
+		if werr = ctx.Err(); werr != nil {
+			return false
+		}
+		if len(items) > 0 && size+ItemsSize(it) > st.s.o.CheckpointFrameSize && !send() {
+			return false
+		}
+		items = append(items, it)
+		size += ItemsSize(it)
+		return true
+	})
+	if werr == nil && ferr == nil && serr == nil && len(items) > 0 {
+		send()
+	}
+	switch {
+	case werr != nil:
+		return c.Items, werr
+	case ferr != nil:
+		return c.Items, st.fail(CodeUnavailable, ferr)
+	case serr != nil:
+		// Compacted past the checkpoint while it was read, or failed.
+		return c.Items, st.fail(CodeUnavailable, serr)
+	}
+	if err := st.write(AppendCheckpointEnd(st.buf[:0], c)); err != nil {
+		return c.Items, err
+	}
+	return c.Items, st.flush()
 }

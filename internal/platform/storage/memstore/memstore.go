@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"iter"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -68,6 +69,43 @@ func New() *Store {
 		rng:     rand.New(rand.NewPCG(1, 2)),
 		changed: make(chan struct{}),
 	}
+}
+
+// Restore returns a store holding items at revision rev, which is both
+// its head and its minimum revision: a follower's copy of a leader's
+// checkpoint. Items must come in ascending key order, each with a value
+// and the revision that last wrote it, from 1 to rev
+// (storage.CheckRestoreItem); an item's error is returned as it is, and
+// nothing is kept.
+func Restore(rev storage.Revision, items iter.Seq2[storage.Item, error]) (*Store, error) {
+	s := New()
+	tail := make([]*node, maxLevel)
+	for i := range tail {
+		tail[i] = s.head
+	}
+	var prev []byte
+	for it, err := range items {
+		if err != nil {
+			return nil, err
+		}
+		if err := storage.CheckRestoreItem(prev, it, rev); err != nil {
+			return nil, fmt.Errorf("memstore: restoring revision %d: %w", rev, err)
+		}
+		n := &node{
+			key:      bytes.Clone(it.Key),
+			versions: []version{{rev: it.ModRevision, value: bytes.Clone(it.Value)}},
+			next:     make([]*node, s.randomLevel()),
+		}
+		for i := range n.next {
+			tail[i].next[i] = n
+			tail[i] = n
+		}
+		s.level = max(s.level, len(n.next))
+		s.keys++
+		prev = n.key
+	}
+	s.rev, s.minRev = rev, rev
+	return s, nil
 }
 
 // Head returns the newest committed revision.

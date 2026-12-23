@@ -42,6 +42,20 @@
 // follower has applied revisions the leader does not have;
 // ErrUnauthorized; or an error from its own apply function.
 //
+// # Checkpoints
+//
+// GET <url>?checkpoint answers with the leader's state at its head in the
+// same framing: a checkpoint frame ('S') with the revision and the
+// leader's minimum revision and head, items frames ('I') each holding
+// items in key order (key, the revision that last wrote it, value) cut at
+// ServerOptions.CheckpointFrameSize, and an end frame ('D') with the
+// revision and how many items there were, or an error frame. Client.Checkpoint
+// hands the items to a RestoreFunc as they arrive and checks the order
+// across frames, the revisions and the count; memstore.Restore and
+// diskstore.Restore build a store at the checkpoint's revision from them.
+// A Follower applies the stream to its store and, on ErrBehind, restores a
+// checkpoint into a new store, switches to it and streams on from there.
+//
 // # Leaders
 //
 // Each stream is a Subscription: it waits on the source's Wait and reads
