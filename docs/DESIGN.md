@@ -4140,6 +4140,44 @@ invitation; `TestOrgInvitationRefusals` and `TestOrgMembersAdmin` cover
 the refusals; `TestRunOrgMembersAdmin` runs through `authz gateway`'s
 listeners and keeps members and invitations on disk across a restart.
 
+**Organization-scoped access rules.** Roles are given meaning by the
+apps' rules: `allow.org` (`policy.OrgCondition`), app-wide or on a path
+rule, with `roles` the member must all hold and `any_roles` of which
+they must hold one (`{}` for membership alone). It is a prerequisite
+like a claim condition: with no lists it admits every member who meets
+it, with lists the listed users who are members, and on a relationship
+rule the engine is asked only for members who meet it.
+
+- **Which organization.** The request's scope as the tenancy resolver
+  named it. An organization is served with its tenant's configuration,
+  so one app can be opened at the tenant's address and at each
+  organization's; only the latter can meet an `org` condition, and a
+  request at the tenant's address, or on a gateway without tenancy, is
+  refused `org_required`. `authz gateway check` warns about `org`
+  conditions in a file without tenancy, as they let nobody in.
+- **When it is read.** `decide`, shared by forward-auth, the token path
+  and `/admin/explain`, reads `orgs.Store.Member` for the request's
+  organization only when the selected rule has an `org` condition
+  (`Policy.NeedsOrg`), into a copy of the identity (`Identity.Org`, a
+  `policy.Membership`), never into the session. A role granted or
+  taken, or a member removed, counts on the next request; a request
+  under a rule without an `org` condition reads nothing.
+- **Answers.** `org_not_member` and `org_role_missing` are 403 and
+  audited as `authn.access_denied` like other refusals; a members store
+  that cannot be read is `org_unavailable`, answered 503 as an engine
+  outage is (`policy.Unavailable`), logged, and counted in
+  `wicket_org_membership_errors_total`.
+- **Explained.** `/admin/explain` in an organization's scope reads the
+  membership once, shows it as `identity.org`, and each candidate rule's
+  `org` gives its roles and whether it holds, with the reason when it
+  does not. An explained identity cannot bring a membership of its own.
+
+`TestOrgRules` signs users in at an organization's address and grants,
+takes and removes roles and members through the admin API between
+forward-auth calls; `TestOrgRulesExplain` explains in the organization's
+scope, the tenant's and none; `TestOrgMembershipLookup` covers the
+lookup outside organizations and a store that cannot be read.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit

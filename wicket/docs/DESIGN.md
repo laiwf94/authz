@@ -607,6 +607,16 @@ match `example.com`), or a group (exact, case-sensitive, because groups are
 identifiers). An app with no allow rules allows nobody. Rules compile to
 hash sets, so evaluation is linear in the user's groups.
 
+An `org` condition (`policy.OrgCondition`) is checked like a claim
+condition, before the lists: the request must be in an organization
+(its scope, as the tenancy resolver named it) whose member records hold
+the identity's provider and subject with every role in `roles` and one
+of `any_roles`. The server reads the member record only when the
+selected rule has such a condition, into a copy of the identity
+(`Identity.Org`), never the session, so membership changes count on the
+next request. A read failure is `org_unavailable`, answered 503 like an
+engine outage.
+
 ### Rate limiting and client addresses
 
 Login, callback, ACS and logout share a token bucket per client address

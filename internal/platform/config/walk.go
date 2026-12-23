@@ -32,6 +32,13 @@ func checkType(t reflect.Type, where string) error {
 		return nil
 	case t.Kind() == reflect.Float64:
 		return nil
+	case t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct:
+		// A pointer to a struct is a member whose presence counts, so
+		// {} sets it. Secrets are resolved through values, not pointers.
+		if hasSecret(t.Elem()) {
+			return fmt.Errorf("config: %s: a pointer section may not hold secrets", where)
+		}
+		return checkType(t.Elem(), where)
 	case t.Kind() == reflect.Slice:
 		return checkType(t.Elem(), where+"[]")
 	case t.Kind() == reflect.Map:
@@ -143,6 +150,11 @@ func (w *walker) value(t reflect.Type, path string) (v any, keep bool, err error
 	if tok == nil {
 		// null leaves the member unset, as if it were absent.
 		return nil, false, nil
+	}
+	if t.Kind() == reflect.Pointer {
+		// Any value sets a pointer member, even {} (checkType allows
+		// pointers to structs only).
+		t = t.Elem()
 	}
 	if t == skipType {
 		if _, ok := tok.(json.Delim); ok {

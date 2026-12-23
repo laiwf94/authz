@@ -26,6 +26,10 @@ type Identity struct {
 	ClientID  string   `json:"client_id,omitempty"`
 	Scopes    []string `json:"scopes,omitempty"`
 	Audiences []string `json:"audiences,omitempty"`
+	// Org is the identity's membership of the request's organization,
+	// looked up for each decision a rule with an OrgCondition makes; nil
+	// when none was. It is never kept in a session.
+	Org *Membership `json:"org,omitempty"`
 }
 
 // Rule is an app's access policy. A user is allowed when they signed in with
@@ -45,6 +49,9 @@ type Rule struct {
 	// Sessions are not held to them.
 	Scopes    []string
 	Audiences []string
+	// Org, when set, requires membership of the request's organization
+	// and the roles it names (see OrgCondition).
+	Org *OrgCondition
 }
 
 // Reason codes returned by Evaluate.
@@ -68,6 +75,7 @@ type Compiled struct {
 	audiences    map[string]bool
 	audienceList []string // as written, for explanations
 	anyToken     bool     // every token that meets the token conditions
+	org          *compiledOrg
 }
 
 // Compile normalizes a rule. Its claim conditions are checked by
@@ -75,11 +83,12 @@ type Compiled struct {
 func Compile(r Rule) *Compiled {
 	claims, err := compileClaims(r.Claims)
 	tokErr := compileTokenConds(r.Scopes, r.Audiences)
+	org, orgErr := compileOrg(r.Org)
 	lists := r.AnyUser || len(r.Emails)+len(r.EmailDomains)+len(r.Groups) > 0
-	anyUser := r.AnyUser || (len(claims) > 0 && !lists)
+	anyUser := r.AnyUser || ((len(claims) > 0 || org != nil) && !lists)
 	c := &Compiled{providers: set(r.Providers, false), anyUser: anyUser,
 		emails: set(r.Emails, true), domains: set(r.EmailDomains, true), groups: set(r.Groups, false),
-		claims: claims, badClaims: err != nil || tokErr != nil,
+		claims: claims, badClaims: err != nil || tokErr != nil || orgErr != nil, org: org,
 		anyToken: anyUser || (len(r.Scopes)+len(r.Audiences) > 0 && !lists)}
 	if len(r.Scopes) > 0 {
 		c.scopes = slices.Clone(r.Scopes)
@@ -115,6 +124,11 @@ func (c *Compiled) Evaluate(id Identity) (bool, string) {
 	}
 	if len(c.claims) > 0 && !claimsHold(c.claims, &id) {
 		return false, DeniedClaims
+	}
+	if c.org != nil {
+		if ok, reason := c.org.holds(id.Org); !ok {
+			return false, reason
+		}
 	}
 	if id.Token {
 		if ok, reason := c.tokenHolds(&id); !ok {

@@ -46,6 +46,9 @@ type Candidate struct {
 	Scopes     []string `json:"scopes,omitempty"`
 	Audiences  []string `json:"audiences,omitempty"`
 	TokenHolds *bool    `json:"token_holds,omitempty"`
+	// Org is the rule's organization condition and whether it holds for
+	// the identity explained, given the membership the gateway found.
+	Org *OrgResult `json:"org,omitempty"`
 }
 
 // ClaimResult is one claim condition of a rule, as written, and whether
@@ -111,7 +114,7 @@ func (p *Policy) CandidatesFor(method, rawPath string, id *Identity) (Match, []C
 		r := &p.rules[f.rule]
 		c := Candidate{Rule: r.name, Pattern: r.pattern, Exact: r.exact, Methods: methodNames(r.methods),
 			Kind: r.kind(), StepUp: r.stepUp != nil, MethodMatches: r.methods == methodAny || r.methods&bit != 0,
-			Selected: f.rule == m.Rule, Claims: claimResults(r.allow, id)}
+			Selected: f.rule == m.Rule, Claims: claimResults(r.allow, id), Org: orgResult(r.allow, id)}
 		c.tokenResults(r.allow, id)
 		if len(r.params) > 0 {
 			c.Params = make(map[string]string, len(r.params))
@@ -122,7 +125,7 @@ func (p *Policy) CandidatesFor(method, rawPath string, id *Identity) (Match, []C
 		out = append(out, c)
 	}
 	app := Candidate{Rule: "allow", Kind: KindAllow, MethodMatches: true, Selected: m.Rule < 0,
-		Claims: claimResults(p.app, id)}
+		Claims: claimResults(p.app, id), Org: orgResult(p.app, id)}
 	app.tokenResults(p.app, id)
 	out = append(out, app)
 	return m, out

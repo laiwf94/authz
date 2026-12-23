@@ -229,6 +229,10 @@ func (s *schema) value(t reflect.Type, path string) (v any, keep bool, err error
 		// null leaves the field unset, as if it were absent.
 		return nil, false, nil
 	}
+	if t.Kind() == reflect.Pointer {
+		// A pointer field (allow.org) is set by any value, even {}.
+		t = t.Elem()
+	}
 	switch {
 	case t == durationType:
 		str, ok := tok.(string)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"slices"
@@ -207,6 +208,9 @@ func (s *Server) explainInput(req *explainRequest, sessions *session.Store) (*ur
 		if err := policy.CheckClaims(id.Claims); err != nil {
 			return nil, q, "identity.claims: " + err.Error()
 		}
+		if id.Org != nil {
+			return nil, q, "identity.org is read from the organization's members: explain in the organization's scope (tenant) instead"
+		}
 		if msg := checkTokenIdentity(id); msg != "" {
 			return nil, q, msg
 		}
@@ -265,6 +269,8 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 		return out
 	}
 	out.App = a.id
+	q = s.explainMembership(r.Context(), a, q)
+	out.Identity = q.id
 	m, cands := a.policy.CandidatesFor(method, orig.EscapedPath(), q.id)
 	out.Path = m.Path
 	if cands != nil {
@@ -284,7 +290,7 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 	if accessToken != "" && q.bearer {
 		res := s.verifyBearer(r.Context(), a, accessCred{token: accessToken, bad: !isB64Token(accessToken)}, proofRequest{})
 		if res.token != nil {
-			q = tokenRequester(res.token)
+			q = s.explainMembership(r.Context(), a, tokenRequester(res.token))
 			out.Identity = q.id
 		} else {
 			ans := refusedBearer(a, res)
@@ -337,12 +343,27 @@ func (s *Server) explain(r *http.Request, orig *url.URL, appID, method string, q
 	case policy.IsStepUp(d.Reason):
 		out.Status, out.Decision = http.StatusUnauthorized, "step_up"
 		out.LoginURL = stepUpLoginURL(public, a.id, rd, q.id.Provider, out.Rule)
-	case d.Reason == policy.CheckUnavailable:
+	case policy.Unavailable(d.Reason):
 		out.Status, out.Decision = http.StatusServiceUnavailable, "unavailable"
 	default:
 		out.Status, out.Decision = http.StatusForbidden, "forbidden"
 	}
 	return out
+}
+
+// explainMembership looks up the membership of the identity explained
+// when the app has organization conditions, so each rule's condition can
+// say whether it holds; the decision then uses the same membership. When
+// it cannot be read the identity is left without one, and the decision,
+// which reads it again, answers org_unavailable.
+func (s *Server) explainMembership(ctx context.Context, a *app, q requester) requester {
+	if q.id == nil || q.id.Org != nil || !a.policy.HasOrgRules() {
+		return q
+	}
+	if mem, err := s.membership(ctx, q.id); err == nil {
+		q.id = withMembership(q.id, mem)
+	}
+	return q
 }
 
 func explainCheckOf(c *policy.CheckTrace) *explainCheck {

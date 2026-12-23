@@ -42,6 +42,7 @@ func registerTracks(r *Registry) {
 	r.Counter("wicket_rate_limited_total", "", "Requests refused by the login rate limit.").Add(2)
 	r.Counter("wicket_tenant_refusals_total", `reason="tenant_not_found"`, "Public requests refused because their tenant did not resolve.").Inc()
 	r.Counter("wicket_org_invitations_accepted_total", `result="success",reason="ok"`, "Invitations accepted on the accept page, by result.").Inc()
+	r.Counter("wicket_org_membership_errors_total", "", "Organization memberships a path rule needed that could not be read.")
 	r.Counter("wicket_audit_failures_total", "", "Audit records that could not be written.")
 	r.Counter("wicket_audit_records_total", `event="`+"login"+`"`, "Audit records written.").Add(4)
 	for _, d := range []string{"allow", "deny", "login"} {

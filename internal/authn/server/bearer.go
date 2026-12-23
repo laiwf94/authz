@@ -307,7 +307,7 @@ func decidedBearer(a *app, m *policy.Match, d policy.Decision, dpop bool) bearer
 		// sign-in with these parameters.
 		return bearerAnswer{status: http.StatusUnauthorized, decision: "step_up", challenge: tokenChallenge(a, dpop,
 			"insufficient_user_authentication", "a more recent or stronger sign-in is required", d.StepUp.Challenge())}
-	case d.Reason == policy.CheckUnavailable:
+	case policy.Unavailable(d.Reason):
 		return bearerAnswer{status: http.StatusServiceUnavailable, decision: "unavailable"}
 	case d.Reason == policy.DeniedScope:
 		extra := ""
@@ -411,7 +411,7 @@ func (s *Server) forwardBearer(w http.ResponseWriter, r *http.Request, rt *runti
 		s.log.LogAttrs(ctx, slog.LevelInfo, "step-up required", append(attrs, slog.String("request_id", requestIDFrom(ctx)))...)
 		writeError(w, r, ans.status, "step_up_required", "get a token from a more recent or stronger sign-in")
 	case "unavailable":
-		s.log.LogAttrs(ctx, slog.LevelError, "relationship check failed", append(attrs,
+		s.log.LogAttrs(ctx, slog.LevelError, unavailableText(d.Reason), append(attrs,
 			slog.String("request_id", requestIDFrom(ctx)))...)
 		writeError(w, r, ans.status, "unavailable", "the access check could not be made; try again")
 	default:

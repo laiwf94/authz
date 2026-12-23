@@ -468,6 +468,26 @@ type Allow struct {
 	// in no session.
 	Scopes    []string `json:"scopes"`
 	Audiences []string `json:"audiences"`
+	// Org requires membership of the request's organization: "org": {}
+	// for any member, with "roles" every one of which the member must
+	// hold and "any_roles" of which they must hold one. It is a condition
+	// like claims: with no lists it lets in every member who meets it.
+	// Only requests at an organization's address (tenancy) can meet it.
+	Org *OrgCondition `json:"org"`
+}
+
+// OrgCondition is an allow rule's organization condition
+// (policy.OrgCondition).
+type OrgCondition struct {
+	Roles    []string `json:"roles"`
+	AnyRoles []string `json:"any_roles"`
+}
+
+func (o *OrgCondition) rule() *policy.OrgCondition {
+	if o == nil {
+		return nil
+	}
+	return &policy.OrgCondition{Roles: o.Roles, AnyRoles: o.AnyRoles}
 }
 
 func (al Allow) tokenConds() bool { return len(al.Scopes)+len(al.Audiences) > 0 }
@@ -719,6 +739,17 @@ func (c *Config) validateApps(providers map[string]int, pc *Result) (map[string]
 		}
 		validateAllow(pc, path+".allow", a.Allow, true)
 		validatePaths(pc, path, a)
+		if !c.Tenancy.Enabled() {
+			// Without tenancy no request is in an organization.
+			if a.Allow.Org != nil {
+				pc.Warnf(path+".allow.org", "nobody is allowed: only requests at an organization's address meet an org condition; configure tenancy")
+			}
+			for i, r := range a.Paths {
+				if r.Allow.Org != nil {
+					pc.Warnf(indexPath(path+".paths", i)+".allow.org", "nobody is allowed: only requests at an organization's address meet an org condition; configure tenancy")
+				}
+			}
+		}
 		validateBearer(pc, path, a, providers, c.Providers)
 		if a.DefaultURL == "" && len(a.Hosts) > 0 {
 			a.DefaultURL = "https://" + a.Hosts[0] + "/"
@@ -735,7 +766,7 @@ func (c *Config) validateApps(providers map[string]int, pc *Result) (map[string]
 func validateAllow(pc *Result, path string, al Allow, warnEmpty bool) {
 	if n := len(al.Emails) + len(al.EmailDomains) + len(al.Groups); n > maxListEntries {
 		pc.Errorf(path, "allow lists have more than %d entries", maxListEntries)
-	} else if n == 0 && !al.AnyUser && len(al.Claims) == 0 && !al.tokenConds() && warnEmpty {
+	} else if n == 0 && !al.AnyUser && len(al.Claims) == 0 && !al.tokenConds() && al.Org == nil && warnEmpty {
 		pc.Warnf(path, "nobody is allowed: set any_user or list emails, email_domains or groups")
 	} else if n > 0 && al.AnyUser {
 		pc.Warnf(path, "any_user allows everyone from the app's providers; the other lists have no effect")
@@ -865,12 +896,12 @@ func validatePaths(pc *Result, path string, a *App) {
 func (a *App) Policy() (*policy.Policy, error) {
 	pa := policy.App{Rule: policy.Rule{Providers: a.Providers, AnyUser: a.Allow.AnyUser, Emails: a.Allow.Emails,
 		EmailDomains: a.Allow.EmailDomains, Groups: a.Allow.Groups, Claims: a.Allow.claims(),
-		Scopes: a.Allow.Scopes, Audiences: a.Allow.Audiences}, Public: a.Public}
+		Scopes: a.Allow.Scopes, Audiences: a.Allow.Audiences, Org: a.Allow.Org.rule()}, Public: a.Public}
 	for _, r := range a.Paths {
 		pa.Paths = append(pa.Paths, policy.PathRule{Path: r.Path, Exact: r.Exact, Methods: r.Methods,
 			Public: r.Public, Deny: r.Deny, AnyUser: r.Allow.AnyUser, Emails: r.Allow.Emails,
 			EmailDomains: r.Allow.EmailDomains, Groups: r.Allow.Groups, Claims: r.Allow.claims(), Check: r.Check.rule(),
-			Scopes: r.Allow.Scopes, Audiences: r.Allow.Audiences,
+			Scopes: r.Allow.Scopes, Audiences: r.Allow.Audiences, Org: r.Allow.Org.rule(),
 			StepUp: r.StepUp.rule()})
 	}
 	return policy.CompileApp(pa)

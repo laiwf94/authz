@@ -250,7 +250,7 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `DELETE /admin/sessions/{id}[?tenant=]` | Revoke one session. |
 | `POST /admin/sessions/revoke` `{"subject","provider","tenant"}` | Revoke all of a user's sessions. |
 | `POST /admin/reload` | Reload the config file; on any error the running one stays (also on `SIGHUP`). |
-| `POST /admin/explain` `{"url","method","session", "identity" or "access_token","tenant"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. |
+| `POST /admin/explain` `{"url","method","session", "identity" or "access_token","tenant"}` | Why a request would be allowed or denied: the matched rule chain with each rule's claim and organization conditions and whether they hold, step-up and the relationship check's explain trace, with no side effects. In an organization's scope (`"tenant": "acme/eng"`) the identity's membership is read from the organization's members and shown as `identity.org`. |
 | `GET /admin/tenants/{tenant}/config` | The tenant's own providers and apps, as stored. |
 | `PUT /admin/tenants/{tenant}/config` `{"providers","apps"}` | Make these the tenant's own objects, all of them, in one checked write; `{}` serves it with the file's again. |
 | `GET /admin/tenants/{tenant}/providers`, `.../apps` | The tenant's own providers, or apps. |
@@ -298,6 +298,34 @@ out. Admin writes are audited as `authn.org_member_written` and
 `authn.org_invitation_accepted`, and refusals of either as
 `authn.org_request_rejected` with the reason, each with the
 organization (`acme/eng`) as the tenant.
+
+Members' roles are what an app's rules can ask for. An `org` condition
+in an `allow`, app-wide or on a path rule, requires membership of the
+organization the request is in, and `roles` (every one) or `any_roles`
+(at least one) of the member's roles:
+
+```json
+{"id": "wiki", "hosts": ["wiki.acme.com"], "providers": ["corp"],
+ "allow": {"org": {}},
+ "paths": [
+   {"path": "/admin", "allow": {"org": {"roles": ["admin"]}}},
+   {"path": "/ops", "allow": {"groups": ["sre"], "org": {"any_roles": ["oncall", "admin"]}}}
+ ]}
+```
+
+Like `claims`, it is a condition every user let in must meet: with no
+lists it lets in every member who meets it, and with lists it lets in
+the listed users who are members. The membership is read for every
+decision, so a role granted or taken, or a member removed, counts on
+their next request without a new sign-in. A request is in an
+organization only at the organization's address (`/t/acme/o/eng/auth`,
+or a host mapped to `acme/eng`), so the same app at the tenant's own
+address, or on a gateway without tenancy, lets nobody through such a
+rule, and `authz gateway check` warns about it there. Refusals are
+`org_required` (not in an organization), `org_not_member` and
+`org_role_missing`; a members store that cannot be read is answered 503
+as `org_unavailable` and counted in
+`wicket_org_membership_errors_total`.
 
 Each tenant's address is a SAML service provider of its own: at
 `https://login.example.com/t/acme` the partner provider's entity ID is

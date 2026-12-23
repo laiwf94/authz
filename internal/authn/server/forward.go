@@ -234,10 +234,11 @@ func (s *Server) forwardAuth(w http.ResponseWriter, r *http.Request, orig *url.U
 			s.stepUp(w, r, rt, here, a, &m, sess, orig, redirect, d.StepUp, reason, attrs)
 			return
 		}
-		if reason == policy.CheckUnavailable {
-			// An outage, not a denial: the engine could not answer.
+		if policy.Unavailable(reason) {
+			// An outage, not a denial: the engine or the organization's
+			// members could not be read.
 			s.decision(r.Context(), "unavailable")
-			s.log.LogAttrs(r.Context(), slog.LevelError, "relationship check failed", append(attrs,
+			s.log.LogAttrs(r.Context(), slog.LevelError, unavailableText(reason), append(attrs,
 				slog.String("request_id", requestIDFrom(r.Context())))...)
 			writeError(w, r, http.StatusServiceUnavailable, "unavailable", "the access check could not be made; try again")
 			return
@@ -338,7 +339,7 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 	if traceNodes < 0 {
 		// Explaining counts nothing, so it is not timed either.
 		defer func(start time.Time) {
-			s.stages.decide.Since(start, d.Reason == policy.CheckUnavailable)
+			s.stages.decide.Since(start, policy.Unavailable(d.Reason))
 		}(time.Now())
 	}
 	if sp != nil {
@@ -350,13 +351,24 @@ func (s *Server) decide(ctx context.Context, a *app, m *policy.Match, q requeste
 			if d.Reason != "" {
 				sp.SetString("authn.reason", d.Reason)
 			}
-			if d.Reason == policy.CheckUnavailable {
+			if policy.Unavailable(d.Reason) {
 				sp.Fail(d.Reason)
 			}
 			sp.End()
 		}()
 	}
 	explain := traceNodes >= 0
+	if q.id != nil && q.id.Org == nil && a.policy.NeedsOrg(m) {
+		mem, err := s.membership(ctx, q.id)
+		if err != nil {
+			if !explain {
+				s.log.ErrorContext(ctx, "reading organization membership", "request_id", requestIDFrom(ctx),
+					"app", a.id, "provider", q.id.Provider, "sub", q.id.Subject, "error", err.Error())
+			}
+			return policy.Decision{Reason: policy.OrgUnavailable}
+		}
+		q.id = withMembership(q.id, mem)
+	}
 	ok, reason := a.policy.Evaluate(m, q.id)
 	if !ok && reason != policy.CheckRequired {
 		return policy.Decision{Allowed: false, Reason: reason}
@@ -541,4 +553,13 @@ func (s *Server) cachedUpstream(rt *runtime, issuer, key string, notAfter time.T
 // relationship check it makes (an error when the engine could not answer).
 type authnStages struct {
 	forwardAuth, session, decide *metrics.Stage
+}
+
+// unavailableText is the log message of a request refused because its
+// access check could not be made (policy.Unavailable).
+func unavailableText(reason string) string {
+	if reason == policy.OrgUnavailable {
+		return "organization membership could not be read"
+	}
+	return "relationship check failed"
 }

@@ -140,6 +140,9 @@ wicket_logins_total{result="success",reason="ok"} 9
 # HELP wicket_org_invitations_accepted_total Invitations accepted on the accept page, by result.
 # TYPE wicket_org_invitations_accepted_total counter
 wicket_org_invitations_accepted_total{result="success",reason="ok"} 1
+# HELP wicket_org_membership_errors_total Organization memberships a path rule needed that could not be read.
+# TYPE wicket_org_membership_errors_total counter
+wicket_org_membership_errors_total 0
 # HELP wicket_rate_limited_total Requests refused by the login rate limit.
 # TYPE wicket_rate_limited_total counter
 wicket_rate_limited_total 2
