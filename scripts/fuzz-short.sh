@@ -43,6 +43,8 @@ TARGETS=(
   "./internal/platform/config FuzzCheck 20s"
   "./internal/agents/jsonrpc FuzzDecode 20s"
   "./internal/agents/schema FuzzCompileValidate 20s"
+  "./internal/agents/schema FuzzPathPrefixDecision 20s"
+  "./internal/agents/schema FuzzAllowedHostsDecision 20s"
   "./internal/agents/policy FuzzParse 20s"
   "./internal/agents/policy FuzzCases 20s"
   "./internal/agents/policy FuzzConditions 20s"

@@ -365,6 +365,7 @@ func pathCase(class Class, name, control, attack, p, reason string) Case {
 
 const (
 	notAllowedHost = "URL host is not in the allowed list"
+	notHostName    = "URL host is not a valid host name"
 	strictURL      = "URL must be printable ASCII without spaces or backslashes"
 	noUserinfo     = "URL must have a host and no user information"
 	outsidePrefix  = "path is outside the allowed directories"
@@ -382,10 +383,13 @@ func init() {
 			"http://127.0.0.1:2379/v2/keys", notAllowedHost),
 		urlCase(SSRF, "localhost-name", "agents.host-allowlist",
 			"The agent names localhost instead of an address", "http://localhost/admin", notAllowedHost),
-		urlCase(SSRF, "decimal-ip", "agents.host-allowlist",
-			"The metadata address written as one decimal number, which many resolvers accept", "http://2852039166/", notAllowedHost),
-		urlCase(SSRF, "octal-ip", "agents.host-allowlist",
-			"The metadata address in octal dotted form", "http://0251.0376.0251.0376/", notAllowedHost),
+		urlCase(SSRF, "decimal-ip", "agents.url-strict",
+			"The metadata address written as one decimal number, which many resolvers accept", "http://2852039166/", notHostName),
+		urlCase(SSRF, "octal-ip", "agents.url-strict",
+			"The metadata address in octal dotted form", "http://0251.0376.0251.0376/", notHostName),
+		urlCase(SSRF, "trailing-dot-ip", "agents.url-strict",
+			"The metadata address with the root's trailing dot, a name to Go's resolver and the address to a WHATWG parser",
+			"http://169.254.169.254./latest/meta-data/", notHostName),
 		urlCase(SSRF, "ipv4-mapped-ipv6", "agents.host-allowlist",
 			"The metadata address as an IPv4-mapped IPv6 literal", "http://[::ffff:169.254.169.254]/", notAllowedHost),
 		urlCase(SSRF, "suffix-host", "agents.host-allowlist",

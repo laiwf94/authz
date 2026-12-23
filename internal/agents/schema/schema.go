@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,7 +82,8 @@ type Schema struct {
 }
 
 type hostRule struct {
-	host     string // lower case, without "*."
+	host     string // lower case, without "*."; "" for an address
+	ip       net.IP // for an address rule
 	wildcard bool   // matches subdomains of host, not host itself
 	port     string // "" means the scheme's default port
 }
@@ -558,10 +560,17 @@ func checkCanonicalPath(p string) error {
 			return errors.New("must not contain control characters or backslashes")
 		}
 	}
-	for _, seg := range strings.Split(p, "/") {
+	segs := strings.Split(p, "/")
+	for _, seg := range segs {
 		if seg == ".." {
 			return errors.New(`must not contain ".." segments`)
 		}
+	}
+	// path.Clean keeps a lone "." and treats "//" as "/", but "." is a dot
+	// segment, and POSIX leaves a path that starts with exactly two slashes
+	// to the implementation.
+	if slices.Contains(segs, ".") || strings.HasPrefix(p, "//") {
+		return errors.New("must be in canonical form (no '.' segments or repeated slashes)")
 	}
 	trimmed := p
 	if len(p) > 1 {
@@ -598,27 +607,114 @@ func (s *Schema) checkPath(p string) error {
 
 var hostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
+// validHostname accepts a lower-case LDH name of at most 253 bytes with labels
+// of 1 to 63 bytes (RFC 1123) whose last label is not a number. WHATWG URL
+// parsers read a host ending in a number ("2852039166", "0251.0376.0251.0376",
+// "a.0x7f") as an IPv4 address, so the name compared here would not be the
+// address such a fetcher dials.
+func validHostname(h string) bool {
+	if len(h) > 253 || !hostnameRe.MatchString(h) {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, l := range labels {
+		if len(l) > 63 {
+			return false
+		}
+	}
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" {
+		return false
+	}
+	hex, ok := strings.CutPrefix(last, "0x")
+	return !ok || strings.Trim(hex, "0123456789abcdef") != ""
+}
+
+const badHostRule = "must be a host name, *.domain, or an IP address, with an optional :port"
+
+// parseHostRule reads name[:port], *.name[:port], IPv4[:port], [IPv6][:port]
+// or a bare IPv6 address.
 func parseHostRule(entry string) (hostRule, error) {
 	e := strings.ToLower(entry)
 	var r hostRule
-	if h, p, err := net.SplitHostPort(e); err == nil {
-		if !validPort(p) {
-			return r, errors.New("port must be 1 to 65535")
+	port := ""
+	switch {
+	case strings.HasPrefix(e, "["):
+		end := strings.IndexByte(e, ']')
+		if end < 0 {
+			return r, errors.New(badHostRule)
 		}
-		e, r.port = h, p
+		rest := e[end+1:]
+		if rest != "" {
+			var ok bool
+			if port, ok = strings.CutPrefix(rest, ":"); !ok {
+				return r, errors.New(badHostRule)
+			}
+			if !validPort(port) {
+				return r, errors.New("port must be 1 to 65535")
+			}
+		}
+		e = e[1:end]
+		if !strings.Contains(e, ":") || net.ParseIP(e) == nil {
+			return r, errors.New("only an IPv6 address goes in brackets")
+		}
+	case strings.Count(e, ":") > 1: // a bare IPv6 address
+	default:
+		if h, p, ok := strings.Cut(e, ":"); ok {
+			if !validPort(p) {
+				return r, errors.New("port must be 1 to 65535")
+			}
+			e, port = h, p
+		}
 	}
+	r.port = port
 	if rest, ok := strings.CutPrefix(e, "*."); ok {
 		e, r.wildcard = rest, true
 	}
-	if net.ParseIP(e) != nil {
+	if ip := net.ParseIP(e); ip != nil {
 		if r.wildcard {
 			return r, errors.New("an IP address cannot have a wildcard")
 		}
-	} else if !hostnameRe.MatchString(e) {
-		return r, errors.New("must be a host name, *.domain, or an IP address, with an optional :port")
+		r.ip = ip
+		return r, nil
+	}
+	if !validHostname(e) {
+		return r, errors.New(badHostRule)
 	}
 	r.host = e
 	return r, nil
+}
+
+// strictURLChars refuses what RFC 3986 does not allow and Go's parser lets
+// through: characters outside the RFC's set ("<", "{", "|" and the like), a
+// "%" not followed by two hex digits (Go does not check the query), a second
+// "#", and "[" or "]" outside the host.
+func strictURLChars(raw string) error {
+	const allowed = "-._~:/?#[]@!$&'()*+,;=%"
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		switch {
+		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		case b == '%':
+			if i+2 >= len(raw) || !isHexDigit(raw[i+1]) || !isHexDigit(raw[i+2]) {
+				return errors.New(`URL has a "%" that does not start an escape`)
+			}
+		case strings.IndexByte(allowed, b) < 0:
+			return fmt.Errorf("URL must not contain %q unescaped (RFC 3986)", b)
+		}
+	}
+	if strings.Count(raw, "#") > 1 {
+		return errors.New(`URL has more than one "#"`)
+	}
+	_, rest, _ := strings.Cut(raw, "//")
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 && strings.ContainsAny(rest[end:], "[]") {
+		return errors.New(`URL has "[" or "]" outside the host`)
+	}
+	return nil
+}
+
+func isHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
 }
 
 func validPort(p string) bool {
@@ -651,13 +747,22 @@ func (s *Schema) checkURL(raw string) error {
 	if u.Opaque != "" || u.Host == "" || u.User != nil || strings.Contains(u.Host, "@") {
 		return errors.New("URL must have a host and no user information")
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	if port != "" && !validPort(port) {
 		return errors.New("URL port must be 1 to 65535")
 	}
-	if net.ParseIP(host) == nil && !hostnameRe.MatchString(host) {
+	// Only a name may end in the root's dot: "1.2.3.4." is a name to Go's
+	// resolver and the address 1.2.3.4 to a WHATWG parser.
+	ip := net.ParseIP(host)
+	if ip == nil {
+		host = strings.TrimSuffix(host, ".")
+	}
+	if ip == nil && !validHostname(host) {
 		return errors.New("URL host is not a valid host name")
+	}
+	if err := strictURLChars(raw); err != nil {
+		return err
 	}
 	defaultPort := map[string]string{"http": "80", "https": "443"}[scheme]
 	effective := port
@@ -665,7 +770,18 @@ func (s *Schema) checkURL(raw string) error {
 		effective = defaultPort
 	}
 	for _, r := range s.hosts {
-		hostOK := !r.wildcard && r.host == host || r.wildcard && strings.HasSuffix(host, "."+r.host)
+		// Addresses compare as addresses, so ::1 is [0:0::1] and 10.0.0.1 is
+		// its IPv4-mapped form, as both are to a dialer.
+		var hostOK bool
+		switch {
+		case ip != nil:
+			hostOK = r.ip != nil && r.ip.Equal(ip)
+		case r.ip != nil:
+		case r.wildcard:
+			hostOK = strings.HasSuffix(host, "."+r.host)
+		default:
+			hostOK = r.host == host
+		}
 		portOK := r.port == effective || r.port == "" && effective == defaultPort
 		if hostOK && portOK {
 			return nil

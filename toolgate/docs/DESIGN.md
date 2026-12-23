@@ -267,16 +267,35 @@ Two keywords cover the most common tool argument risks:
   path libraries, but not to a pattern anchored at the end). Lexical cleaning is
   not what a file system does when a symlink precedes a `..`
   (`a/link/../b`), so cleaning and comparing would approve paths the upstream
-  resolves elsewhere. The fake upstream additionally opens files through
-  `os.Root`, so even an allowed path cannot escape its sandbox.
+  resolves elsewhere. A lone `.` and a `//` start (which POSIX leaves to the
+  implementation) are refused too, in arguments and prefix entries. The fake
+  upstream additionally opens files through `os.Root`, so even an allowed path
+  cannot escape its sandbox.
 - `x-allowed-hosts`: the value must be a string holding an absolute
   `http`/`https` URL whose host is listed exactly, or matches `*.domain` (subdomains only), on the
   scheme's default port unless the entry names a port. URLs with user info,
   backslashes, spaces, non-ASCII or other bytes that URL parsers disagree about
-  are refused, the class of bug Orange Tsai's SSRF research showed [7]. The
+  are refused, the class of bug Orange Tsai's SSRF research showed [7]. So is
+  anything outside the RFC 3986 grammar that Go's parser lets through: `<`,
+  `{`, `|` and the like, a `%` that starts no escape, a second `#`, and `[` or
+  `]` outside the host. A host is an IP address or an LDH name (labels of up to
+  63 bytes, 253 in all) whose last label is not a number: WHATWG parsers read
+  `2852039166`, `0251.0376.0251.0376`, `a.0x7f` and `169.254.169.254.` as IPv4
+  addresses, so such hosts are refused in URLs and entries rather than compared
+  as names. Entries are `name[:port]`, `*.name[:port]`, `IPv4[:port]`,
+  `[IPv6][:port]` or a bare IPv6 address, and addresses compare as addresses
+  (`[0:0::1]` is `::1`, `[::ffff:10.0.0.1]` is `10.0.0.1`). The
   check is on names: an allowed name that resolves to a private address is the
   upstream's concern (see [Going wider than one process](#going-wider-than-one-process)
   for an egress proxy).
+
+  Both decisions are fuzzed differentially in CI (`FuzzPathPrefixDecision`,
+  `FuzzAllowedHostsDecision`) against oracles written only for the tests: a
+  path splitter and resolver from POSIX pathname resolution, and a parser for
+  the URI grammar of RFC 3986, appendix A, neither using `path`, `net/url` or
+  `net`. The schema must compile exactly the entries the oracle accepts and
+  allow exactly the arguments it allows; every disagreement found so far is a
+  regression case in `TestDifferentialRegressions`.
 
 The policy file is re-read every 2 s by default and applied
 when its contents change (comparing a hash of the bytes, not size and mtime,

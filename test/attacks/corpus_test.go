@@ -57,7 +57,7 @@ var controls = map[string]Control{
 	"agents.token-claims":    {"Signed agent tokens: HS256 header as minted, issuer, audience and lifetime", "internal/agents/identity/identity.go", "func (a *Authenticator) verifySigned("},
 	"agents.session-binding": {"Legacy sessions bound to the agent that opened them", "internal/agents/mcp/server.go", "func (s *Server) SessionCount("},
 	"agents.default-deny":    {"Default-deny policy; tools no rule allows are neither listed nor callable", "internal/agents/policy/policy.go", "default-deny"},
-	"agents.url-strict":      {"URLs must be printable ASCII with a host and no user information", "internal/agents/schema/schema.go", "func (s *Schema) checkURL("},
+	"agents.url-strict":      {"URLs must follow RFC 3986 with a host that is an address or a name not ending in a number, and no user information", "internal/agents/schema/schema.go", "func (s *Schema) checkURL("},
 	"agents.host-allowlist":  {"x-allowed-hosts: exact host, scheme and port allow-list", "internal/agents/schema/schema.go", "URL host is not in the allowed list"},
 	"agents.path-canonical":  {"Paths must already be canonical: no '..', '.', repeated slashes, backslashes or control characters", "internal/agents/schema/schema.go", "func checkCanonicalPath("},
 	"agents.path-prefix":     {"x-path-prefix: the path must be under an allowed directory, on a segment boundary", "internal/agents/schema/schema.go", "path is outside the allowed directories"},

@@ -614,6 +614,24 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Security assurance: stricter path and host allow-lists, checked against independent oracles** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  `x-path-prefix` and `x-allowed-hosts` are fuzzed in CI against a POSIX
+  path resolver and an RFC 3986 parser written only for the tests. What the
+  comparison found changes what a policy accepts:
+  - `x-path-prefix` refuses a lone `.` and a `//` start, in arguments and
+    entries; `//` used to compile as `/`.
+  - `x-allowed-hosts` refuses hosts whose last label is a number
+    (`2852039166`, `a.0x7f`, `*.1.2.3`, `169.254.169.254.`), which WHATWG
+    parsers read as IPv4 addresses, and labels over 63 bytes. Such an entry
+    is now a compile error, so a policy listing one no longer loads.
+  - URLs outside the RFC 3986 grammar are refused (`<`, `{`, `|` and the
+    like, a `%` that starts no escape, a second `#`, `[` or `]` outside the
+    host).
+  - Entries take `[IPv6]` without a port and refuse an IPv4 address in
+    brackets, and addresses compare as addresses: `[0:0::1]` matches `::1`
+    and `[::ffff:10.0.0.1]` matches `10.0.0.1`.
+  - The attack corpus has 88 cases; the decimal and octal metadata
+    addresses are now stopped as invalid hosts, before the allow-list.
 - **Event stream for the platform: webhooks, SIEM shipping and the relationship change feed** ([#99](https://github.com/laiwf94/authz/issues/99)).
   Week 9 has one task left: the dead-letter console page, which waits on
   the console shell (#121).
