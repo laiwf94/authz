@@ -119,7 +119,13 @@ func TestWritesChecksDurability(t *testing.T) {
 		return WritesOptions{Binary: bin, Storages: []string{"log"}, Writers: []int{2}, Duration: 150 * time.Millisecond, Warmup: 20 * time.Millisecond}
 	}
 	dir := t.TempDir()
-	r, err := Writes(ctx, dir, opts(fakeBinary(t, "ok")))
+	// The ok run must time some writes: over a window of a second even
+	// a runner loaded by every other package's tests does, where 150 ms
+	// saw only three writes, all in the warmup (#291). The failing modes
+	// fail on the first write, so they keep the short window.
+	okOpts := opts(fakeBinary(t, "ok"))
+	okOpts.Duration = time.Second
+	r, err := Writes(ctx, dir, okOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +134,7 @@ func TestWritesChecksDurability(t *testing.T) {
 	}
 	s := r.Steps[0]
 	if s.Storage != "log" || s.Writers != 2 || s.Writes <= 0 || s.PerSecond <= 0 || s.Revision <= uint64(s.Writes) ||
-		s.Restarted != s.Revision || s.DiskBytes <= 0 || r.Seconds != 0.15 || r.CPUs != runtime.NumCPU() {
+		s.Restarted != s.Revision || s.DiskBytes <= 0 || r.Seconds != 1 || r.CPUs != runtime.NumCPU() {
 		t.Fatalf("%+v", r)
 	}
 	for name, want := range map[string]string{
