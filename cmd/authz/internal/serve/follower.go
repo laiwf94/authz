@@ -14,18 +14,23 @@ import (
 
 	"github.com/laiwf94/authz/internal/authz/api"
 	"github.com/laiwf94/authz/internal/authz/store"
+	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
+	"github.com/laiwf94/authz/internal/platform/storage/wal"
 )
 
 // Replication: a leader, "authz serve" with storage "disk" and
 // replication_keys, serves its disk store's committed batches at
 // ReplicationPath (internal/platform/replication). A follower, "authz
 // serve" with follow set to the leader's base URL and one of the keys,
-// streams them into a copy of the store in memory, restoring a checkpoint
-// first when it is behind the leader's retention window, and serves reads
-// from the copy at any revision it has applied. It answers every write
+// streams them into a copy of the store, restoring a checkpoint first
+// when it is behind the leader's retention window, and serves reads from
+// the copy at any revision it has applied. The copy is in memory, or with
+// storage "disk" and data_dir a diskstore.Replica there, which a restart
+// opens and streams on from: only a follower that has fallen behind the
+// leader's window downloads a checkpoint again. It answers every write
 // with a 307 redirect to the same path on the leader, and /readyz gives
 // the revision it has applied. It verifies the leader's consistency
 // tokens, so it needs the leader's token_key.
@@ -70,8 +75,8 @@ func replicationProblems(follow string, keys []string, storageKind, dataDir stri
 	if len(keys) == 0 {
 		out = append(out, replProblem{"replication_keys", "is required with follow: the follower presents the first key to the leader"})
 	}
-	if dataDir != "" {
-		out = append(out, replProblem{"data_dir", "a follower keeps its copy of the leader's store in memory; leave data_dir unset with follow"})
+	if dataDir != "" && storageKind != StorageDisk {
+		out = append(out, replProblem{"storage", fmt.Sprintf("a follower keeps its copy of the leader's store in data_dir as a disk store; it needs storage %q, or no data_dir to keep the copy in memory", StorageDisk)})
 	}
 	if keysFile != "" {
 		out = append(out, replProblem{"keys_file", "a follower verifies the leader's consistency tokens with the leader's token_key; use token_key with follow"})
@@ -128,18 +133,50 @@ func withReplication(apiHandler http.Handler, repl *replication.Server) http.Han
 
 // follower is a running follower of a leader's store.
 type follower struct {
-	f    *replication.Follower
-	st   *store.Store
-	done chan struct{} // closed when the stream stops
-	err  error         // why it stopped, once done is closed
-	stop context.CancelFunc
+	f       *replication.Follower
+	replica *diskstore.Replica // the copy's directory; nil in memory
+	st      *store.Store
+	done    chan struct{} // closed when the stream stops
+	err     error         // why it stopped, once done is closed
+	stop    context.CancelFunc
+}
+
+// replicaOptions are the disk options of a follower's copy. Its log is
+// synced in the background: what a power cut loses of the copy's last
+// moment is in the leader's stream, which the follower asks for again
+// from the revision the copy kept, so the copy need not sync each of the
+// leader's revisions on its own.
+var replicaOptions = diskstore.Options{Sync: wal.SyncInterval}
+
+// openCopy opens the follower's copy: a new memory store, or the replica
+// in data_dir.
+func openCopy(cfg config, log *slog.Logger) (storage.MVCC, *diskstore.Replica, func(storage.Revision, iter.Seq2[storage.Item, error]) (storage.MVCC, error), error) {
+	if cfg.dataDir == "" {
+		restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
+			m, err := memstore.Restore(rev, items)
+			if err != nil {
+				return nil, err
+			}
+			return m, nil
+		}
+		return memstore.New(), nil, restore, nil
+	}
+	if err := checkLayout(cfg.dataDir, cfg.storage, true); err != nil {
+		return nil, nil, nil, err
+	}
+	r, m, err := diskstore.OpenReplica(cfg.dataDir, replicaOptions)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	log.Info("copy of the leader's store on disk", "data_dir", cfg.dataDir, "copy", r.Dir(), "revision", uint64(m.Head()))
+	return m, r, r.Restore, nil
 }
 
 // followerWaitLog is how often the follower logs that it is still waiting
 // for the leader during its first catch-up.
 const followerWaitLog = 10 * time.Second
 
-// startFollower streams the leader's store into memory, waits until the
+// startFollower streams the leader's store into its copy, waits until the
 // copy has caught up with the leader's head as the first heartbeat gave
 // it, and opens the authz store over it. It returns once the follower can
 // serve reads; the stream runs until ctx ends or close is called, or
@@ -150,14 +187,11 @@ func startFollower(ctx context.Context, cfg config, log *slog.Logger) (*follower
 		OnRetry: func(err error, wait time.Duration) {
 			log.Warn("replication stream interrupted; reconnecting", "leader", base, "error", err.Error(), "retry_in", wait.String())
 		}}
-	restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
-		m, err := memstore.Restore(rev, items)
-		if err != nil {
-			return nil, err
-		}
-		return m, nil
+	first, replica, restore, err := openCopy(cfg, log)
+	if err != nil {
+		return nil, fmt.Errorf("opening the follower's copy: %w", err)
 	}
-	fl := &follower{f: replication.NewFollower(client, memstore.New(), restore), done: make(chan struct{})}
+	fl := &follower{f: replication.NewFollower(client, first, restore), replica: replica, done: make(chan struct{})}
 
 	var (
 		st       atomic.Pointer[store.Store]
@@ -202,14 +236,13 @@ func startFollower(ctx context.Context, cfg config, log *slog.Logger) (*follower
 		case <-caughtUp:
 			waiting = false
 		case <-fl.done:
-			stop()
+			fl.close()
 			return nil, fmt.Errorf("following %s: %w", base, fl.err)
 		case <-tick.C:
 			log.Info("waiting to catch up with the leader", "leader", base, "revision", uint64(fl.f.Store().Head()),
 				"seconds", time.Since(start).Seconds())
 		case <-ctx.Done():
-			stop()
-			<-fl.done
+			fl.close()
 			return nil, ctx.Err()
 		}
 	}
@@ -241,4 +274,7 @@ func (fl *follower) close() {
 		fl.st.Close()
 	}
 	fl.f.Store().Close()
+	if fl.replica != nil {
+		fl.replica.Close()
+	}
 }

@@ -1215,9 +1215,8 @@ given `Config.Leader`, answers writes `307` to the same path on the leader
 with code `follower`, after the key check, and `/readyz` adds `role` and
 `leader` to the revision. If the stream stops with an error retrying
 cannot fix (a refused key, a follower ahead of its leader, an apply
-error), serve shuts down and returns it. A follower's copy is in memory
-for now. Followers on disk, and follower mode for the gateway and mcp
-state, are tasks of their own. `store.TestFollowerTracksLeader` and
+error), serve shuts down and returns it. Follower mode for the gateway
+and mcp state is a task of its own. `store.TestFollowerTracksLeader` and
 `TestFollowerBaseAndCheckpoint` compare a follower with its leader at
 every revision across writes, an expiring relationship, schema changes,
 deletes, a base that changes, the follower's own compaction and a
@@ -1225,6 +1224,36 @@ checkpoint swap. `serve.TestFollower` runs a leader on disk and a follower
 over HTTP. The follower starts behind the window, restores a checkpoint,
 streams later writes, answers with the leader's tokens and redirects every
 write. The leader stops promptly with the stream open.
+
+**Followers on disk.** A follower with storage `disk` and a `data_dir`
+keeps its copy in a `diskstore.Replica` there, so a restart opens the
+copy at the revision it kept and streams on: only a follower the leader's
+window has passed downloads a checkpoint again. A checkpoint cannot be
+restored over the copy in use, which readers hold, so a replica is a
+directory of numbered copies, each a disk store, and a `CURRENT` file
+naming the one in use. `Replica.Restore`, the follower's restore
+function, restores into a new copy directory, writes `CURRENT` to a
+temporary file, syncs and renames it and syncs the directory, so a crash
+at any point leaves `CURRENT` naming a whole store: the old one before the
+rename, the new one after. The replaced copy is removed when the follower
+closes it, and `OpenReplica` removes every copy `CURRENT` does not name,
+which a crash may have left. When only the directory sync fails, the new
+copy is in use but a power cut could bring back the old `CURRENT`, so no
+copy is removed until the next open sees which one it names. The copy's
+log is synced in the background (`wal.SyncInterval`) rather than at every
+revision: what a power cut takes from the end of the copy is still in the
+leader's stream, which the follower asks for again from the revision the
+copy kept, and a follower that applied each revision with its own fsync
+could not keep up with a leader that shares one fsync among many writes.
+A replica holds a lock file of its own (`REPLICA.LOCK`) and no disk store
+at its top, so serve refuses a replica as a leader's `data_dir` and a
+store of its own as a follower's. `diskstore.TestReplicaRestoreFails`
+fails a restore at the checkpoint and at each step of writing `CURRENT`;
+`TestReplicaCrashLeftovers` opens the directories a crash before and
+after the rename leaves; `replication.TestFollowerOnAReplica` restarts a
+follower within the window (no checkpoint), behind it (a checkpoint into
+a new copy) and after it (the restored copy); and
+`serve.TestFollowerOnDisk` does the same over HTTP.
 
 ## One binary (authz serve)
 

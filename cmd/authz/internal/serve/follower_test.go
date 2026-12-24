@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -281,17 +284,21 @@ func TestReplicationConfig(t *testing.T) {
 	if _, err := loadConfig(env(with("GRANTD_REPLICATION_KEYS", replKey, "GRANTD_STORAGE", "disk", "GRANTD_DATA_DIR", "/d", "GRANTD_TOKEN_KEY", key))); err != nil {
 		t.Fatalf("leader: %v", err)
 	}
+	c, err = loadConfig(env(with("GRANTD_FOLLOW", "http://leader", "GRANTD_REPLICATION_KEYS", replKey, "GRANTD_TOKEN_KEY", key, "GRANTD_STORAGE", "disk", "GRANTD_DATA_DIR", "/d")))
+	if err != nil || c.dataDir != "/d" || c.storage != StorageDisk {
+		t.Fatalf("follower on disk: %+v, %v", c, err)
+	}
 	for want, e := range map[string]map[string]string{
-		"GRANTD_REPLICATION_KEYS: key 1 is 5 characters":                                    {"GRANTD_REPLICATION_KEYS": "short", "GRANTD_STORAGE": "disk", "GRANTD_DATA_DIR": "/d", "GRANTD_TOKEN_KEY": key},
-		`GRANTD_REPLICATION_KEYS: a leader serves its replication stream from a disk store`: {"GRANTD_REPLICATION_KEYS": replKey},
-		`GRANTD_FOLLOW: "ftp://x" must be an http or https URL`:                             {"GRANTD_FOLLOW": "ftp://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
-		`GRANTD_FOLLOW: "http://" has no host`:                                              {"GRANTD_FOLLOW": "http://", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
-		`GRANTD_FOLLOW: "http://u:p@x" must not carry credentials`:                          {"GRANTD_FOLLOW": "http://u:p@x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
-		`GRANTD_FOLLOW: "http://x/?a=b" must not have a query or fragment`:                  {"GRANTD_FOLLOW": "http://x/?a=b", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
-		"GRANTD_REPLICATION_KEYS: is required with follow":                                  {"GRANTD_FOLLOW": "http://x", "GRANTD_TOKEN_KEY": key},
-		"GRANTD_DATA_DIR: a follower keeps its copy of the leader's store in memory":        {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key, "GRANTD_DATA_DIR": "/d"},
-		"GRANTD_TOKEN_KEY: is required with follow":                                         {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey},
-		"GRANTD_KEYS_FILE: a follower verifies the leader's consistency tokens":             {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_KEYS_FILE": "/k"},
+		"GRANTD_REPLICATION_KEYS: key 1 is 5 characters":                                                                       {"GRANTD_REPLICATION_KEYS": "short", "GRANTD_STORAGE": "disk", "GRANTD_DATA_DIR": "/d", "GRANTD_TOKEN_KEY": key},
+		`GRANTD_REPLICATION_KEYS: a leader serves its replication stream from a disk store`:                                    {"GRANTD_REPLICATION_KEYS": replKey},
+		`GRANTD_FOLLOW: "ftp://x" must be an http or https URL`:                                                                {"GRANTD_FOLLOW": "ftp://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
+		`GRANTD_FOLLOW: "http://" has no host`:                                                                                 {"GRANTD_FOLLOW": "http://", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
+		`GRANTD_FOLLOW: "http://u:p@x" must not carry credentials`:                                                             {"GRANTD_FOLLOW": "http://u:p@x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
+		`GRANTD_FOLLOW: "http://x/?a=b" must not have a query or fragment`:                                                     {"GRANTD_FOLLOW": "http://x/?a=b", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key},
+		"GRANTD_REPLICATION_KEYS: is required with follow":                                                                     {"GRANTD_FOLLOW": "http://x", "GRANTD_TOKEN_KEY": key},
+		`GRANTD_STORAGE: a follower keeps its copy of the leader's store in data_dir as a disk store; it needs storage "disk"`: {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_TOKEN_KEY": key, "GRANTD_DATA_DIR": "/d"},
+		"GRANTD_TOKEN_KEY: is required with follow":                                                                            {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey},
+		"GRANTD_KEYS_FILE: a follower verifies the leader's consistency tokens":                                                {"GRANTD_FOLLOW": "http://x", "GRANTD_REPLICATION_KEYS": replKey, "GRANTD_KEYS_FILE": "/k"},
 	} {
 		if _, err := loadConfig(env(with(flatten(e)...))); err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("%v: %v, want %q", e, err, want)
@@ -307,6 +314,8 @@ func TestReplicationConfig(t *testing.T) {
 		`{"follow": "leader", "replication_keys": {"env": "RK"}, "token_key": {"env": "TK"}}`: `$.serve.follow: "leader" must be an http or https URL`,
 		`{"follow": "http://leader", "token_key": {"env": "TK"}}`:                             "$.serve.replication_keys: is required with follow",
 		`{"replication_keys": {"env": "RK"}}`:                                                 "$.serve.replication_keys: a leader serves its replication stream from a disk store",
+		`{"follow": "http://leader", "replication_keys": {"env": "RK"}, "token_key": {"env": "TK"}, "data_dir": "` + filepath.ToSlash(t.TempDir()) + `", "storage": "disk"}`: "",
+		`{"follow": "http://leader", "replication_keys": {"env": "RK"}, "token_key": {"env": "TK"}, "data_dir": "` + filepath.ToSlash(t.TempDir()) + `"}`:                    `$.serve.storage: a follower keeps its copy of the leader's store in data_dir as a disk store`,
 	} {
 		r := sc.Check([]byte(`{"version": 1, "serve": `+doc+`}`), tk)
 		if got := fmt.Sprint(r.Problems.Err()); (want == "" && got != "<nil>") || (want != "" && !strings.Contains(got, want)) {
@@ -338,4 +347,103 @@ func flatten(m map[string]string) []string {
 		out = append(out, k, v)
 	}
 	return out
+}
+
+// TestFollowerOnDisk runs a follower whose copy is in data_dir: its first
+// start restores a checkpoint there; a restart within the leader's window
+// opens the copy at the revision it kept and streams on without another
+// checkpoint, answering as before; a restart after the leader moved past
+// its window restores a checkpoint into a new copy, and the directory
+// keeps only the copy in use. A server of its own refuses the directory.
+func TestFollowerOnDisk(t *testing.T) {
+	leader, stopLeader := serveDisk(t, t.TempDir(), map[string]string{"GRANTD_REPLICATION_KEYS": replKey, "GRANTD_RETENTION": "20"})
+	defer stopLeader()
+	sb, _ := json.Marshal(map[string]string{"schema": "definition user {}\ndefinition doc {\n  relation viewer: user\n}"})
+	if code, out := call(t, leader, "PUT", "/v1/schema", string(sb)); code != 200 {
+		t.Fatalf("schema: %d %v", code, out)
+	}
+	writeN := func(prefix string, n int) string {
+		var last string
+		for i := range n {
+			last = written(t, leader, fmt.Sprintf(`{"updates":[{"op":"touch","relationship":"doc:%s%d#viewer@user:u%d"}]}`, prefix, i%10, i))
+		}
+		return last
+	}
+	viewer := func(addr, doc, user, tok string) bool {
+		t.Helper()
+		code, out := call(t, addr, "POST", "/v1/check", fmt.Sprintf(`{"resource":"doc:%s","permission":"viewer","subject":"user:%s","consistency":{"mode":"at_least_as_fresh","token":%q}}`, doc, user, tok))
+		if code != 200 {
+			t.Fatalf("check on %s: %d %v", addr, code, out)
+		}
+		return out["allowed"] == true
+	}
+	dir := t.TempDir()
+	onDisk := map[string]string{"GRANTD_DATA_DIR": dir, "GRANTD_STORAGE": "disk"}
+	copies := func() []string {
+		t.Helper()
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range ents {
+			if e.IsDir() {
+				out = append(out, e.Name())
+			}
+		}
+		return out
+	}
+	restored := `"msg":"restored a checkpoint from the leader"`
+
+	tok := writeN("a", 300)
+	follower, _, stop := serveFollower(t, leader, onDisk)
+	waitRevision(t, follower, "301")
+	if !viewer(follower, "a9", "u299", tok) {
+		t.Fatal("the first start does not answer")
+	}
+	logs := stop()
+	if !strings.Contains(logs, restored) || !strings.Contains(logs, `"msg":"copy of the leader's store on disk"`) {
+		t.Fatalf("first start:\n%s", logs)
+	}
+	first := copies()
+	if len(first) != 1 {
+		t.Fatalf("data_dir holds %v", first)
+	}
+
+	// Within the window: the copy opens where it stopped and streams on.
+	tok = writeN("b", 5)
+	follower, _, stop = serveFollower(t, leader, onDisk)
+	waitRevision(t, follower, "306")
+	if !viewer(follower, "b4", "u4", tok) || !viewer(follower, "a0", "u290", tok) || viewer(follower, "a0", "u291", tok) {
+		t.Fatal("the restarted follower answers wrongly")
+	}
+	logs = stop()
+	if strings.Contains(logs, restored) || !regexp.MustCompile(`"msg":"copy of the leader's store on disk".*"revision":[1-9]`).MatchString(logs) {
+		t.Fatalf("a restart within the window:\n%s", logs)
+	}
+	if got := copies(); fmt.Sprint(got) != fmt.Sprint(first) {
+		t.Fatalf("data_dir holds %v after a restart, had %v", got, first)
+	}
+
+	// Past the window: a checkpoint into a new copy, and the old one goes.
+	tok = writeN("c", 300)
+	follower, _, stop = serveFollower(t, leader, onDisk)
+	waitRevision(t, follower, "606")
+	if !viewer(follower, "c3", "u293", tok) || !viewer(follower, "b1", "u1", tok) {
+		t.Fatal("the follower answers wrongly after a checkpoint")
+	}
+	logs = stop()
+	if !strings.Contains(logs, restored) {
+		t.Fatalf("a restart behind the window took no checkpoint:\n%s", logs)
+	}
+	if got := copies(); len(got) != 1 || got[0] == first[0] {
+		t.Fatalf("data_dir holds %v, had %v", got, first)
+	}
+
+	// The directory is a follower's copy: a server of its own refuses it.
+	err := run(context.Background(), env(map[string]string{"GRANTD_ADDR": "127.0.0.1:0", "GRANTD_API_KEYS": storageKey, "GRANTD_TOKEN_KEY": key,
+		"GRANTD_DATA_DIR": dir, "GRANTD_STORAGE": "disk"}), io.Discard, nil)
+	if err == nil || !strings.Contains(err.Error(), "holds a follower's copy") {
+		t.Fatalf("a leader on a follower's copy: %v", err)
+	}
 }

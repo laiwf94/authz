@@ -91,10 +91,10 @@ func TestSectionStorage(t *testing.T) {
 
 func TestCheckLayout(t *testing.T) {
 	for _, storage := range []string{StorageLog, StorageDisk} {
-		if err := checkLayout(t.TempDir(), storage); err != nil {
+		if err := checkLayout(t.TempDir(), storage, false); err != nil {
 			t.Errorf("an empty directory as %s: %v", storage, err)
 		}
-		if err := checkLayout(filepath.Join(t.TempDir(), "new"), storage); err != nil {
+		if err := checkLayout(filepath.Join(t.TempDir(), "new"), storage, false); err != nil {
 			t.Errorf("a missing directory as %s: %v", storage, err)
 		}
 	}
@@ -110,24 +110,52 @@ func TestCheckLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	ds.Close()
-	if err := checkLayout(logDir, StorageLog); err != nil {
+	if err := checkLayout(logDir, StorageLog, false); err != nil {
 		t.Errorf("a log as log: %v", err)
 	}
-	if err := checkLayout(diskDir, StorageDisk); err != nil {
+	if err := checkLayout(diskDir, StorageDisk, false); err != nil {
 		t.Errorf("a disk store as disk: %v", err)
 	}
-	if err := checkLayout(logDir, StorageDisk); err == nil || !strings.Contains(err.Error(), "holds a write-ahead log") {
+	if err := checkLayout(logDir, StorageDisk, false); err == nil || !strings.Contains(err.Error(), "holds a write-ahead log") {
 		t.Errorf("a log as disk: %v", err)
 	}
-	if err := checkLayout(diskDir, StorageLog); err == nil || !strings.Contains(err.Error(), "holds a disk store") {
+	if err := checkLayout(diskDir, StorageLog, false); err == nil || !strings.Contains(err.Error(), "holds a disk store") {
 		t.Errorf("a disk store as log: %v", err)
 	}
+	// A follower's copy is a replica: a follower takes a new directory or
+	// its own replica, and nothing else; a server of its own takes no
+	// replica.
+	replicaDir := t.TempDir()
+	r, rs, err := diskstore.OpenReplica(replicaDir, diskstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.Close()
+	r.Close()
+	for _, dir := range []string{t.TempDir(), filepath.Join(t.TempDir(), "new"), replicaDir} {
+		if err := checkLayout(dir, StorageDisk, true); err != nil {
+			t.Errorf("%s for a follower: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{logDir, diskDir} {
+		if err := checkLayout(dir, StorageDisk, true); err == nil || !strings.Contains(err.Error(), "holds a store of its own") {
+			t.Errorf("%s for a follower: %v", dir, err)
+		}
+	}
+	for _, storage := range []string{StorageLog, StorageDisk} {
+		if err := checkLayout(replicaDir, storage, false); err == nil || !strings.Contains(err.Error(), "holds a follower's copy") {
+			t.Errorf("a replica as %s: %v", storage, err)
+		}
+	}
+
 	file := filepath.Join(t.TempDir(), "f")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkLayout(filepath.Join(file, "x"), StorageDisk); err == nil {
-		t.Error("a path through a file: no error")
+	for _, follower := range []bool{false, true} {
+		if err := checkLayout(filepath.Join(file, "x"), StorageDisk, follower); err == nil {
+			t.Errorf("a path through a file (follower %v): no error", follower)
+		}
 	}
 
 	// authz check -serve reports the wrong kind without starting.

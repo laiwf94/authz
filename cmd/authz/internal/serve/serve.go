@@ -222,7 +222,7 @@ func Check(getenv func(string) string) []error {
 			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %s exists and is not a directory", cfg.dataDir))
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %v", err))
-		} else if err := checkLayout(cfg.dataDir, cfg.storage); err != nil {
+		} else if err := checkLayout(cfg.dataDir, cfg.storage, cfg.follow != ""); err != nil {
 			errs = append(errs, fmt.Errorf("GRANTD_DATA_DIR: %v", err))
 		}
 	}
@@ -460,7 +460,7 @@ const (
 // checkLayout refuses a data directory that holds the other storage's
 // files: opened as the wrong kind it would look empty, and writes to it
 // would start a second, separate copy of the data.
-func checkLayout(dir, storage string) error {
+func checkLayout(dir, storage string, follower bool) error {
 	hasLog, err := store.HasLog(dir)
 	if err != nil {
 		return err
@@ -469,7 +469,17 @@ func checkLayout(dir, storage string) error {
 	if err != nil {
 		return err
 	}
+	hasReplica, err := diskstore.HoldsReplica(dir)
+	if err != nil {
+		return err
+	}
 	switch {
+	case follower && (hasLog || hasDisk):
+		return fmt.Errorf("%s holds a store of its own, not a follower's copy of its leader's store; a follower needs a directory of its own", dir)
+	case follower:
+		return nil
+	case hasReplica:
+		return fmt.Errorf("%s holds a follower's copy of its leader's store; it is read with follow, or use a new directory", dir)
 	case storage == StorageDisk && hasLog:
 		return fmt.Errorf("%s holds a write-ahead log, not a disk store; it needs storage %q, or a new directory for %q", dir, StorageLog, StorageDisk)
 	case storage != StorageDisk && hasDisk:
@@ -484,7 +494,7 @@ func checkLayout(dir, storage string) error {
 // does. The function returned closes both.
 func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, func(), error) {
 	if cfg.dataDir != "" {
-		if err := checkLayout(cfg.dataDir, cfg.storage); err != nil {
+		if err := checkLayout(cfg.dataDir, cfg.storage, false); err != nil {
 			return nil, nil, nil, err
 		}
 	}

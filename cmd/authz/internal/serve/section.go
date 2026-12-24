@@ -99,10 +99,11 @@ type Settings struct {
 	DrainTimeout pcfg.Duration `json:"drain_timeout"`
 	// Follow is GRANTD_FOLLOW: the base URL of a leader, another authz
 	// serve with storage "disk" and replication_keys. Set, this server is
-	// its follower: it streams the leader's store into memory, serves
-	// reads from the copy and redirects writes to the leader. It needs
-	// replication_keys and the leader's token_key, and takes no data_dir,
-	// keys_file or events.
+	// its follower: it streams the leader's store into a copy, serves
+	// reads from the copy and redirects writes to the leader. The copy is
+	// in memory, or with storage "disk" in data_dir, where a restart finds
+	// it. It needs replication_keys and the leader's token_key, and takes
+	// no keys_file or events.
 	Follow string `json:"follow"`
 	// ReplicationKeys is GRANTD_REPLICATION_KEYS: comma-separated bearer
 	// keys, each at least 16 characters. On a leader (storage "disk") the
@@ -160,7 +161,7 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 			c.Errorf(c.Field("data_dir"), "%s exists and is not a directory", s.DataDir)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			c.Errorf(c.Field("data_dir"), "%v", err)
-		} else if err := checkLayout(s.DataDir, s.Storage); err != nil {
+		} else if err := checkLayout(s.DataDir, s.Storage, strings.TrimSpace(s.Follow) != ""); err != nil {
 			c.Errorf(c.Field("data_dir"), "%v", err)
 		}
 	}

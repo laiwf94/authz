@@ -192,14 +192,20 @@ tokens. Every write is answered `307` with `Location` set to the same path
 on the leader. `/readyz` reports `"role": "follower"`, the leader and the
 revision the follower has applied. The follower starts listening once it
 has caught up with the leader's head. It stops if the leader refuses its
-key. In the configuration file these are `follow` and `replication_keys`
-in `serve`.
+key. With `GRANTD_STORAGE=disk` and a `GRANTD_DATA_DIR` of its own, the
+follower keeps its copy there instead of in memory, so a restart streams
+on from where the copy stopped and downloads a checkpoint only if the
+leader has moved past its retention window in the meantime. In the
+configuration file these are `follow` and `replication_keys` in `serve`.
 
 ```console
 $ GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz GRANTD_TOKEN_KEY=$TK \
   GRANTD_REPLICATION_KEYS=$RK authz serve                        # leader
 $ GRANTD_ADDR=:8081 GRANTD_FOLLOW=http://leader:8080 GRANTD_TOKEN_KEY=$TK \
   GRANTD_REPLICATION_KEYS=$RK authz serve                        # follower
+$ GRANTD_ADDR=:8082 GRANTD_FOLLOW=http://leader:8080 GRANTD_TOKEN_KEY=$TK \
+  GRANTD_REPLICATION_KEYS=$RK GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz-follower \
+  authz serve                                                    # follower on disk
 ```
 
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
