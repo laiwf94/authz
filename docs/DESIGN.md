@@ -4260,6 +4260,25 @@ the CI fuzz shards. It found that the invitation page and the accept
 form read another organization's invitation before checking the scope
 (a withdrawn link said so at any address), fixed with `Store.LinkScope`.
 
+`FuzzAuthzTenantIsolation` (internal/authz/api) does the same for the
+authorization API: one `api.Server` per scope (the default tenant, acme,
+globex and acme/eng), each over a `store.Store` of that scope in one
+registry, sharing one API key, each signing its consistency tokens with
+its own key. Every ID a scope makes (documents, users, groups, the extra
+definition of its schema) carries the scope's tag and a number unique in
+the world and is filed as its marker. The calls are relationship writes
+(a touch in the scope, a delete naming any scope's relationship, a touch
+on condition that any scope's relationship exists), delete by filter on
+any scope's document, check and bulk check, lookup of resources and of
+subjects, expand and read naming any scope's users and documents, schema
+read, dry run and write, and a check at least as fresh as any scope's
+last token. With the same row and marker checks, a model of each scope
+gives every answer: another scope's relationship is not deleted, counted,
+read, expanded or looked up, does not meet a precondition (412), and its
+token is refused (400). `TestAuthzTenantIsolation` runs 40 inputs of 48
+calls from a fixed seed on every test run, and the target runs in the CI
+fuzz shards.
+
 ## Event stream (internal/platform/events)
 
 Week 9 (#99) gives the platform one delivery system for events: audit
