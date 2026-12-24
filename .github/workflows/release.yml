@@ -1,7 +1,8 @@
 # Releases (#102). On every change it is a dry run of the release: the
 # binaries for every platform built twice and compared byte for byte, their
-# SPDX bills of materials and SHA256SUMS, and the multi-arch image built from
-# those binaries and checked like the root image. On a tag v* the same files
+# SPDX bills of materials and SHA256SUMS signed with Ed25519 (minisign's
+# format) and checked by authz verify-release, and the multi-arch image built
+# from those binaries and checked like the root image. On a tag v* the same files
 # are attested (SLSA build provenance for every file in SHA256SUMS, an SPDX
 # attestation for each archive), the image is pushed with its own
 # provenance, and the files are published as the tag's GitHub release.
@@ -64,18 +65,59 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "release version $v"
+      # A tag is signed with the release key, the repository secret
+      # AUTHZ_RELEASE_SIGNING_KEY, whose public half must be built into authz
+      # (internal/platform/release/keys) for the check below to pass. Any
+      # other change is signed with a key made for this run, so signing and
+      # verifying run on every change and the release key is only read for
+      # a tag.
+      - name: Signing key
+        shell: bash
+        env:
+          RELEASE_KEY: ${{ github.ref_type == 'tag' && secrets.AUTHZ_RELEASE_SIGNING_KEY || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ -z "$RELEASE_KEY" ]]; then
+              echo "::error::AUTHZ_RELEASE_SIGNING_KEY is not set, and a release must be signed (internal/platform/release/keys/README.md)"
+              exit 1
+            fi
+            printf '%s' "$RELEASE_KEY" > "$RUNNER_TEMP/release.key"
+          else
+            go run ./cmd/authz-release keygen -out "$RUNNER_TEMP/release"
+          fi
       # cmd/authz-release builds every platform with -trimpath, then again
       # from a worktree of the commit at another path with an empty build
-      # cache, and fails unless both are identical byte for byte.
-      - name: Build twice and compare
+      # cache, fails unless both are identical byte for byte, and signs
+      # SHA256SUMS (SHA256SUMS.minisig).
+      - name: Build twice, compare and sign
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: go run ./cmd/authz-release -version "$VERSION" -out dist -reproduce
+        run: go run ./cmd/authz-release -version "$VERSION" -out dist -reproduce -sign-key "$RUNNER_TEMP/release.key"
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.key"
       - name: Check the files
         working-directory: dist
         run: |
           sha256sum --strict -c SHA256SUMS
           ls -l
+      # The released linux/amd64 binary checks its own release: the
+      # signature (by the keys built into it for a tag, by this run's key
+      # otherwise), every file and each binary against its bill of
+      # materials.
+      - name: Verify the release
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          tar -xzf "dist/authz_${VERSION}_linux_amd64.tar.gz" -C "$work"
+          key=()
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then key=(-key "$RUNNER_TEMP/release.pub"); fi
+          "$work/authz_${VERSION}_linux_amd64/authz" verify-release -dir dist -version "$VERSION" "${key[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
@@ -223,4 +265,4 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then pre=(--prerelease); fi
           gh release create "$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$VERSION" "${pre[@]}" \
-            --notes "Binaries for Linux, macOS and Windows on amd64 and arm64, an SPDX bill of materials for each and SHA256SUMS. Check a download with \`sha256sum -c SHA256SUMS --ignore-missing\` and its provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`. Image: $IMAGE:$VERSION (linux/amd64, linux/arm64)."
+            --notes "Binaries for Linux, macOS and Windows on amd64 and arm64, an SPDX bill of materials for each and SHA256SUMS. Check a download with \`authz verify-release -version $VERSION\` (or \`minisign -Vm SHA256SUMS -P <key>\` and \`sha256sum -c SHA256SUMS --ignore-missing\`, with the key from docs/OPERATIONS.md) and its provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`. Image: $IMAGE:$VERSION (linux/amd64, linux/arm64)."

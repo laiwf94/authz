@@ -173,7 +173,7 @@ func TestRegistry(t *testing.T) {
 			t.Errorf("%s -no-such-flag: exit %d, want 2", c.name, code)
 		}
 	}
-	for _, want := range []string{"serve", "gateway", "check", "ctl", "mcp", "fakeidp", "mcpfake", "version"} {
+	for _, want := range []string{"serve", "gateway", "check", "ctl", "mcp", "fakeidp", "mcpfake", "verify-release", "version"} {
 		if !seen[want] {
 			t.Errorf("%s is not registered", want)
 		}
@@ -330,24 +330,26 @@ func TestMainLeavesSIGHUPAlone(t *testing.T) {
 
 func TestMainExitCodes(t *testing.T) {
 	cases := map[string]int{
-		"":                exitUsage,
-		"nope":            exitUsage,
-		"version":         0,
-		"serve":           1, // no GRANTD_API_KEYS
-		"check -schema":   exitUsage,
-		"ctl schema read": exitUsage, // no AUTHZ_API_KEY
-		"mcp":             1,         // no TOOLGATE_ADMIN_TOKEN
-		"mcp policy test": exitUsage, // no files
-		"mcp -x":          exitUsage,
-		"mcpfake":         1, // no MCPFAKE_SANDBOX
-		"mcpfake extra":   exitUsage,
-		"gateway":         1, // no WICKET_CONFIG
-		"gateway check":   exitUsage,
-		"gateway nope":    exitUsage,
-		"gateway -x":      exitUsage,
-		"fakeidp":         1, // no -config
-		"fakeidp -x":      exitUsage,
-		"fakeidp gencert": 1, // no -dir
+		"":                          exitUsage,
+		"nope":                      exitUsage,
+		"version":                   0,
+		"serve":                     1, // no GRANTD_API_KEYS
+		"check -schema":             exitUsage,
+		"ctl schema read":           exitUsage, // no AUTHZ_API_KEY
+		"mcp":                       1,         // no TOOLGATE_ADMIN_TOKEN
+		"mcp policy test":           exitUsage, // no files
+		"mcp -x":                    exitUsage,
+		"mcpfake":                   1, // no MCPFAKE_SANDBOX
+		"mcpfake extra":             exitUsage,
+		"gateway":                   1, // no WICKET_CONFIG
+		"gateway check":             exitUsage,
+		"gateway nope":              exitUsage,
+		"gateway -x":                exitUsage,
+		"fakeidp":                   1, // no -config
+		"fakeidp -x":                exitUsage,
+		"fakeidp gencert":           1, // no -dir
+		"verify-release -version 1": exitUsage,
+		"verify-release -x":         exitUsage,
 	}
 	for args, want := range cases {
 		cmd := exec.Command(os.Args[0], "-test.run=^$")

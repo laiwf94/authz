@@ -632,6 +632,20 @@ link the roadmap issue they come from.
     and `[::ffff:10.0.0.1]` matches `10.0.0.1`.
   - The attack corpus has 88 cases; the decimal and octal metadata
     addresses are now stopped as invalid hosts, before the allow-list.
+- **Signed release checksums and `authz verify-release`** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  A release's `SHA256SUMS` is signed with Ed25519 in minisign's format
+  (`SHA256SUMS.minisig`, over the file's BLAKE2b-512 digest), with a
+  trusted comment naming the release and the commit's time, so
+  `minisign -Vm SHA256SUMS -P <key>` checks a download on a machine without
+  authz. `authz verify-release [-version V] [FILE...]` checks the signature
+  against the release keys built into the binary (or `-key`), refuses
+  another release's checksums and any listed file of another version, then
+  every file's digest and each archived binary against the digest its bill
+  of materials gives. `authz-release keygen` makes a signing key and
+  `authz-release -sign-key FILE` signs after the reproducibility check;
+  the release workflow signs every change with a key made for the run and
+  a tag with the `AUTHZ_RELEASE_SIGNING_KEY` secret, and the released
+  binary checks its own release. See docs/OPERATIONS.md, "Releases".
 - **Reproducible, attested releases** ([#102](https://github.com/laiwf94/authz/issues/102)).
   A tag `v*` publishes binaries for Linux, macOS and Windows on amd64 and
   arm64, an SPDX 2.3 bill of materials for each, `SHA256SUMS`, and a

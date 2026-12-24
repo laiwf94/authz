@@ -8,6 +8,7 @@
 //	authz login      sign in to an OpenID provider and get an access token for CLI use
 //	authz mcp        the MCP gateway for AI agents (formerly toolgate)
 //	authz audit      verify the platform's audit log across its segments
+//	authz verify-release  check a downloaded release's signature and files
 //	authz version    print the build's version
 //
 // authz fakeidp, a test identity provider, and authz mcpfake, a small MCP
@@ -47,6 +48,7 @@ import (
 	"github.com/laiwf94/authz/cmd/authz/internal/mcpfake"
 	"github.com/laiwf94/authz/cmd/authz/internal/runcmd"
 	"github.com/laiwf94/authz/cmd/authz/internal/serve"
+	"github.com/laiwf94/authz/cmd/authz/internal/verifyrelease"
 )
 
 // runFunc runs one subcommand with the arguments after its name and returns
@@ -75,6 +77,7 @@ var commands = []command{
 	{name: "mcp", summary: mcp.Summary, run: mcp.Run},
 	{name: "audit", summary: auditcmd.Summary, run: auditcmd.Run},
 	{name: "mcpfake", summary: mcpfake.Summary, hidden: true, run: mcpfake.Run},
+	{name: "verify-release", summary: verifyrelease.Summary, run: verifyrelease.Run},
 	{name: "version", summary: "print the version, revision and Go toolchain of this build", run: runVersion},
 }
 

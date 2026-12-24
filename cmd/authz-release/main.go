@@ -1,6 +1,7 @@
 // Command authz-release builds the files of an authz release, reproducibly.
 //
-//	authz-release -version vX.Y.Z [-out DIR] [-targets LIST] [-reproduce]
+//	authz-release -version vX.Y.Z [-out DIR] [-targets LIST] [-reproduce] [-sign-key FILE]
+//	authz-release keygen -out PREFIX
 //
 // For each target it builds ./cmd/authz with the module's own toolchain
 // (GOTOOLCHAIN=local), CGO_ENABLED=0, -trimpath, -buildid= and stripped
@@ -19,6 +20,16 @@
 // unless the two outputs are identical byte for byte. The tree must be
 // clean for this, since the second build sees HEAD only.
 //
+// -sign-key signs SHA256SUMS with a minisign secret key, after the
+// comparison, and writes SHA256SUMS.minisig: Ed25519 over the file's
+// BLAKE2b-512 digest, with a trusted comment naming the release and the
+// commit's time, so the same key and commit give the same signature. The
+// key file must not be readable by group or others. "authz verify-release"
+// checks the signature and every file; so does "minisign -Vm SHA256SUMS".
+//
+// keygen writes a new signing key to PREFIX.key (mode 0600) and its
+// public key to PREFIX.pub, refusing to replace either.
+//
 // The release workflow (.github/workflows/release.yml) runs it with
 // -reproduce on every change and on every tag, where it attests the
 // archives' provenance and publishes them. Exit codes: 0 built, 1 the build
@@ -28,6 +39,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"debug/buildinfo"
 	"errors"
 	"flag"
@@ -37,6 +49,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,9 +65,12 @@ func main() {
 	os.Exit(code)
 }
 
-const usage = `usage: authz-release -version vX.Y.Z [-out DIR] [-targets LIST] [-reproduce]
+const usage = `usage: authz-release -version vX.Y.Z [-out DIR] [-targets LIST] [-reproduce] [-sign-key FILE]
+       authz-release keygen -out PREFIX
 
-Builds the release archives, their SPDX bills of materials and SHA256SUMS.
+Builds the release archives, their SPDX bills of materials and SHA256SUMS,
+and with -sign-key signs SHA256SUMS (SHA256SUMS.minisig). keygen makes a
+signing key: PREFIX.key, the secret, and PREFIX.pub.
 
 `
 
@@ -73,6 +89,9 @@ type config struct {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "keygen" {
+		return keygen(args[1:], rand.Reader, stdout, stderr)
+	}
 	fs := flag.NewFlagSet("authz-release", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	version := fs.String("version", "", "the release version, v<major>.<minor>.<patch>[-<prerelease>] (required)")
@@ -85,6 +104,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	license := fs.String("license", "MIT", "the SPDX license expression of the main module")
 	ns := fs.String("namespace", "https://github.com/laiwf94/authz/releases/spdx", "URI prefix of each bill of materials' namespace")
 	reproduce := fs.Bool("reproduce", false, "build again from a worktree of HEAD with an empty cache and compare byte for byte")
+	signKey := fs.String("sign-key", "", "sign SHA256SUMS with this minisign secret key file, writing SHA256SUMS.minisig")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), usage)
 		fs.PrintDefaults()
@@ -126,6 +146,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintln(stderr, "authz-release:", err)
 		return 2
 	}
+	// Read the key before building, so a bad key fails at once.
+	var key *release.PrivateKey
+	if *signKey != "" {
+		if key, err = readSigningKey(*signKey); err != nil {
+			fmt.Fprintln(stderr, "authz-release:", err)
+			return 2
+		}
+	}
 	if err := emptyDir(*out); err != nil {
 		fmt.Fprintln(stderr, "authz-release:", err)
 		return 2
@@ -150,6 +178,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			return 1
 		}
 	}
+	// Signed after the comparison: the second build is not signed, and
+	// SHA256SUMS cannot list its own signature.
+	if key != nil {
+		if err := signChecksums(cfg, key, *out); err != nil {
+			fmt.Fprintln(stderr, "authz-release:", err)
+			return 1
+		}
+	}
 	for _, t := range cfg.targets {
 		base := release.Base(cfg.name, cfg.version, t)
 		fmt.Fprintf(stdout, "%s  %s.tar.gz\n", sums[base+".tar.gz"], base)
@@ -158,8 +194,114 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if *reproduce {
 		msg += "; a second build from a separate worktree with an empty cache is identical byte for byte"
 	}
+	if key != nil {
+		msg += fmt.Sprintf("; %s signed by key %s", release.ChecksumsFile, key.ID)
+	}
 	fmt.Fprintln(stderr, "authz-release:", msg)
 	return 0
+}
+
+// readSigningKey reads a minisign secret key file that only its owner can
+// read.
+func readSigningKey(name string) (*release.PrivateKey, error) {
+	info, err := os.Stat(name)
+	if err != nil {
+		return nil, fmt.Errorf("signing key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("signing key %s is not a regular file", name)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("signing key %s has mode %04o; it must not be readable by group or others (chmod 600)", name, info.Mode().Perm())
+	}
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("signing key: %w", err)
+	}
+	k, err := release.ParsePrivateKey(b)
+	if err != nil {
+		return nil, fmt.Errorf("signing key %s: %w", name, err)
+	}
+	return k, nil
+}
+
+// signChecksums writes the signature of out/SHA256SUMS and checks it with
+// the key's public half before leaving it.
+func signChecksums(cfg config, key *release.PrivateKey, out string) error {
+	sums, err := os.ReadFile(filepath.Join(out, release.ChecksumsFile))
+	if err != nil {
+		return err
+	}
+	sig, err := release.SignChecksums(key, sums, cfg.name, cfg.version, cfg.epoch)
+	if err != nil {
+		return err
+	}
+	if _, _, err := release.Verify([]release.PublicKey{key.Public()}, sums, sig); err != nil {
+		return fmt.Errorf("the new signature does not verify: %w", err)
+	}
+	return os.WriteFile(filepath.Join(out, release.SignatureFile), sig, 0o644)
+}
+
+// keygen makes a signing key: PREFIX.key, unencrypted and mode 0600, and
+// PREFIX.pub. Neither may exist already.
+func keygen(args []string, random io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("authz-release keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	prefix := fs.String("out", "", "write PREFIX.key and PREFIX.pub (required)")
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), "usage: authz-release keygen -out PREFIX\n\nMakes a release signing key: PREFIX.key (the secret, mode 0600) and PREFIX.pub.\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 || *prefix == "" {
+		fs.Usage()
+		return 2
+	}
+	k, err := release.GenerateKey(random)
+	if err != nil {
+		fmt.Fprintln(stderr, "authz-release:", err)
+		return 1
+	}
+	secret, public := *prefix+".key", *prefix+".pub"
+	if _, err := os.Lstat(public); err == nil {
+		fmt.Fprintf(stderr, "authz-release: %s exists; keygen does not replace keys\n", public)
+		return 2
+	}
+	if err := writeNew(secret, k.Marshal(), 0o600); err != nil {
+		fmt.Fprintln(stderr, "authz-release:", err)
+		return 2
+	}
+	if err := writeNew(public, k.Public().Marshal(), 0o644); err != nil {
+		os.Remove(secret)
+		fmt.Fprintln(stderr, "authz-release:", err)
+		return 2
+	}
+	fmt.Fprintf(stdout, "key %s\nsecret key: %s (keep it secret; it is not encrypted)\npublic key: %s\n", k.ID, secret, public)
+	return 0
+}
+
+// writeNew creates name with mode perm and writes b, failing if it exists.
+func writeNew(name string, b []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(name)
+		return err
+	}
+	return f.Close()
 }
 
 func targetList(ts []release.Target) string {

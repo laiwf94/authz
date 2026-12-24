@@ -195,17 +195,72 @@ release holds, for Linux, macOS and Windows on amd64 and arm64:
 - `authz_<version>_<os>_<arch>.spdx.json`: an SPDX 2.3 bill of materials
   for that binary: its SHA-256 and build settings, the Go toolchain and
   every module linked into it, with package URLs and go.sum hashes;
-- `SHA256SUMS`: the digest of every other file.
+- `SHA256SUMS`: the digest of every other file;
+- `SHA256SUMS.minisig`: an Ed25519 signature of `SHA256SUMS` by the
+  release key, in minisign's format (over the file's BLAKE2b-512 digest),
+  with a trusted comment the signature also covers:
+  `timestamp:<commit time>	file:SHA256SUMS	hashed	release:authz <version>`.
 
-Check a download and its provenance (the attestation names the workflow
-run and the commit that built it):
+An authz you already trust checks a download with the release keys built
+into it: the signature and the release it names, that every file
+`SHA256SUMS` lists belongs to that release, each file's digest, and that
+the binary in each archive is the one its bill of materials describes.
+Give `-version`, or a correctly signed older release passes too (reported
+by its version). Name files to check only those; `-key` takes a public key
+file or its base64 line instead of the built-in keys.
 
 ```console
+$ authz verify-release -version v1.2.3
+OK authz_v1.2.3_darwin_amd64.spdx.json
+OK authz_v1.2.3_darwin_amd64.tar.gz
+...
+OK authz v1.2.3, built from a commit of 2026-12-20T10:31:05Z, signed by key 8F7B72EFE5DCB669; 12 of 12 files verified, 6 binaries match their bills of materials
+$ authz verify-release -version v1.2.3 authz_v1.2.3_linux_amd64.tar.gz
+```
+
+It prints `FAIL <file>: <reason>` for each file that does not match and
+exits 1; a bad signature, an untrusted key or another version fails the
+whole release before any file is read.
+
+A machine without authz checks the same signature with minisign, and the
+files with `sha256sum`, then the provenance (the attestation names the
+workflow run and the commit that built it):
+
+```console
+$ minisign -Vm SHA256SUMS -P <release public key>
+Signature and comment signature verified
+Trusted comment: timestamp:1797762665	file:SHA256SUMS	hashed	release:authz v1.2.3
 $ sha256sum -c SHA256SUMS --ignore-missing
 authz_v1.2.3_linux_amd64.tar.gz: OK
 $ gh attestation verify authz_v1.2.3_linux_amd64.tar.gz --repo laiwf94/authz
 $ gh attestation verify oci://ghcr.io/laiwf94/authz:v1.2.3 --repo laiwf94/authz
 ```
+
+The release public keys are the `*.pub` files in
+`internal/platform/release/keys`, built into every authz. Releases are
+signed only once a key is there: a tag fails in CI unless the repository
+secret `AUTHZ_RELEASE_SIGNING_KEY` is set, and the released binary then
+checks its own release with its built-in keys, so a tag whose key is not
+built in is not published. To set up or rotate the key:
+
+```console
+$ go run ./cmd/authz-release keygen -out release-2027
+key 8F7B72EFE5DCB669
+secret key: release-2027.key (keep it secret; it is not encrypted)
+public key: release-2027.pub
+$ cp release-2027.pub internal/platform/release/keys/   # commit this
+$ # store the whole of release-2027.key as AUTHZ_RELEASE_SIGNING_KEY, then delete the file
+```
+
+A rotation adds the new public key while the old one stays, releases once
+so that the next authz trusts both, then switches the secret; the old key
+file is removed once no supported release is signed with it. A signature
+names its key by id, so `authz verify-release` picks the right key among
+several. `authz-release -sign-key FILE` refuses a key file readable by
+group or others and checks the new signature before writing it; Ed25519
+is deterministic, so the same key and commit give the same signature.
+Every other change in CI is signed with a key made for that run and
+checked the same way.
 
 The image runs the archived linux binary unchanged
 (`deploy/release.Dockerfile`), so its `/authz` has the digest the SBOM of
