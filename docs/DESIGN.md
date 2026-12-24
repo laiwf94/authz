@@ -4110,7 +4110,11 @@ links with the cookie key ring, and serves it as `server.Tenancy.Orgs`:
   `already_accepted`.
 - **Accept page.** `GET /invitation?token=` at the organization's address
   opens the token (`Store.Open`), and a request at another scope's
-  address is redirected to the organization's. A user not signed in
+  address is redirected to the organization's. The scope comes from the
+  token alone (`Store.LinkScope`) before anything is read, so a page
+  served in another scope reads none of the organization's rows and
+  says nothing of the invitation's state; an acceptance posted there is
+  refused `invalid_token` unread, without the invitation's ID. A user not signed in
   there, or signed in with an account whose email is not the
   invitation's, gets the tenant's providers; `&provider=P` starts a
   login at P whose sealed state returns to the page (the login names no
@@ -4177,6 +4181,42 @@ takes and removes roles and members through the admin API between
 forward-auth calls; `TestOrgRulesExplain` explains in the organization's
 scope, the tenant's and none; `TestOrgMembershipLookup` covers the
 lookup outside organizations and a store that cannot be read.
+
+### Tenant isolation, tested from the rows
+
+`internal/platform/tenant/tenanttest` checks isolation from the store
+itself: `Snapshot` reads every row of a `tenant.Store`'s MVCC at the
+head and files it under the scope its key names (a row of a scoped
+space whose key names no well-formed scope is an error), `Changed` lists
+the owners whose rows differ between two snapshots apart from the scopes
+a call may write (the unscoped registry is never allowed), and `Markers`
+files strings such as session, invitation and object IDs under the scope
+that made them, so that `Leaks` finds another scope's in an answer.
+
+`FuzzTenantIsolation` (internal/authn/server) drives the gateway with
+tenancy over one registry: sessions at the default tenant, acme, globex
+and acme/eng, organizations acme/eng and globex/ops, plus a missing
+tenant and organization. Each input is a sequence of calls, three bytes
+each: forward-auth at a site with any scope's session cookie under the
+site's cookie name, the admin session API (list, revoke one, revoke a
+subject) and `/admin/explain` with any scope's session, the tenant
+objects API (put, list, read the configuration, delete any tenant's app
+or a provider of that name), the organization members and invitations
+API (put, list, remove, invite, read, revoke) and the invitation page
+with any organization's link at any site. Around every call the rows are
+snapshotted: no other scope's may change, and the answer (body and
+`Location`) may carry no marker of another scope that the call did not
+name itself. A model of each scope on its own gives every answer: another
+scope's session is 401 at forward-auth and 404 to the admin API and
+explain, another tenant's object or organization's member or invitation
+is 404, a listing holds exactly the scope's own, and another scope's
+link is redirected. One gateway serves every input of a fuzz worker, so
+later inputs work on what earlier ones made; sites left without a live
+session get a fresh sign-in first. `TestTenantIsolation` runs 40 inputs
+of 48 calls from a fixed seed on every test run, and the target runs in
+the CI fuzz shards. It found that the invitation page and the accept
+form read another organization's invitation before checking the scope
+(a withdrawn link said so at any address), fixed with `Store.LinkScope`.
 
 ## Event stream (internal/platform/events)
 

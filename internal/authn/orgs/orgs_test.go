@@ -413,6 +413,15 @@ func TestInviteExpiry(t *testing.T) {
 	if err != nil || r.State(e.clk.Now()) != orgs.StateRevoked {
 		t.Fatalf("%+v, %v", r, err)
 	}
+	// LinkScope names the organization from the token alone, whatever
+	// the invitation's state, so another scope's page can send the link
+	// on without reading it (#91).
+	if sc, err := e.os.LinkScope(tok); err != nil || sc != sales {
+		t.Fatalf("LinkScope of an expired, revoked link = %v, %v", sc, err)
+	}
+	if _, err := e.os.LinkScope("garbage"); !errors.Is(err, orgs.ErrInvalidToken) {
+		t.Fatalf("LinkScope of a forged link: %v", err)
+	}
 }
 
 func TestRevoke(t *testing.T) {

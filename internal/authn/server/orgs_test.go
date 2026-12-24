@@ -255,6 +255,23 @@ func TestOrgInvitationRefusals(t *testing.T) {
 	if resp, body := b.get(revokedLink); resp.StatusCode != http.StatusGone || !strings.Contains(body, "withdrawn") {
 		t.Fatalf("revoked: %d %s", resp.StatusCode, body)
 	}
+	// At another scope's address the link is sent to its organization's
+	// before its invitation is read, so nothing there says it was
+	// withdrawn, and an acceptance posted there is refused unread (#91).
+	revokedTok, _ := url.Parse(revokedLink)
+	for _, base := range []string{h.public, h.public + "/t/acme", h.public + "/t/globex"} {
+		resp, body := b.get(base + "/invitation?" + revokedTok.RawQuery)
+		if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != revokedLink || strings.Contains(body, "withdrawn") {
+			t.Fatalf("revoked link at %s: %d %q %s", base, resp.StatusCode, resp.Header.Get("Location"), body)
+		}
+		resp, body = b.post(base+"/invitation/accept", url.Values{"token": {revokedTok.Query().Get("token")}, "csrf": {"x"}})
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "not valid here") {
+			t.Fatalf("revoked link accepted at %s: %d %s", base, resp.StatusCode, body)
+		}
+	}
+	if h.auditLines("org_request_rejected", `"reason":"invalid_token"`, `"invitation":"`+revoked+`"`) != 0 {
+		t.Fatalf("another scope's refusal names the invitation:\n%s", h.logs.String())
+	}
 	// A provider the tenant does not have.
 	_, link := h.invite(`{"ttl_seconds":3600}`)
 	if resp, _ := b.get(link + "&provider=okta"); resp.StatusCode != http.StatusBadRequest {

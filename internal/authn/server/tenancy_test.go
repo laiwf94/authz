@@ -69,7 +69,7 @@ var tenantSites = []string{"/t/acme", "/t/globex", "/t/acme/o/eng"}
 
 const tenantClient = "wicket-tenants"
 
-func newTenantHarness(t *testing.T, o harnessOpts) *tenantHarness {
+func newTenantHarness(t testing.TB, o harnessOpts) *tenantHarness {
 	t.Helper()
 	pub, admin := httptest.NewUnstartedServer(nil), httptest.NewUnstartedServer(nil)
 	host := pub.Listener.Addr().String()
@@ -207,7 +207,13 @@ func (th *tenantHarness) openedStore(sc tenant.Scope) *session.Store {
 // loginOIDCAt is loginOIDC at the site whose public URL is base.
 func (b *browser) loginOIDCAt(base, user, pass, rd string) string {
 	b.h.t.Helper()
-	q := url.Values{"app": {"whoami"}, "provider": {"corp"}}
+	return b.loginOIDCApp(base, "whoami", user, pass, rd)
+}
+
+// loginOIDCApp is loginOIDCAt for app.
+func (b *browser) loginOIDCApp(base, app, user, pass, rd string) string {
+	b.h.t.Helper()
+	q := url.Values{"app": {app}, "provider": {"corp"}}
 	if rd != "" {
 		q.Set("rd", rd)
 	}

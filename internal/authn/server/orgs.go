@@ -402,7 +402,11 @@ func (s *Server) openInvitation(w http.ResponseWriter, r *http.Request, here *si
 		s.errorPage(w, r, http.StatusBadRequest, "Invitation not valid", "This invitation link is incomplete. Open the link you were sent again.", "")
 		return nil, false
 	}
-	sc, inv, err := st.Open(tok)
+	// The link is sent to its organization's address, or refused, before
+	// its invitation is read: a page served in another scope reads none
+	// of that organization's rows, so says nothing of the invitation's
+	// state (#91).
+	sc, err := st.LinkScope(tok)
 	if err != nil {
 		s.invitationRefusedPage(w, r, err)
 		return nil, false
@@ -419,6 +423,11 @@ func (s *Server) openInvitation(w http.ResponseWriter, r *http.Request, here *si
 		}
 		s.errorPage(w, r, http.StatusBadRequest, "Invitation not valid here",
 			"This invitation is for an organization that is not served at this address.", "")
+		return nil, false
+	}
+	sc, inv, err := st.Open(tok)
+	if err != nil {
+		s.invitationRefusedPage(w, r, err)
 		return nil, false
 	}
 	org, err := st.Organization(sc)
@@ -574,6 +583,13 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		st = t.Orgs
 		var inv orgs.Invitation
 		var err error
+		// Another scope's link is refused before its invitation is read,
+		// as on the invitation page.
+		if sc, err = st.LinkScope(tok); err == nil && sc != here.scope {
+			reject(nil, "", "invalid_token", nil)
+			s.errorPage(w, r, http.StatusBadRequest, "Invitation not valid", "This invitation link is not valid here. Open the link you were sent again.", "")
+			return
+		}
 		if sc, inv, err = st.Open(tok); err != nil {
 			reason, status, heading, msg := invitationRefusal(err)
 			reject(nil, "", reason, err)

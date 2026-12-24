@@ -608,6 +608,16 @@ func (s *Store) Revoke(sc tenant.Scope, id string) (Invitation, error) {
 	return out, nil
 }
 
+// LinkScope returns the organization a link's token names, from the
+// token alone: no row is read and the expiry is not checked, so a page
+// served in another scope can send the link to its organization's
+// address, or refuse it, knowing nothing of the invitation's state. A
+// token that does not open is ErrInvalidToken.
+func (s *Store) LinkScope(tok string) (tenant.Scope, error) {
+	_, sc, err := s.unseal(tok)
+	return sc, err
+}
+
 // Open returns the organization and the pending invitation a link's token
 // names, for a page that asks the user to accept it. A token that does
 // not open, or whose invitation is gone or holds another secret, is an
@@ -730,6 +740,18 @@ func (s *Store) Prune(sc tenant.Scope, before time.Time) (int, error) {
 
 // parse opens a link's token and checks what it names, and its expiry.
 func (s *Store) parse(tok string) (token, tenant.Scope, error) {
+	t, sc, err := s.unseal(tok)
+	if err != nil {
+		return token{}, tenant.Scope{}, err
+	}
+	if !s.clk.Now().Before(time.Unix(t.Expires, 0)) {
+		return token{}, tenant.Scope{}, fmt.Errorf("%w: invitation %s of %s", ErrExpired, t.ID, sc)
+	}
+	return t, sc, nil
+}
+
+// unseal opens a link's token and checks its form, reading nothing.
+func (s *Store) unseal(tok string) (token, tenant.Scope, error) {
 	var t token
 	b, err := s.keys.Open(purposeInvite, tok)
 	if err != nil {
@@ -741,9 +763,6 @@ func (s *Store) parse(tok string) (token, tenant.Scope, error) {
 	sc := tenant.InOrg(t.Tenant, t.Org)
 	if orgScope(sc) != nil {
 		return token{}, tenant.Scope{}, ErrInvalidToken
-	}
-	if !s.clk.Now().Before(time.Unix(t.Expires, 0)) {
-		return token{}, tenant.Scope{}, fmt.Errorf("%w: invitation %s of %s", ErrExpired, t.ID, sc)
 	}
 	return t, sc, nil
 }
