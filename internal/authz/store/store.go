@@ -43,6 +43,9 @@ var (
 	ErrNoSchema         = errors.New("no schema has been written")
 	ErrUnavailable      = errors.New("store unavailable")
 	ErrTooManyCandidate = errors.New("too many objects to scan")
+	// ErrReadOnly is a write to a follower's store (Options.Follower),
+	// which only a replication stream changes.
+	ErrReadOnly = errors.New("the store is a read-only follower")
 )
 
 // Op is a write operation.
@@ -250,6 +253,9 @@ type Store struct {
 	idemDrop  map[string]struct{}
 	// The online checkpoints of the log (checkpoint.go).
 	cp checkpointer
+	// follower says the store is a follower's (Options.Follower): it
+	// refuses writes and Sync takes in what others committed to kv.
+	follower bool
 }
 
 // Options configures a Store.
@@ -283,6 +289,13 @@ type Options struct {
 	// log's writes and fsyncs, as diskstore.Options.LogFile is for a disk
 	// store.
 	LogFile func(path string, flag int) (wal.File, error)
+	// Follower opens Storage as a follower's: the MVCC is written by a
+	// replication stream from a leader (internal/platform/replication),
+	// never by this store, so Write, WriteOnce, WriteSchema and
+	// DeleteByFilter fail with ErrReadOnly, and Sync takes in the
+	// leader's commits the stream applied since the last Sync. It needs
+	// Storage. See follower.go.
+	Follower bool
 }
 
 // testStorage, when set by a test, gives every Open without Storage one,
@@ -304,6 +317,10 @@ func Open(opts Options) (*Store, error) {
 	if s.retention == 0 {
 		s.retention = DefaultRetention
 	}
+	if opts.Follower && opts.Storage == nil {
+		return nil, invalid("a follower's store needs Storage")
+	}
+	s.follower = opts.Follower
 	if opts.Storage == nil && testStorage != nil {
 		m, err := testStorage(opts.Dir)
 		if err != nil {
@@ -470,6 +487,9 @@ func (s *Store) Schema() (*schema.Schema, string) {
 // WriteSchema replaces the schema. It fails if any stored relationship would
 // break the new schema, so data and schema never disagree.
 func (s *Store) WriteSchema(src string) (Revision, error) {
+	if s.follower {
+		return 0, ErrReadOnly
+	}
 	sc, err := schema.Parse(src)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -643,6 +663,9 @@ func (s *Store) Write(updates []Update, preconds []Precondition) (Revision, erro
 // ErrIdempotencyMismatch. A keyed write always commits a revision. An
 // empty key is a plain Write.
 func (s *Store) WriteOnce(key string, updates []Update, preconds []Precondition) (rev Revision, replayed bool, err error) {
+	if s.follower {
+		return 0, false, ErrReadOnly
+	}
 	if key != "" {
 		if err := ValidIdempotencyKey(key); err != nil {
 			return 0, false, err
@@ -904,6 +927,9 @@ type DeleteResult struct {
 // recovery and watch see the same changes the caller was told about, and a
 // crash keeps all of them or none.
 func (s *Store) DeleteByFilter(req DeleteRequest) (DeleteResult, error) {
+	if s.follower {
+		return DeleteResult{}, ErrReadOnly
+	}
 	if err := req.Filter.Validate(); err != nil {
 		return DeleteResult{}, fmt.Errorf("filter: %w", err)
 	}

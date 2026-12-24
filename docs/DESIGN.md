@@ -1184,6 +1184,48 @@ order across frames, a wrong count), and run memory and disk followers
 from behind the window through four writers and a leader compacting to a
 150-revision window, twice, to the leader's state at its head.
 
+**Followers of authz serve.** A leader is `authz serve` with storage
+`disk` and `replication_keys`: `/v1/replication` serves its disk store
+with `replication.Server`, in front of the API, and the server is closed
+on SIGTERM before the listener drains, so open streams do not hold the
+drain. A follower (`follow`) runs a `replication.Follower` into a memory
+store and opens the authz store over `Follower.View()`, an MVCC that reads
+whichever store the follower has at the moment and refuses commits with
+`replication.ErrReadOnly`. The authz store opens with `Options.Follower`:
+`Write`, `WriteOnce`, `WriteSchema` and `DeleteByFilter` fail with
+`store.ErrReadOnly`. Its cached view of the scope (the head, the commit
+time of every revision in the window and the schema) moves only when
+`Sync` is called. The follower calls it after every change frame and after
+every checkpoint.
+
+`Sync` reads the scope's time, base and schema rows at the MVCC's head. If
+the history it holds is still there and the base is the one it took, it
+walks the revisions since its last commit and records each one's commit
+time. Otherwise it reloads as `Open` does. The base differs when the
+follower opened before the leader's store had committed anything (each
+then took its own head as a provisional base) and another writer committed
+in between. The history is gone when a checkpoint replaced the store. The
+follower compacts its own copy to its retention window, since compaction
+is not replicated. Revisions, and so the leader's consistency tokens, name
+the same states on the follower.
+
+The follower waits for the first heartbeat. It opens the store once its
+copy reaches the head that heartbeat gave, and only then listens. The API,
+given `Config.Leader`, answers writes `307` to the same path on the leader
+with code `follower`, after the key check, and `/readyz` adds `role` and
+`leader` to the revision. If the stream stops with an error retrying
+cannot fix (a refused key, a follower ahead of its leader, an apply
+error), serve shuts down and returns it. A follower's copy is in memory
+for now. Followers on disk, and follower mode for the gateway and mcp
+state, are tasks of their own. `store.TestFollowerTracksLeader` and
+`TestFollowerBaseAndCheckpoint` compare a follower with its leader at
+every revision across writes, an expiring relationship, schema changes,
+deletes, a base that changes, the follower's own compaction and a
+checkpoint swap. `serve.TestFollower` runs a leader on disk and a follower
+over HTTP. The follower starts behind the window, restores a checkpoint,
+streams later writes, answers with the leader's tokens and redirects every
+write. The leader stops promptly with the stream open.
+
 ## One binary (authz serve)
 
 grantd's packages moved to `internal/authz/{api,check,schema,store,token}`

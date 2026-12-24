@@ -97,6 +97,18 @@ type Settings struct {
 	DrainDelay pcfg.Duration `json:"drain_delay"`
 	// DrainTimeout is GRANTD_DRAIN_TIMEOUT.
 	DrainTimeout pcfg.Duration `json:"drain_timeout"`
+	// Follow is GRANTD_FOLLOW: the base URL of a leader, another authz
+	// serve with storage "disk" and replication_keys. Set, this server is
+	// its follower: it streams the leader's store into memory, serves
+	// reads from the copy and redirects writes to the leader. It needs
+	// replication_keys and the leader's token_key, and takes no data_dir,
+	// keys_file or events.
+	Follow string `json:"follow"`
+	// ReplicationKeys is GRANTD_REPLICATION_KEYS: comma-separated bearer
+	// keys, each at least 16 characters. On a leader (storage "disk") the
+	// keys followers may present to stream its store from /v1/replication;
+	// on a follower the first is the one it presents.
+	ReplicationKeys pcfg.Secret `json:"replication_keys"`
 }
 
 // OtherSections are the sections of the platform file that belong to the
@@ -215,6 +227,10 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("max_pending_writes"), "must be a positive number of writes, or -1 for no limit")
 	}
 	checkHTTP(s, c)
+	for _, p := range replicationProblems(strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value()), s.Storage, s.DataDir,
+		s.TokenKey.IsSet(), s.KeysFile, len(s.Events.Subscriptions) > 0) {
+		c.Errorf(c.Field(p.field), "%s", p.msg)
+	}
 }
 
 // checkHTTP applies the rules httpserver.FromEnv and httpserver.Listen
@@ -273,6 +289,7 @@ func settingsConfig(s *Settings) (config, error) {
 		return c, fmt.Errorf("$.serve.log_level: %v", err)
 	}
 	c.http = httpserver.Options{TLS: s.tlsFiles(), DrainDelay: time.Duration(s.DrainDelay), DrainTimeout: time.Duration(s.DrainTimeout)}
+	c.follow, c.replKeys = strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value())
 	if s.KeyRate > 0 {
 		c.keyLimit = ratelimit.Limit{Rate: s.KeyRate, Burst: int(min(math.Ceil(s.KeyRate), math.MaxInt32))}
 		if s.KeyBurst > 0 {

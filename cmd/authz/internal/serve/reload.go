@@ -56,7 +56,7 @@ func grantdVars(getenv func(string) string) []string {
 	for _, k := range append([]string{"GRANTD_ADDR", "GRANTD_DATA_DIR", "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_CACHE_SIZE",
 		"GRANTD_RETENTION", "GRANTD_LOG_LEVEL", "GRANTD_AUDIT_LOG", "GRANTD_AUDIT_CHECKS",
 		"GRANTD_AUDIT_ROTATE_BYTES", "GRANTD_AUDIT_ROTATE_AGE", "GRANTD_KEY_RATE", "GRANTD_KEY_BURST",
-		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP", "GRANTD_STORAGE", "GRANTD_MAX_PENDING_WRITES"}, part.ShipEnvNames("GRANTD_")...) {
+		"GRANTD_KEYS_FILE", "GRANTD_TOKEN_ROTATE_EVERY", "GRANTD_TOKEN_OVERLAP", "GRANTD_STORAGE", "GRANTD_MAX_PENDING_WRITES", "GRANTD_FOLLOW", "GRANTD_REPLICATION_KEYS"}, part.ShipEnvNames("GRANTD_")...) {
 		if getenv(k) != "" && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
@@ -183,6 +183,12 @@ func restartOnly(a, b config) []string {
 	}
 	if a.maxPending != b.maxPending {
 		out = append(out, "max_pending_writes")
+	}
+	if a.follow != b.follow {
+		out = append(out, "follow")
+	}
+	if !slices.Equal(a.replKeys, b.replKeys) {
+		out = append(out, "replication_keys")
 	}
 	if !reflect.DeepEqual(a.http.TLS, b.http.TLS) {
 		out = append(out, "tls")

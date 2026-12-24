@@ -295,7 +295,11 @@ func (s *Store) openKV(ts *tenant.Store, scope tenant.Scope) error {
 // returns that is already the store's (corrupt) comes back as it is; any
 // other is mapped, a malformed row key to corrupt.
 func (s *Store) kvView(rev Revision, fn func(*tenant.Tx) error) error {
-	err := s.ts.ViewAt(s.scope, storage.Revision(rev)+s.base, fn)
+	return kvViewErr(s.ts.ViewAt(s.scope, storage.Revision(rev)+s.base, fn))
+}
+
+// kvViewErr maps the error of a view as kvView does.
+func kvViewErr(err error) error {
 	switch {
 	case err == nil:
 		return nil

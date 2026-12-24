@@ -94,6 +94,13 @@ type Config struct {
 	// now, before it reaches the store. 0 means DefaultMaxPendingWrites
 	// and a negative value no limit.
 	MaxPendingWrites int
+	// Leader, when set, makes the server a follower's: its store is a
+	// read-only copy of the leader's (store.Options.Follower), so every
+	// write (PUT /v1/schema, relationship writes and filter deletes) is
+	// answered 307 with Location set to the same path on Leader, the
+	// leader's base URL, and code "follower", for the client to send it
+	// there. /readyz and /healthz say role "follower" and name the leader.
+	Leader string
 }
 
 // Server is the HTTP API.
@@ -111,6 +118,7 @@ type Server struct {
 	m       *metrics.Registry
 	quantum time.Duration
 	timeout time.Duration
+	leader  string
 	mux     *http.ServeMux
 
 	snapMu   sync.Mutex
@@ -124,7 +132,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, errors.New("api: store and token issuer are required")
 	}
 	s := &Server{st: cfg.Store, tokens: cfg.Tokens, log: cfg.Logger, m: cfg.Metrics,
-		quantum: cfg.Quantum, timeout: cfg.Timeout, audit: cfg.Audit, limit: cfg.KeyLimit}
+		quantum: cfg.Quantum, timeout: cfg.Timeout, audit: cfg.Audit, limit: cfg.KeyLimit, leader: strings.TrimSuffix(cfg.Leader, "/")}
 	if cfg.AuditChecks {
 		if cfg.Audit == nil {
 			return nil, errors.New("api: AuditChecks needs an audit log")
@@ -169,10 +177,10 @@ func New(cfg Config) (*Server, error) {
 	s.route("GET /readyz", s.healthz, false)
 	s.route("GET /metrics", s.metricsHandler, true)
 	s.route("GET /v1/schema", s.getSchema, true)
-	s.route("PUT /v1/schema", s.putSchema, true)
-	s.route("POST /v1/relationships/write", s.write, true)
+	s.route("PUT /v1/schema", s.leaderOnly(s.putSchema), true)
+	s.route("POST /v1/relationships/write", s.leaderOnly(s.write), true)
 	s.route("POST /v1/relationships/read", s.read, true)
-	s.route("POST /v1/relationships/delete", s.deleteByFilter, true)
+	s.route("POST /v1/relationships/delete", s.leaderOnly(s.deleteByFilter), true)
 	s.route("POST /v1/check", s.check, true)
 	s.route("POST /v1/check/bulk", s.checkBulk, true)
 	s.route("POST /v1/lookup/resources", s.lookup, true)
@@ -455,6 +463,8 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusGatewayTimeout, "deadline_exceeded", "the request took too long")
 	case errors.Is(err, context.Canceled):
 		writeError(w, r, 499, "canceled", "the client went away")
+	case errors.Is(err, store.ErrReadOnly):
+		writeError(w, r, http.StatusServiceUnavailable, "follower", "this server is a read-only follower")
 	case errors.Is(err, store.ErrUnavailable):
 		s.log.ErrorContext(r.Context(), "store unavailable", "request_id", r.Context().Value(requestIDKey), "error", err.Error())
 		writeError(w, r, http.StatusServiceUnavailable, "unavailable", "storage is unavailable; retry later")
@@ -516,13 +526,34 @@ func (s *Server) quantizedHead() store.Revision {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) error {
+	body := map[string]any{"status": "ok", "revision": strconv.FormatUint(uint64(s.st.Head()), 10)}
+	if s.leader != "" {
+		// The revision is the newest one the follower has applied.
+		body["role"], body["leader"] = "follower", s.leader
+	}
 	if s.audit != nil && !s.audit.Healthy() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "audit log unavailable",
-			"revision": strconv.FormatUint(uint64(s.st.Head()), 10)})
+		body["status"] = "audit log unavailable"
+		writeJSON(w, http.StatusServiceUnavailable, body)
 		return nil
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "revision": strconv.FormatUint(uint64(s.st.Head()), 10)})
+	writeJSON(w, http.StatusOK, body)
 	return nil
+}
+
+// leaderOnly is h on a leader. On a follower it redirects the write to
+// the same path on the leader with 307, so the client sends the same
+// method and body there.
+func (s *Server) leaderOnly(h handler) handler {
+	if s.leader == "" {
+		return h
+	}
+	return func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Location", s.leader+r.URL.RequestURI())
+		s.m.Counter("grantd_follower_redirects_total", "", "Writes a follower redirected to its leader.").Inc()
+		writeError(w, r, http.StatusTemporaryRedirect, "follower",
+			"this server is a read-only follower; send writes to the leader at "+s.leader)
+		return nil
+	}
 }
 
 func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) error {

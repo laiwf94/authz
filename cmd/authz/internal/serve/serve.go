@@ -64,6 +64,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -81,6 +82,8 @@ import (
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/ratelimit"
+	"github.com/laiwf94/authz/internal/platform/replication"
+	"github.com/laiwf94/authz/internal/platform/storage"
 )
 
 // Summary is the one-line description shown in "authz help".
@@ -251,6 +254,8 @@ type config struct {
 	keyLimit    ratelimit.Limit
 	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
 	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
+	follow      string             // GRANTD_FOLLOW: the leader's base URL; set on a follower
+	replKeys    []string           // GRANTD_REPLICATION_KEYS
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -367,6 +372,11 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if c.http, err = httpserver.FromEnv(getenv, "GRANTD_"); err != nil {
 		return c, err
 	}
+	c.follow = strings.TrimSpace(getenv("GRANTD_FOLLOW"))
+	c.replKeys = splitList(getenv("GRANTD_REPLICATION_KEYS"))
+	for _, p := range replicationProblems(c.follow, c.replKeys, c.storage, c.dataDir, c.tokenKey != nil, c.keysFile, false) {
+		return c, fmt.Errorf("%s: %s", envNames[p.field], p.msg)
+	}
 	return c, nil
 }
 
@@ -468,43 +478,44 @@ func checkLayout(dir, storage string) error {
 	return nil
 }
 
-// openStore opens the store cfg describes. With StorageDisk the disk
-// store fsyncs every commit before it returns, as the write-ahead log
+// openStore opens the store cfg describes, and with StorageDisk returns
+// the disk store under it, which a leader replicates. With StorageDisk the
+// disk store fsyncs every commit before it returns, as the write-ahead log
 // does. The function returned closes both.
-func openStore(cfg config, log *slog.Logger) (*store.Store, func(), error) {
+func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, func(), error) {
 	if cfg.dataDir != "" {
 		if err := checkLayout(cfg.dataDir, cfg.storage); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if cfg.storage != StorageDisk {
 		st, err := store.Open(store.Options{Dir: cfg.dataDir, Retention: cfg.retention})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return st, func() { st.Close() }, nil
+		return st, nil, func() { st.Close() }, nil
 	}
 	start := time.Now()
 	ds, err := diskstore.Open(cfg.dataDir, diskstore.Options{})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// The relationships are the default tenant's; a disk store written
 	// before tenancy has them moved there the first time it opens.
 	ts, err := store.NewTenants(ds)
 	if err != nil {
 		ds.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	st, err := store.Open(store.Options{Storage: ts, Retention: cfg.retention})
 	if err != nil {
 		ds.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	stats := ds.Stats()
 	log.Info("store on disk", "data_dir", cfg.dataDir, "revision", uint64(st.Head()), "segments", stats.Segments,
 		"segment_bytes", stats.SegmentBytes, "log_files", stats.LogFiles, "open_seconds", time.Since(start).Seconds())
-	return st, func() {
+	return st, ds, func() {
 		st.Close()
 		if err := ds.Close(); err != nil {
 			log.Error("closing the disk store failed", "data_dir", cfg.dataDir, "error", err.Error())
@@ -589,11 +600,25 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			return err
 		}
 	}
-	st, closeStore, err := openStore(cfg, log)
-	if err != nil {
-		return fmt.Errorf("opening store: %w", err)
+	var (
+		st       *store.Store
+		disk     storage.MVCC
+		stopped  <-chan struct{} // a follower's stream stopping
+		followed *follower
+	)
+	if cfg.follow != "" {
+		if followed, err = startFollower(ctx, cfg, log); err != nil {
+			return err
+		}
+		defer followed.close()
+		st, stopped = followed.st, followed.done
+	} else {
+		var closeStore func()
+		if st, disk, closeStore, err = openStore(cfg, log); err != nil {
+			return fmt.Errorf("opening store: %w", err)
+		}
+		defer closeStore()
 	}
-	defer closeStore()
 	// A malformed signing key stops the subcommand even without a log of
 	// its own to sign: the key is the platform's.
 	signing, err := part.AuditSigningFromEnv(getenv)
@@ -628,9 +653,20 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
 		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit,
-		MaxPendingWrites: cfg.maxPending})
+		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow)})
 	if err != nil {
 		return err
+	}
+	var handler http.Handler = srv
+	var repl *replication.Server
+	if disk != nil && len(cfg.replKeys) > 0 {
+		if repl, err = newReplicationServer(disk, cfg.replKeys, log); err != nil {
+			return err
+		}
+		// Closed when serve stops, so open streams do not hold the
+		// drain, and again on return.
+		defer repl.Close()
+		handler = withReplication(srv, repl)
 	}
 	// Under "authz run" the gateway and mcp parts ask this engine in
 	// process, with the tokens the API returns.
@@ -644,8 +680,9 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	g, err := h.Binder()(cfg.http, httpserver.Spec{
 		Name:    "api",
 		Addr:    cfg.addr,
-		Handler: srv,
-		// Long enough for the longest watch poll.
+		Handler: handler,
+		// Long enough for the longest watch poll. Replication streams
+		// set their own deadline for every write.
 		Limits: httpserver.Limits{WriteTimeout: api.MaxWatchWait + 15*time.Second},
 		// The API answers /readyz itself (with the log's health) until
 		// SIGTERM; from then on the group answers 503.
@@ -663,7 +700,14 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		log.Info("configuration loaded", "config", path, "sources", len(watcher.Current().Sources()))
 	}
 	addr := g.Addrs()[0]
-	log.Info("listening", "addr", addr, "persistent", cfg.dataDir != "", "revision", uint64(st.Head()))
+	attrs := []any{"addr", addr, "persistent", cfg.dataDir != "", "revision", uint64(st.Head())}
+	switch {
+	case followed != nil:
+		attrs = append(attrs, "role", "follower", "leader", leaderURL(cfg.follow))
+	case repl != nil:
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+	}
+	log.Info("listening", attrs...)
 	if ready != nil {
 		ready(addr)
 	}
@@ -675,8 +719,19 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+	case <-stopped:
+		// The follower can no longer follow (the leader refused its key,
+		// or it holds revisions the leader does not): it stops rather
+		// than serve a copy that no longer moves.
+		log.Error("replication stream stopped; shutting down", "leader", leaderURL(cfg.follow), "error", fmt.Sprint(followed.err))
+		stop()
+		<-done
+		return fmt.Errorf("following %s: %w", leaderURL(cfg.follow), followed.err)
 	}
 	log.Info("shutting down")
+	if repl != nil {
+		repl.Close()
+	}
 	stop()
 	return <-done
 }

@@ -179,6 +179,29 @@ memory and a restart does not replay them: a 100-million-relationship store
 is listed below under "On disk". Each kind refuses a directory the other
 wrote.
 
+A disk-store server can have read-only followers. Give the leader
+`GRANTD_REPLICATION_KEYS` (comma-separated, each at least 16 characters)
+and it serves its committed batches at `/v1/replication`. A follower is
+`authz serve` with `GRANTD_FOLLOW` set to the leader's base URL, one of
+those keys in `GRANTD_REPLICATION_KEYS` and the leader's
+`GRANTD_TOKEN_KEY`. It copies the leader's store into memory, starting
+from a checkpoint if it is behind the leader's retention window, and then
+streams every write. It answers checks, lookups, reads and watch from the
+copy at any revision it has applied, and accepts the leader's consistency
+tokens. Every write is answered `307` with `Location` set to the same path
+on the leader. `/readyz` reports `"role": "follower"`, the leader and the
+revision the follower has applied. The follower starts listening once it
+has caught up with the leader's head. It stops if the leader refuses its
+key. In the configuration file these are `follow` and `replication_keys`
+in `serve`.
+
+```console
+$ GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz GRANTD_TOKEN_KEY=$TK \
+  GRANTD_REPLICATION_KEYS=$RK authz serve                        # leader
+$ GRANTD_ADDR=:8081 GRANTD_FOLLOW=http://leader:8080 GRANTD_TOKEN_KEY=$TK \
+  GRANTD_REPLICATION_KEYS=$RK authz serve                        # follower
+```
+
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
 the address in `AUTHZ_URL` (default `http://localhost:8080`):
 
