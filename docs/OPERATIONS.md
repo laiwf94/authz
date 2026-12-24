@@ -183,3 +183,52 @@ also fetches each provider's metadata.
 
 SIGHUP reloads the gateway's configuration and the MCP policy at once,
 under `authz run` too.
+
+## Releases
+
+A release is the tag's GitHub release and the image
+`ghcr.io/laiwf94/authz:<version>` (linux/amd64 and linux/arm64). The
+release holds, for Linux, macOS and Windows on amd64 and arm64:
+
+- `authz_<version>_<os>_<arch>.tar.gz`: the binary, `LICENSE` and
+  `README.md`;
+- `authz_<version>_<os>_<arch>.spdx.json`: an SPDX 2.3 bill of materials
+  for that binary: its SHA-256 and build settings, the Go toolchain and
+  every module linked into it, with package URLs and go.sum hashes;
+- `SHA256SUMS`: the digest of every other file.
+
+Check a download and its provenance (the attestation names the workflow
+run and the commit that built it):
+
+```console
+$ sha256sum -c SHA256SUMS --ignore-missing
+authz_v1.2.3_linux_amd64.tar.gz: OK
+$ gh attestation verify authz_v1.2.3_linux_amd64.tar.gz --repo laiwf94/authz
+$ gh attestation verify oci://ghcr.io/laiwf94/authz:v1.2.3 --repo laiwf94/authz
+```
+
+The image runs the archived linux binary unchanged
+(`deploy/release.Dockerfile`), so its `/authz` has the digest the SBOM of
+that archive names.
+
+Every build is reproducible. `cmd/authz-release` builds with the module's
+toolchain, `CGO_ENABLED=0`, `-trimpath`, an empty build ID and every
+variable that changes code generation fixed (`GOAMD64=v1`, `GOARM64=v8.0`
+and the like), and dates every archive entry and SBOM by the commit
+(`SOURCE_DATE_EPOCH`). To rebuild a release from its tag and compare it
+with the published files:
+
+```console
+$ git checkout v1.2.3
+$ go run ./cmd/authz-release -version v1.2.3 -out /tmp/dist -reproduce
+$ (cd /tmp/dist && sha256sum -c /path/to/downloaded/SHA256SUMS)
+```
+
+`-reproduce` itself builds every target a second time from a worktree of
+the commit at another path with an empty build cache and fails unless both
+are identical byte for byte. The release workflow
+(`.github/workflows/release.yml`) does this, and builds and checks the
+multi-arch image, on every change; on a tag it also attests and publishes.
+Every action the workflows use is pinned to a commit SHA, which
+`scripts/actions-pinned.go` checks in CI, and govulncheck runs on every
+change and before every release.

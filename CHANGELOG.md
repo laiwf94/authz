@@ -632,6 +632,18 @@ link the roadmap issue they come from.
     and `[::ffff:10.0.0.1]` matches `10.0.0.1`.
   - The attack corpus has 88 cases; the decimal and octal metadata
     addresses are now stopped as invalid hosts, before the allow-list.
+- **Reproducible, attested releases** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  A tag `v*` publishes binaries for Linux, macOS and Windows on amd64 and
+  arm64, an SPDX 2.3 bill of materials for each, `SHA256SUMS`, and a
+  multi-arch image `ghcr.io/laiwf94/authz` that runs the archived binary
+  unchanged. Every file and the image carry SLSA build provenance
+  attestations (`gh attestation verify`), and each archive an SPDX
+  attestation. `go run ./cmd/authz-release -version vX.Y.Z -reproduce`
+  builds them with `-trimpath`, dated by the commit, then again from a
+  separate worktree with an empty build cache, and fails unless the two are
+  identical byte for byte; the release workflow runs this, and builds and
+  checks the image, on every change. Every workflow action is pinned to a
+  commit SHA, checked in CI. See docs/OPERATIONS.md, "Releases".
 - **Event stream for the platform: webhooks, SIEM shipping and the relationship change feed** ([#99](https://github.com/laiwf94/authz/issues/99)).
   Week 9 has one task left: the dead-letter console page, which waits on
   the console shell (#121).

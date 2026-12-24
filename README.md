@@ -897,6 +897,8 @@ cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, ch
 cmd/authz/internal/checkcmd authz check: validate the config file, environment, agents config, tool policy, schema and relationship files
 cmd/authz/internal/runcmd   authz run: serve, gateway and mcp in one process, one listener group and one registry
 cmd/authz/internal/part     what a serving subcommand takes from its process: listeners, registry, log name, the engine
+cmd/authz-release           builds the release archives, SPDX bills of materials and SHA256SUMS, twice, byte for byte
+internal/platform/release   reproducible archives, SPDX 2.3 from Go build information, checksums
 internal/authz/schema       schema language: lexer, parser, validation, canonical printer
 internal/authz/store        multi-version relationship store and write-ahead log
 internal/authz/check        check engine, result cache, lookups

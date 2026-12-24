@@ -51,10 +51,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       # A pull request is measured against its base branch's tip (the
@@ -72,7 +72,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
       - name: Gate
         run: go run ./bench/cmd/authzgate compare -base "$RUNNER_TEMP/base" -head . -o "$RUNNER_TEMP/gate.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: bench-gate
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Needed
         id: needed
         run: |
@@ -96,7 +96,7 @@ jobs:
             echo "recording a baseline (committed one: ${label:-none})"
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         if: steps.needed.outputs.run == 'true'
         with:
           go-version-file: go.mod
@@ -105,7 +105,7 @@ jobs:
         run: |
           go run ./bench/cmd/authzgate baseline -label github-ubuntu-latest -o "$RUNNER_TEMP/thresholds.json"
           cat "$RUNNER_TEMP/thresholds.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.needed.outputs.run == 'true'
         with:
           name: thresholds
@@ -116,7 +116,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Changed
@@ -135,14 +135,14 @@ jobs:
             echo "the gate, its thresholds and the check engine are unchanged"
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         if: steps.changed.outputs.run == 'true'
         with:
           go-version-file: go.mod
       - name: Gate demonstration
         if: steps.changed.outputs.run == 'true'
         run: OUT="$RUNNER_TEMP/demo" ./bench/gate/demo.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.changed.outputs.run == 'true'
         with:
           name: gate-demo
@@ -154,8 +154,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: Disk limits
@@ -175,7 +175,7 @@ jobs:
           go build -o "$RUNNER_TEMP/authz" ./cmd/authz
           go run ./bench/cmd/authzdisk serve -dir "$RUNNER_TEMP/disk/disk-$SIZE" -authz "$RUNNER_TEMP/authz" \
             -o "$RUNNER_TEMP/disk-serve.json" > /dev/null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: bench-disk

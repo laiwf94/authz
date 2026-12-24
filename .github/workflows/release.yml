@@ -1,0 +1,226 @@
+# Releases (#102). On every change it is a dry run of the release: the
+# binaries for every platform built twice and compared byte for byte, their
+# SPDX bills of materials and SHA256SUMS, and the multi-arch image built from
+# those binaries and checked like the root image. On a tag v* the same files
+# are attested (SLSA build provenance for every file in SHA256SUMS, an SPDX
+# attestation for each archive), the image is pushed with its own
+# provenance, and the files are published as the tag's GitHub release.
+#
+# Every action is pinned to a commit (scripts/actions-pinned.go checks it),
+# setup-go's cache is off so nothing from an earlier run reaches a release,
+# and govulncheck must pass before anything is published.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  binaries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # A tag is the version; any other change builds v0.0.0-ci.g<commit>.
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            v="$GITHUB_REF_NAME"
+          else
+            v="v0.0.0-ci.g$(git rev-parse --short=12 HEAD)"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "release version $v"
+      # cmd/authz-release builds every platform with -trimpath, then again
+      # from a worktree of the commit at another path with an empty build
+      # cache, and fails unless both are identical byte for byte.
+      - name: Build twice and compare
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: go run ./cmd/authz-release -version "$VERSION" -out dist -reproduce
+      - name: Check the files
+        working-directory: dist
+        run: |
+          sha256sum --strict -c SHA256SUMS
+          ls -l
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    needs: binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The linux/amd64 image, loaded, checked as ci.yml checks the root
+      # image: its /authz is the archived binary byte for byte, it reports
+      # the release version, it stays under the size limit, and a wicket
+      # deployment works against it (scripts/image-check.sh).
+      - name: Build the amd64 image
+        run: |
+          docker buildx build --load --platform linux/amd64 \
+            -f deploy/release.Dockerfile --build-arg VERSION="$VERSION" \
+            -t authz:release dist
+      - name: Check the amd64 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          tar -xzf "dist/authz_${VERSION}_linux_amd64.tar.gz" -C "$work"
+          id=$(docker create authz:release)
+          docker cp "$id:/authz" "$work/image-authz"
+          docker rm "$id" >/dev/null
+          cmp "$work/authz_${VERSION}_linux_amd64/authz" "$work/image-authz"
+          echo "/authz in the image is the archived binary"
+          docker run --rm authz:release version | tee "$work/version"
+          grep -q "^authz ${VERSION} (" "$work/version"
+          go run scripts/image-size.go -baseline bench/image-baseline.json authz:release
+          AUTHZ_IMAGE=authz:release ./scripts/image-check.sh
+      # Both platforms; pushed with provenance and an SBOM only for a tag.
+      - name: Log in to the registry
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tags
+        id: tags
+        shell: bash
+        run: |
+          tags="$IMAGE:$VERSION"
+          # A prerelease (v1.2.3-rc.1) does not move latest.
+          if [[ "$VERSION" != *-* ]]; then tags="$tags,$IMAGE:latest"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - name: Build the multi-arch image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: deploy/release.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          tags: ${{ steps.tags.outputs.tags }}
+          push: ${{ github.ref_type == 'tag' }}
+          provenance: ${{ github.ref_type == 'tag' && 'mode=max' || 'false' }}
+          sbom: ${{ github.ref_type == 'tag' }}
+      - name: Attest the image
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  attest-sbom:
+    if: github.ref_type == 'tag'
+    needs: [vulnerabilities, binaries, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        target: [linux_amd64, linux_arm64, darwin_amd64, darwin_arm64, windows_amd64, windows_arm64]
+    env:
+      BASE: authz_${{ needs.binaries.outputs.version }}_${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/${{ env.BASE }}.tar.gz
+          sbom-path: dist/${{ env.BASE }}.spdx.json
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [vulnerabilities, binaries, image, attest-sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Check the files
+        working-directory: dist
+        run: sha256sum --strict -c SHA256SUMS
+      # SLSA build provenance for every file SHA256SUMS lists.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          pre=()
+          if [[ "$VERSION" == *-* ]]; then pre=(--prerelease); fi
+          gh release create "$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$VERSION" "${pre[@]}" \
+            --notes "Binaries for Linux, macOS and Windows on amd64 and arm64, an SPDX bill of materials for each and SHA256SUMS. Check a download with \`sha256sum -c SHA256SUMS --ignore-missing\` and its provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`. Image: $IMAGE:$VERSION (linux/amd64, linux/arm64)."
