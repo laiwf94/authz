@@ -88,11 +88,14 @@ func TestMisbehaviours(t *testing.T) {
 		served(t, c)
 		for _, op := range ops {
 			short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-			start := time.Now()
+			// The call must not end before the caller's deadline; timing it
+			// from a clock read after the deadline is armed can come up
+			// short on a loaded runner (#293).
+			deadline, _ := short.Deadline()
 			_, err := op.do(short, c)
 			cancel()
-			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) < 100*time.Millisecond {
-				t.Fatalf("%s: %v after %v, want the deadline", op.name, err, time.Since(start))
+			if !errors.Is(err, context.DeadlineExceeded) || time.Now().Before(deadline) {
+				t.Fatalf("%s: %v %v before the deadline, want the deadline", op.name, err, time.Until(deadline))
 			}
 		}
 	})
