@@ -191,8 +191,14 @@ func (f *Follower) Run(ctx context.Context) error {
 		var fresh storage.MVCC
 		rev, err := f.Client.Checkpoint(ctx, func(rev storage.Revision, items iter.Seq2[storage.Item, error]) error {
 			s, err := f.Restore(rev, items)
+			if err != nil {
+				// A failed restore leaves nothing to close (diskstore.Restore
+				// removes what it wrote), and the store it returns may be a
+				// nil of its own type, which is not a nil MVCC.
+				return err
+			}
 			fresh = s
-			return err
+			return nil
 		})
 		if err == nil && fresh.Head() != rev {
 			err = &ApplyError{Err: fmt.Errorf("restored store's head is %d, the checkpoint's revision %d", fresh.Head(), rev)}

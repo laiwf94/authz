@@ -625,6 +625,18 @@ func TestFollowerStopsOnWhatRetryingCannotFix(t *testing.T) {
 	if !errors.Is(err, disk) {
 		t.Errorf("restore: %v", err)
 	}
+	// A restore that fails with a nil store of its own type, as
+	// memstore.Restore does when a download is cut (#292): Run must
+	// not close it.
+	err = NewFollower(c2(hs.URL), memstore.New(), func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
+		for range items {
+		}
+		var none *memstore.Store
+		return none, disk
+	}).Run(ctx)
+	if !errors.Is(err, disk) {
+		t.Errorf("restore with a typed nil store: %v", err)
+	}
 	// A restore that lies about its revision.
 	err = NewFollower(c2(hs.URL), memstore.New(), func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
 		return memstore.Restore(rev-1, func(yield func(storage.Item, error) bool) {
