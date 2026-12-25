@@ -608,7 +608,7 @@ func TestVerifyQuerySignature(t *testing.T) {
 	}{
 		{"ECDSA r||s", dsig.ECDSASHA384SignatureMethod, raw, []*x509.Certificate{spCert, c}, true},
 		{"ECDSA DER", dsig.ECDSASHA384SignatureMethod, der, []*x509.Certificate{c}, false},
-		{"ECDSA, other message", dsig.ECDSASHA384SignatureMethod, append([]byte{1}, raw[1:]...), []*x509.Certificate{c}, false},
+		{"ECDSA, other message", dsig.ECDSASHA384SignatureMethod, append([]byte{raw[0] ^ 0xff}, raw[1:]...), []*x509.Certificate{c}, false},
 		{"RSA alg, EC key", dsig.RSASHA384SignatureMethod, raw, []*x509.Certificate{c}, false},
 		{"RSA", dsig.RSASHA384SignatureMethod, rsaSig, []*x509.Certificate{c, spCert}, true},
 		{"ECDSA alg, RSA key", dsig.ECDSASHA384SignatureMethod, rsaSig, []*x509.Certificate{spCert}, false},
