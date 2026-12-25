@@ -41,6 +41,11 @@ func registerTracks(r *Registry) {
 		r.Counter("wicket_http_requests_total", fmt.Sprintf(`route=%q,code="%d"`, route, 302), "HTTP requests.").Inc()
 	}
 	r.Counter("wicket_rate_limited_total", "", "Requests refused by the login rate limit.").Add(2)
+	// wicket: cmd/authz/internal/gateway, a leader and its followers.
+	r.Counter("wicket_follower_redirects_total", "", "Requests a follower redirected to its leader.").Add(3)
+	r.Counter("wicket_follower_touches_sent_total", "", "Touches a follower sent to its leader.").Add(5)
+	r.Counter("wicket_follower_touch_failures_total", "", "Sends of touches to the leader that failed; the touches are sent again.")
+	r.Counter("wicket_follower_touches_stored_total", "", "Touches from followers that moved a session's last-seen time forward.").Add(5)
 	r.Counter("wicket_tenant_refusals_total", `reason="tenant_not_found"`, "Public requests refused because their tenant did not resolve.").Inc()
 	r.Counter("wicket_org_invitations_accepted_total", `result="success",reason="ok"`, "Invitations accepted on the accept page, by result.").Inc()
 	r.Counter("wicket_org_membership_errors_total", "", "Organization memberships a path rule needed that could not be read.")

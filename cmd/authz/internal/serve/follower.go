@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -134,12 +133,14 @@ func withReplication(apiHandler http.Handler, repl *replication.Server) http.Han
 // follower is a running follower of a leader's store.
 type follower struct {
 	f       *replication.Follower
-	replica *diskstore.Replica // the copy's directory; nil in memory
+	run     *replication.Running // nil until it has caught up
+	replica *diskstore.Replica   // the copy's directory; nil in memory
 	st      *store.Store
-	done    chan struct{} // closed when the stream stops
-	err     error         // why it stopped, once done is closed
-	stop    context.CancelFunc
+	done    <-chan struct{} // closed when the stream stops
 }
+
+// err is why the stream stopped, once done is closed.
+func (fl *follower) err() error { return fl.run.Err() }
 
 // replicaOptions are the disk options of a follower's copy. Its log is
 // synced in the background: what a power cut loses of the copy's last
@@ -191,14 +192,9 @@ func startFollower(ctx context.Context, cfg config, log *slog.Logger) (*follower
 	if err != nil {
 		return nil, fmt.Errorf("opening the follower's copy: %w", err)
 	}
-	fl := &follower{f: replication.NewFollower(client, first, restore), replica: replica, done: make(chan struct{})}
+	fl := &follower{f: replication.NewFollower(client, first, restore), replica: replica}
 
-	var (
-		st       atomic.Pointer[store.Store]
-		target   atomic.Uint64 // the leader's head in the first heartbeat, plus one; 0 until then
-		caughtUp = make(chan struct{})
-		once     sync.Once
-	)
+	var st atomic.Pointer[store.Store]
 	takeIn := func() {
 		if s := st.Load(); s != nil {
 			if _, err := s.Sync(); err != nil {
@@ -206,46 +202,22 @@ func startFollower(ctx context.Context, cfg config, log *slog.Logger) (*follower
 			}
 		}
 	}
-	fl.f.OnFrame = func(fr replication.Frame) {
-		switch fr.Kind {
-		case replication.FrameHeartbeat:
-			target.CompareAndSwap(0, uint64(fr.Heartbeat.Head)+1)
-		case replication.FrameChange:
-			takeIn()
-		}
-		if t := target.Load(); t != 0 && uint64(fl.f.Store().Head())+1 >= t {
-			once.Do(func() { close(caughtUp) })
-		}
-	}
 	fl.f.OnCheckpoint = func(rev storage.Revision, took time.Duration) {
 		log.Info("restored a checkpoint from the leader", "leader", base, "revision", uint64(rev), "seconds", took.Seconds())
-		takeIn()
 	}
-	fctx, stop := context.WithCancel(ctx)
-	fl.stop = stop
-	go func() {
-		defer close(fl.done)
-		fl.err = fl.f.Run(fctx)
-	}()
-
 	start := time.Now()
-	tick := time.NewTicker(followerWaitLog)
-	defer tick.Stop()
-	for waiting := true; waiting; {
-		select {
-		case <-caughtUp:
-			waiting = false
-		case <-fl.done:
-			fl.close()
-			return nil, fmt.Errorf("following %s: %w", base, fl.err)
-		case <-tick.C:
-			log.Info("waiting to catch up with the leader", "leader", base, "revision", uint64(fl.f.Store().Head()),
-				"seconds", time.Since(start).Seconds())
-		case <-ctx.Done():
-			fl.close()
-			return nil, ctx.Err()
+	fl.run, err = fl.f.Start(ctx, replication.StartOptions{Applied: takeIn, WaitingEvery: followerWaitLog,
+		Waiting: func(rev storage.Revision, waited time.Duration) {
+			log.Info("waiting to catch up with the leader", "leader", base, "revision", uint64(rev), "seconds", waited.Seconds())
+		}})
+	if err != nil {
+		fl.close()
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, err
 		}
+		return nil, fmt.Errorf("following %s: %w", base, err)
 	}
+	fl.done = fl.run.Done()
 	ts, err := store.NewTenants(fl.f.View())
 	if err == nil {
 		var s *store.Store
@@ -268,8 +240,9 @@ func startFollower(ctx context.Context, cfg config, log *slog.Logger) (*follower
 
 // close stops the stream and closes the copy.
 func (fl *follower) close() {
-	fl.stop()
-	<-fl.done
+	if fl.run != nil {
+		fl.run.Stop()
+	}
 	if fl.st != nil {
 		fl.st.Close()
 	}

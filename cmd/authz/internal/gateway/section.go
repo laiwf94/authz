@@ -104,6 +104,18 @@ type Settings struct {
 	DrainDelay pcfg.Duration `json:"drain_delay"`
 	// DrainTimeout is WICKET_DRAIN_TIMEOUT.
 	DrainTimeout pcfg.Duration `json:"drain_timeout"`
+	// Follow is WICKET_FOLLOW: the public base URL of a leader, another
+	// gateway with data_dir and replication_keys. Set, this gateway is its
+	// follower: it answers forward-auth from a copy of the leader's
+	// sessions and redirects every write to the leader. It needs
+	// replication_keys and the leader's cookie_keys and signing_keys, and
+	// takes no data_dir, session_file, keys_file or tenancy.
+	Follow string `json:"follow"`
+	// ReplicationKeys is WICKET_REPLICATION_KEYS: comma-separated keys of
+	// at least 16 characters. On a leader, the keys followers may present
+	// to stream its sessions from /v1/replication and send their touches;
+	// on a follower the first is the one it presents.
+	ReplicationKeys pcfg.Secret `json:"replication_keys"`
 
 	// The members of wicket's file (WICKET_CONFIG), checked by wicket's
 	// own rules.
@@ -264,6 +276,13 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 
 	checkHTTP(s, c)
 	checkStorage(s, c)
+	follow := strings.TrimSpace(s.Follow)
+	for _, p := range replicationProblems(follow, splitList(s.ReplicationKeys.Value()), s.DataDir, s.SessionFile, s.KeysFile, len(s.SigningKeys)) {
+		c.Errorf(c.Field(p[0]), "%s", p[1])
+	}
+	if follow != "" && s.Tenancy.Enabled() {
+		c.Errorf(c.Field("tenancy"), "%s", tenancyProblem)
+	}
 
 	// Wicket's own checks, offline or online, with their paths moved under
 	// the section: $.providers[0].issuer is $.gateway.providers[0].issuer.

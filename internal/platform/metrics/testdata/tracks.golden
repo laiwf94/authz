@@ -131,6 +131,18 @@ wicket_bearer_introspections_total{source="provider"} 1
 # TYPE wicket_bearer_tokens_total counter
 wicket_bearer_tokens_total{result="access_token_wrong_audience"} 1
 wicket_bearer_tokens_total{result="valid"} 1
+# HELP wicket_follower_redirects_total Requests a follower redirected to its leader.
+# TYPE wicket_follower_redirects_total counter
+wicket_follower_redirects_total 3
+# HELP wicket_follower_touch_failures_total Sends of touches to the leader that failed; the touches are sent again.
+# TYPE wicket_follower_touch_failures_total counter
+wicket_follower_touch_failures_total 0
+# HELP wicket_follower_touches_sent_total Touches a follower sent to its leader.
+# TYPE wicket_follower_touches_sent_total counter
+wicket_follower_touches_sent_total 5
+# HELP wicket_follower_touches_stored_total Touches from followers that moved a session's last-seen time forward.
+# TYPE wicket_follower_touches_stored_total counter
+wicket_follower_touches_stored_total 5
 # HELP wicket_http_requests_total HTTP requests.
 # TYPE wicket_http_requests_total counter
 wicket_http_requests_total{route="/auth",code="302"} 1

@@ -1269,6 +1269,69 @@ follower within the window (no checkpoint), behind it (a checkpoint into
 a new copy) and after it (the restored copy); and
 `serve.TestFollowerOnDisk` does the same over HTTP.
 
+### Gateway followers
+
+A forward-auth replica answers `/auth` beside the proxy from the leader's
+sessions (#95). The leader is `authz gateway` with `data_dir` and
+`replication_keys` (`WICKET_DATA_DIR`, `WICKET_REPLICATION_KEYS`): it serves
+the disk store holding its sessions at `/v1/replication` on its public
+listener, with the same `replication.Server` serve uses, and takes its
+followers' touches at `POST /v1/replication/touches` with the same keys.
+On SIGTERM it closes the open streams before the listeners drain. A
+follower is `authz gateway` with `follow` (`WICKET_FOLLOW`) set to the
+leader's public base URL. It streams that store into memory, restoring a
+checkpoint first when it is behind the leader's window, and starts
+listening once it has caught up with the head of the first heartbeat
+(`replication.Follower.Start`, which serve's follower now uses too).
+
+The follower's sessions are a `session.Store` with `Options.Follower`
+over the replicated MVCC. It loads the default tenant's rows when it
+opens. After every change frame and checkpoint, `Sync` takes in the rows
+each batch put or deleted, through the scope's change feed
+(`tenant.Store.Changes`), so a sign-in or a revocation on the leader
+reaches the follower once it has applied that batch. When the history is
+gone because a checkpoint replaced the store, it reads the rows again. A
+lookup on the follower refreshes the idle timer in memory, as on the
+leader, and keeps the touch, at most one per session per minute. A sender
+posts the kept touches to the leader every five seconds, at most 4096 to
+a request, and gives back the ones a failed post did not deliver. The
+leader's `Store.Touch` moves each live session's last-seen time forward,
+never back, and never more than five seconds past its own clock. The
+stored time then comes back through the stream. A row rewritten with an
+older last-seen time, by a confirmation from the provider for example,
+keeps the follower's later time, so a session used only through followers
+does not idle out on either side. Every other write to a follower's store
+fails with `session.ErrReadOnly` before it changes anything. Revalidation
+runs only on the leader.
+
+On its public listener the follower serves `/auth`, `/auth/envoy/` and
+the reads: `/healthz`, the two key sets, SAML metadata and the sessions
+page. Everything else, the sign-in and logout routes, the sessions page's
+form, invitations and the replication paths, gets `307` to the same path
+and query on the leader and is counted in
+`wicket_follower_redirects_total`. On the admin listener it answers reads,
+explain and reload, and refuses writes with `409` and code `follower`.
+`/readyz` reports `role`, `leader`, the revision applied and the leader's
+head from the latest heartbeat. The follower seals and opens cookies with
+the leader's `cookie_keys` and signs upstream tokens with its
+`signing_keys`, so both are required to be the leader's and `keys_file`,
+whose rings rotate in each process, is refused. So are `data_dir` and
+`session_file`, since the copy is in memory, and a `tenancy` section,
+whose many scopes followers do not serve yet. A follower whose stream
+stops for good (a refused key, a follower ahead of its leader) shuts down
+with that error.
+
+`session.TestFollowerTakesInLeaderSessions` covers sign-ins, revocations
+of a session, a subject and a provider session, and expired rows.
+`TestFollowerTouches` covers the touch interval, `KeepTouches`, `Touch`'s
+forward-only and clock-skew rules, and a later local time surviving a
+rewrite. `TestFollowerReloadsAfterCompaction` and `TestFollowerDamagedRow`
+cover the reload and a damaged batch. `gateway.TestFollower` runs a leader
+and a follower over HTTP: tokens from the follower verify against the
+leader's key set, its lookups move the leader's last-seen times, a
+revocation on the leader ends the session on the follower, and each
+public write is redirected while admin writes are refused.
+
 ## One binary (authz serve)
 
 grantd's packages moved to `internal/authz/{api,check,schema,store,token}`

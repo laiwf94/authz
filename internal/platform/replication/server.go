@@ -188,6 +188,11 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
+// Authorized reports whether r carries one of the server's tokens as its
+// bearer token, compared in constant time: for a leader's other
+// endpoints that followers call with the same token.
+func (s *Server) Authorized(r *http.Request) bool { return s.authorized(r) }
+
 func (s *Server) authorized(r *http.Request) bool {
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || tok == "" {

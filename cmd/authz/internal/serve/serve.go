@@ -733,10 +733,10 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		// The follower can no longer follow (the leader refused its key,
 		// or it holds revisions the leader does not): it stops rather
 		// than serve a copy that no longer moves.
-		log.Error("replication stream stopped; shutting down", "leader", leaderURL(cfg.follow), "error", fmt.Sprint(followed.err))
+		log.Error("replication stream stopped; shutting down", "leader", leaderURL(cfg.follow), "error", fmt.Sprint(followed.err()))
 		stop()
 		<-done
-		return fmt.Errorf("following %s: %w", leaderURL(cfg.follow), followed.err)
+		return fmt.Errorf("following %s: %w", leaderURL(cfg.follow), followed.err())
 	}
 	log.Info("shutting down")
 	if repl != nil {

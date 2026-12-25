@@ -39,6 +39,9 @@ type sessionStorage struct {
 	def tenant.Scope
 	// closeStore closes the MVCC; nil without one.
 	closeStore func() error
+	// mvcc is the disk store under data_dir that holds the sessions; nil
+	// without data_dir.
+	mvcc storage.MVCC
 }
 
 // close closes the gateway's sessions and the MVCC under them. The server
@@ -96,6 +99,9 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 		return nil, errors.Join(err, closeStore())
 	}
 	ss.closeStore = closeStore
+	if st.dataDir != "" {
+		ss.mvcc = m
+	}
 	return ss, nil
 }
 

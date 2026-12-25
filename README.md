@@ -208,6 +208,20 @@ $ GRANTD_ADDR=:8082 GRANTD_FOLLOW=http://leader:8080 GRANTD_TOKEN_KEY=$TK \
   authz serve                                                    # follower on disk
 ```
 
+The gateway has forward-auth followers too. A gateway with
+`WICKET_DATA_DIR` and `WICKET_REPLICATION_KEYS` is a leader. A gateway with
+`WICKET_FOLLOW` set to the leader's public URL, one of the keys and the
+leader's `WICKET_COOKIE_KEYS` and `WICKET_SIGNING_KEYS` answers `/auth` and
+`/auth/envoy/` from a copy of the leader's sessions in memory. It sends its
+lookups' touches to the leader and redirects sign-in, logout and every
+other write there with a `307`. Point the proxy's forward-auth at a
+follower beside it and the login routes at the leader.
+
+```console
+$ WICKET_DATA_DIR=/var/lib/gateway WICKET_REPLICATION_KEYS=$RK authz gateway          # leader
+$ WICKET_FOLLOW=https://auth.example.com WICKET_REPLICATION_KEYS=$RK authz gateway   # follower
+```
+
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
 the address in `AUTHZ_URL` (default `http://localhost:8080`):
 

@@ -175,6 +175,22 @@ func (h *handle) Close() error {
 	return err
 }
 
+// fromCreate is the session a create record holds, with the fields the
+// record carries beside it filled in.
+func fromCreate(rec record) *Session {
+	sess := rec.Session
+	sess.persistedSeen = sess.LastSeen
+	sess.refresh = rec.Refresh
+	sess.sid = rec.SID
+	sess.device, sess.ip = rec.Device, rec.IP
+	sess.authTime, sess.acr, sess.stepUp = rec.AuthTime, rec.ACR, rec.StepUp
+	sess.revalidated = sess.CreatedAt
+	if rec.Revalidated.After(sess.CreatedAt) {
+		sess.revalidated = rec.Revalidated
+	}
+	return sess
+}
+
 // replayer applies records in order and keeps the sessions they leave.
 type replayer struct {
 	byID  map[string]*Session
@@ -190,16 +206,7 @@ func (r *replayer) apply(rec record) error {
 		if _, dup := r.byID[rec.Session.ID]; !dup {
 			r.order = append(r.order, rec.Session.ID)
 		}
-		rec.Session.persistedSeen = rec.Session.LastSeen
-		rec.Session.refresh = rec.Refresh
-		rec.Session.sid = rec.SID
-		rec.Session.device, rec.Session.ip = rec.Device, rec.IP
-		rec.Session.authTime, rec.Session.acr, rec.Session.stepUp = rec.AuthTime, rec.ACR, rec.StepUp
-		rec.Session.revalidated = rec.Session.CreatedAt
-		if rec.Revalidated.After(rec.Session.CreatedAt) {
-			rec.Session.revalidated = rec.Revalidated
-		}
-		r.byID[rec.Session.ID] = rec.Session
+		r.byID[rec.Session.ID] = fromCreate(rec)
 	case opTouch:
 		if s := r.byID[rec.ID]; s != nil && rec.Time.After(s.LastSeen) {
 			s.LastSeen, s.persistedSeen = rec.Time, rec.Time

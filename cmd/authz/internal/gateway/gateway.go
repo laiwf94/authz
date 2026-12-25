@@ -56,6 +56,15 @@
 //	WICKET_DRAIN_DELAY      after SIGTERM, how long the admin /readyz answers 503 while
 //	                        requests are still accepted (default 0s)
 //	WICKET_DRAIN_TIMEOUT    how long in-flight requests may then finish (default 20s)
+//	WICKET_REPLICATION_KEYS comma-separated keys of at least 16 characters: with WICKET_DATA_DIR
+//	                        the gateway is a leader and serves its sessions to followers presenting
+//	                        one at /v1/replication; a follower presents the first
+//	WICKET_FOLLOW           the public base URL of a leader: the gateway is its follower, answers
+//	                        forward-auth from a copy of the leader's sessions, sends its lookups'
+//	                        touches to the leader and redirects sign-in, logout and the other
+//	                        writes there; it needs WICKET_REPLICATION_KEYS, the leader's
+//	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no data directory,
+//	                        session file, keys file or tenancy section
 //
 // The configuration is reloaded on SIGHUP or POST /admin/reload.
 //
@@ -82,6 +91,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -99,6 +109,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/jose"
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/logging"
+	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/seal"
 )
 
@@ -184,6 +195,16 @@ else comes from the environment:
   WICKET_DRAIN_DELAY      after SIGTERM, how long the admin /readyz answers 503 while
                           requests are still accepted (default 0s)
   WICKET_DRAIN_TIMEOUT    how long in-flight requests may then finish (default 20s)
+  WICKET_REPLICATION_KEYS comma-separated keys of at least 16 characters; with WICKET_DATA_DIR
+                          this gateway is a leader that serves its sessions at /v1/replication
+                          to followers presenting one; a follower presents the first
+  WICKET_FOLLOW           the public base URL of a leader: this gateway is its follower and
+                          answers forward-auth from a copy of the leader's sessions, sends the
+                          touches of its lookups to the leader and redirects sign-in, logout and
+                          every other write there (307; admin writes are refused with 409). It
+                          needs WICKET_REPLICATION_KEYS and the leader's WICKET_COOKIE_KEYS and
+                          WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE,
+                          WICKET_KEYS_FILE or tenancy section
 
 Logs are JSON lines on standard output. SIGHUP or POST /admin/reload reloads
 the configuration; SIGINT or SIGTERM drains requests and stops. Exit codes:
@@ -302,6 +323,17 @@ type settings struct {
 	loginRate   int
 	logLevel    slog.Level
 	http        httpserver.Options // WICKET_TLS_* and WICKET_DRAIN_*
+	follow      string             // WICKET_FOLLOW: the leader's public base URL; set on a follower
+	replKeys    []string           // WICKET_REPLICATION_KEYS: the keys followers present; a follower presents the first
+}
+
+// replicationError is the first replication problem, named by its
+// WICKET_ variable.
+func replicationError(problems [][2]string) error {
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("WICKET_%s: %s", strings.ToUpper(problems[0][0]), problems[0][1])
 }
 
 func loadSettings(getenv func(string) string) (settings, error) {
@@ -404,7 +436,23 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	if s.http, err = httpserver.FromEnv(getenv, "WICKET_"); err != nil {
 		return s, err
 	}
+	s.follow = strings.TrimSpace(getenv("WICKET_FOLLOW"))
+	s.replKeys = splitList(getenv("WICKET_REPLICATION_KEYS"))
+	if err := replicationError(replicationProblems(s.follow, s.replKeys, s.dataDir, s.sessionFile, s.keysFile, len(s.signingKeys))); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+// splitList splits a comma-separated list, dropping empty entries.
+func splitList(v string) []string {
+	var out []string
+	for _, e := range strings.Split(v, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func isLoopback(addr string) bool {
@@ -578,12 +626,31 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		}
 	}
 	// Sessions are kept in the log of session_file (or memory), or, with
-	// data_dir or a tenancy section, per tenant in a storage.MVCC.
-	stored, err := openSessionStorage(st, cfg, getenv, now, log)
+	// data_dir or a tenancy section, per tenant in a storage.MVCC. A
+	// follower reads them from a copy of its leader's store.
+	var (
+		stored   *sessionStorage
+		follower *followed
+	)
+	if st.follow != "" {
+		follower, err = startFollower(ctx, st, cfg, now, log)
+		if err == nil {
+			stored = follower.stored
+		}
+	} else {
+		stored, err = openSessionStorage(st, cfg, getenv, now, log)
+	}
 	if err != nil {
 		return err
 	}
 	defer stored.close()
+	var repl *replication.Server
+	if len(st.replKeys) > 0 && st.follow == "" {
+		if repl, err = newReplicationServer(stored.mvcc, st.replKeys, log); err != nil {
+			return err
+		}
+		defer repl.Close()
+	}
 	if err := stored.openOrgs(cookies, clk); err != nil {
 		return err
 	}
@@ -667,10 +734,17 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			"client_rotate_every", st.clientPol.RotateEvery.String(), "client_overlap", st.clientPol.Overlap.String())
 	}
 	// Sessions at providers with revalidate set are confirmed with their
-	// refresh tokens on a schedule, beside the serving loop.
+	// refresh tokens on a schedule, beside the serving loop: on the
+	// leader, which writes the sessions. A follower sends its lookups'
+	// touches to the leader instead.
 	rctx, stopReval := context.WithCancel(ctx)
 	revalDone := make(chan struct{})
-	go func() { srv.RunRevalidation(rctx, server.RevalidateEvery); close(revalDone) }()
+	if follower == nil {
+		go func() { srv.RunRevalidation(rctx, server.RevalidateEvery); close(revalDone) }()
+	} else {
+		ts := newTouchSender(follower.leader, st.replKeys[0], sessions, reg, log)
+		go func() { ts.run(rctx, touchEvery); close(revalDone) }()
+	}
 	defer func() { stopReval(); <-revalDone }()
 	// SAML providers with idp_metadata_refresh fetch their signed
 	// metadata again on their own schedules.
@@ -678,10 +752,22 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	metaDone := make(chan struct{})
 	go func() { srv.RunMetadataRefresh(mctx, server.MetadataRefreshTick); close(metaDone) }()
 	defer func() { stopMeta(); <-metaDone }()
+	public, admin := srv.Handler(), srv.AdminHandler()
+	publicLimits := httpserver.Limits{WriteTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
+	var readyz http.Handler
+	var stopped <-chan struct{} // a follower's stream stopping
+	switch {
+	case follower != nil:
+		public, admin = followerPublic(public, follower.leader, reg), followerAdmin(admin, follower.leader)
+		readyz, stopped = follower.ready(), follower.done()
+	case repl != nil:
+		// Replication streams set their own deadline for every write,
+		// so the listener's write timeout does not cut them.
+		public = leaderHandler(public, repl, sessions, reg, log)
+	}
 	g, err := h.Binder()(st.http,
-		httpserver.Spec{Name: "public", Addr: st.addr, Handler: srv.Handler(),
-			Limits: httpserver.Limits{WriteTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}},
-		httpserver.Spec{Name: "admin", Addr: st.adminAddr, Handler: srv.AdminHandler(), ReadyPath: "/readyz"})
+		httpserver.Spec{Name: "public", Addr: st.addr, Handler: public, Limits: publicLimits},
+		httpserver.Spec{Name: "admin", Addr: st.adminAddr, Handler: admin, ReadyPath: "/readyz", Ready: readyz})
 	if err != nil {
 		return err
 	}
@@ -695,8 +781,15 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		log.Info("configuration loaded", "config", path, "sources", len(watcher.Current().Sources()))
 	}
 	addrs := g.Addrs()
-	log.Info("listening", "addr", addrs[0], "admin_addr", addrs[1],
-		"persistent_sessions", st.sessionFile != "" || st.dataDir != "", "sessions", sessions.Len())
+	attrs := []any{"addr", addrs[0], "admin_addr", addrs[1],
+		"persistent_sessions", st.sessionFile != "" || st.dataDir != "", "sessions", sessions.Len()}
+	switch {
+	case follower != nil:
+		attrs = append(attrs, "role", "follower", "leader", follower.leader)
+	case repl != nil:
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+	}
+	log.Info("listening", attrs...)
 	if ready != nil {
 		ready(addrs[0], addrs[1])
 	}
@@ -722,8 +815,24 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			}
 		case <-sweep.C:
 			srv.Sweep()
+		case <-stopped:
+			if ctx.Err() != nil {
+				stopped = nil // shutting down: ctx.Done is next
+				continue
+			}
+			// The follower can no longer follow (the leader refused its
+			// key, or it is ahead of its leader): it stops rather than
+			// answer from a copy that no longer moves.
+			log.Error("replication stream stopped; shutting down", "leader", follower.leader, "error", fmt.Sprint(follower.err()))
+			stop()
+			<-done
+			return fmt.Errorf("following %s: %w", follower.leader, follower.err())
 		case <-ctx.Done():
 			log.Info("shutting down")
+			if repl != nil {
+				// Open streams would hold the drain.
+				repl.Close()
+			}
 			stop()
 			return <-done
 		}

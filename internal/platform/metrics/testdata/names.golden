@@ -76,6 +76,10 @@ wicket_auth_decisions_total counter decision
 wicket_backchannel_logouts_total counter provider result
 wicket_bearer_introspections_total counter source
 wicket_bearer_tokens_total counter result
+wicket_follower_redirects_total counter
+wicket_follower_touch_failures_total counter
+wicket_follower_touches_sent_total counter
+wicket_follower_touches_stored_total counter
 wicket_http_request_duration_seconds histogram route
 wicket_http_requests_total counter code route
 wicket_logins_total counter reason result

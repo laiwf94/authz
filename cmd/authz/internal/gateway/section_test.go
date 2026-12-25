@@ -79,10 +79,10 @@ func TestSectionHoldsWicketFile(t *testing.T) {
 			t.Errorf("%s: %v, want %v", name, got, typ)
 		}
 	}
-	// The section's other members are the WICKET_ variables: 25 of them,
+	// The section's other members are the WICKET_ variables: 27 of them,
 	// and audit_ship, which holds the WICKET_AUDIT_SHIP_ ones.
-	if n := len(ours) - len(members(reflect.TypeFor[config.Config]())); n != 26 {
-		t.Errorf("%d members besides wicket's file, want the 25 WICKET_ settings and audit_ship", n)
+	if n := len(ours) - len(members(reflect.TypeFor[config.Config]())); n != 28 {
+		t.Errorf("%d members besides wicket's file, want the 27 WICKET_ settings and audit_ship", n)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/policy"
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
@@ -233,7 +234,13 @@ type Options struct {
 	Storage *tenant.Store
 	// Scope is the tenant or organization whose sessions the store keeps
 	// in Storage.
-	Scope           tenant.Scope
+	Scope tenant.Scope
+	// Follower, with Storage, makes the store a reader of the sessions a
+	// leader's store writes, replicated into Storage (see follower.go):
+	// it changes nothing in Storage, takes in what replication brought
+	// with Sync, keeps the touches of its lookups for TakeTouches, and
+	// every other write fails with ErrReadOnly.
+	Follower        bool
 	IdleTimeout     time.Duration
 	AbsoluteTimeout time.Duration
 	MaxSessions     int
@@ -259,6 +266,13 @@ type Store struct {
 	// dead holds the sessions dropped from memory (revoked or expired)
 	// whose keys may still be in kv; the next commit deletes them.
 	dead map[string]struct{}
+
+	// follower is Options.Follower; synced is the revision of kv's MVCC
+	// the follower has taken in, and touches the last-seen times of its
+	// lookups that TakeTouches has not handed over yet, by session id.
+	follower bool
+	synced   storage.Revision
+	touches  map[string]time.Time
 }
 
 // Open loads the log at opts.Path or the sessions in opts.Storage (if
@@ -266,6 +280,9 @@ type Store struct {
 func Open(opts Options) (*Store, error) {
 	if opts.Storage != nil && opts.Path != "" {
 		return nil, ErrStorageAndPath
+	}
+	if opts.Follower && opts.Storage == nil {
+		return nil, ErrFollowerStorage
 	}
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = DefaultIdleTimeout
@@ -284,6 +301,12 @@ func Open(opts Options) (*Store, error) {
 	}
 	s := &Store{opts: opts, byID: map[string]*Session{}, bySubject: map[string]map[string]bool{},
 		bySID: map[string]map[string]bool{}}
+	if opts.Follower {
+		if err := s.openFollower(opts.Storage, opts.Scope); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	kv, scope, own := opts.Storage, opts.Scope, false
 	if kv == nil && testStorage != nil {
 		m, err := testStorage(opts.Path)
@@ -447,6 +470,9 @@ type Extra struct {
 
 // CreateWith is Create with everything a login can bring.
 func (s *Store) CreateWith(id policy.Identity, e Extra) (string, *Session, error) {
+	if s.follower {
+		return "", nil, ErrReadOnly
+	}
 	notAfter, sealedRefresh := e.NotAfter, e.Refresh
 	if len(sealedRefresh) > MaxSealedRefreshBytes {
 		return "", nil, ErrTooLarge
@@ -605,6 +631,9 @@ func (s *Store) Due(provider string, before time.Time, limit int) []Due {
 // lost confirmation only makes the session due again sooner. It returns
 // ErrNotFound when the session ended in the meantime.
 func (s *Store) Revalidated(id, sealedRefresh string, at time.Time) error {
+	if s.follower {
+		return ErrReadOnly
+	}
 	if len(sealedRefresh) > MaxSealedRefreshBytes {
 		return ErrTooLarge
 	}
@@ -641,6 +670,9 @@ func (s *Store) Revalidated(id, sealedRefresh string, at time.Time) error {
 // log write fails; the error then says the revocation may not survive a
 // restart.
 func (s *Store) Revoke(id string) (bool, error) {
+	if s.follower {
+		return false, ErrReadOnly
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.byID[id]
@@ -654,6 +686,9 @@ func (s *Store) Revoke(id string) (bool, error) {
 // RevokeSubject ends every session of one user and returns how many. An
 // empty provider matches the subject at every provider.
 func (s *Store) RevokeSubject(provider, subject string) (int, error) {
+	if s.follower {
+		return 0, ErrReadOnly
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []string
@@ -690,6 +725,9 @@ type Ended struct {
 // The sessions stop working at once; the error says the revocations may not
 // survive a restart. The ended sessions are returned in id order.
 func (s *Store) EndProviderSessions(provider, subject, sid string) ([]Ended, error) {
+	if s.follower {
+		return nil, ErrReadOnly
+	}
 	if provider == "" || (subject == "" && sid == "") {
 		return nil, nil
 	}
@@ -747,6 +785,9 @@ func (s *Store) UserSessions(provider, subject string) []Session {
 // else's. It returns false when there is no such live session of theirs.
 // Like Revoke, the session stops working even if the log write fails.
 func (s *Store) RevokeUser(provider, subject, id string) (bool, error) {
+	if s.follower {
+		return false, ErrReadOnly
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.byID[id]
@@ -791,6 +832,9 @@ func (s *Store) Sweep() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweepLocked(s.opts.Now())
+	if s.follower {
+		return nil // the leader deletes the rows of expired sessions
+	}
 	if s.kv != nil {
 		return s.commitLocked(nil)
 	}
@@ -812,6 +856,9 @@ func (s *Store) sweepLocked(now time.Time) {
 // sync the log fsyncs them before returning (a storage commit is always as
 // durable as the MVCC makes it).
 func (s *Store) append(sync bool, recs ...record) error {
+	if s.follower {
+		return s.keepTouches(recs)
+	}
 	if s.kv != nil {
 		return s.commitLocked(recs)
 	}

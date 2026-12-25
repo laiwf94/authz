@@ -63,8 +63,8 @@ func TestSectionHasEveryVariable(t *testing.T) {
 			t.Errorf("%s has no member in the gateway section", v)
 		}
 	}
-	if len(seen) != 25+len(shipMembers) {
-		t.Errorf("%d WICKET_ settings documented, want 25 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
+	if len(seen) != 27+len(shipMembers) {
+		t.Errorf("%d WICKET_ settings documented, want 27 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
 	}
 }
 

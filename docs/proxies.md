@@ -104,6 +104,14 @@ The main image (the root `Dockerfile`) contains the same binary, so
   tenant's sessions, in place of `WICKET_SESSION_FILE` (see "Tenancy in
   the gateway" in docs/DESIGN.md). Without a `tenancy` section in the
   config file the gateway keeps one tenant, `default`, there.
+  Two more run forward-auth replicas (see "Gateway followers" in
+  docs/DESIGN.md): `WICKET_REPLICATION_KEYS` with `WICKET_DATA_DIR` makes
+  the gateway a leader that serves its sessions to followers at
+  `/v1/replication`, and `WICKET_FOLLOW`, the leader's public base URL,
+  makes it a follower that answers `/auth` and `/auth/envoy/` from a copy
+  of those sessions and redirects sign-in, logout and every other write
+  to the leader. Point the proxy's `auth_request` or `forwardAuth` at a
+  follower beside it and the login routes at the leader.
 - **The endpoints, cookies and headers** are the same. That includes the
   `__Host-wicket` cookie, so signed-in users stay signed in across the
   upgrade, and sessions in an existing `WICKET_SESSION_FILE` are kept.
