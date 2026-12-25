@@ -86,7 +86,7 @@ var controls = map[string]Control{
 	// Checks.
 	"authz.api-keys":     {"Every API request needs one of the configured API keys", "internal/authz/api/api.go", "func (s *Server) SetAPIKeys("},
 	"authz.zedtoken":     {"Consistency tokens are MACed by this server and not from the future", "internal/authz/token/token.go", "func (i *Issuer) Decode("},
-	"authz.strict-json":  {"Request bodies: one JSON object, no unknown fields, no duplicate keys", "internal/authz/api/api.go", "DisallowUnknownFields"},
+	"authz.strict-json":  {"Request bodies: one JSON object, no unknown fields, no duplicate keys", "internal/authz/api/strictjson.go", "func checkDuplicateKeys("},
 	"authz.object-names": {"Object types and ids restricted to an ASCII grammar", "internal/authz/store/relationship.go", "func ValidID("},
 }
 

@@ -1072,8 +1072,14 @@ their node limits, revisions and tokens.
   process last read or wrote. A second process pointed at the same file is
   reported (`ErrConflict`) rather than allowed to replace the first one's
   keys; the running rings keep their keys either way.
-- Strict JSON: unknown fields and trailing data are rejected; the body size is
-  capped before decoding.
+- Strict JSON: unknown fields, trailing data and an object member named twice
+  (at any depth) are rejected with `invalid_argument`; the body size is capped
+  before decoding. Parsers disagree on which copy of a repeated member wins, so
+  a proxy or SDK in front of the API could otherwise read a different question
+  from the one the server answers. The duplicate check is one pass over the
+  bytes (`checkDuplicateKeys`). Member names are compared exactly, as
+  `encoding/json` compares map keys, so `Subject` and `subject` are not
+  duplicates of each other here.
 - Internal errors return a generic message and request ID. The details go to
   the server log only.
 - Request IDs from clients are accepted only if they match a safe pattern;

@@ -215,6 +215,10 @@ link the roadmap issue they come from.
 - Known difference, [#257](https://github.com/laiwf94/authz/issues/257): on
   a cycle that carries a caveat, a subject lookup can name more missing
   parameters than a check for the same subject. The permissionship agrees.
+- The authorization API refuses a request body that names an object member
+  twice, at any depth, with 400 `invalid_argument` ("duplicate object key").
+  It used to keep the last copy, which a proxy or SDK that reads the first
+  would see differently ([#280](https://github.com/laiwf94/authz/issues/280)).
 
 ### Sign-on (authn)
 

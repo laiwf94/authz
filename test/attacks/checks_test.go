@@ -178,6 +178,21 @@ func init() {
 						`{"resource":"doc:plan","permission":"view","subject":"user:mallory"}`, checkKey)
 				})
 			}),
+		checkCase(Encoding, "check-duplicate-key", "authz.strict-json",
+			"A member named twice, the first copy asking about the caller's own subject and the last about another, so a layer that reads the first and the server that reads the last answer different questions",
+			func(w *checkWorld) {
+				w.refused(http.StatusBadRequest, "invalid_argument", func() (int, map[string]any) {
+					return w.do("POST", "/v1/check", `{"resource":"doc:plan","permission":"view","subject":"user:olga","subject":"user:alice"}`, checkKey)
+				})
+			}),
+		checkCase(Encoding, "write-duplicate-key", "authz.strict-json",
+			"A relationship write whose update names its relationship twice, nested inside the updates array",
+			func(w *checkWorld) {
+				w.refused(http.StatusBadRequest, "invalid_argument", func() (int, map[string]any) {
+					return w.do("POST", "/v1/relationships/write", `{"updates":[{"op":"touch",`+
+						`"relationship":"doc:plan#owner@user:olga","relationship":"doc:plan#owner@user:mallory"}]}`, checkKey)
+				})
+			}),
 		checkCase(Unicode, "homoglyph-subject", "authz.object-names",
 			"A subject id with a Cyrillic 'а' (user:аlice), so a log reader sees alice while the store holds another user",
 			func(w *checkWorld) {
