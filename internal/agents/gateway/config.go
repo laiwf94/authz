@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/laiwf94/authz/internal/agents/approval"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
 	"github.com/laiwf94/authz/internal/agents/mcp"
@@ -181,6 +182,22 @@ type ResourceConfig struct {
 	ScopesSupported      []string `json:"scopes_supported"`
 	Name                 string   `json:"name"`
 	Documentation        string   `json:"documentation"`
+}
+
+// ApprovalStoreConfig is the approval store's configuration from the
+// approvals section: how long a request waits for a decision and how long
+// an approval may stay usable, on the clock now (nil for time.Now). The
+// gateway opens its own store with it; a caller giving one in
+// Options.Approvals opens that with it too.
+func (c *Config) ApprovalStoreConfig(now func() time.Time) approval.Config {
+	if now == nil {
+		now = time.Now
+	}
+	return approval.Config{
+		PendingTTL:  time.Duration(c.Approvals.PendingTTLSeconds) * time.Second,
+		MaxGrantTTL: time.Duration(c.Approvals.MaxGrantTTLSeconds) * time.Second,
+		Now:         now,
+	}
 }
 
 // NewResource returns the protected resource c describes, with

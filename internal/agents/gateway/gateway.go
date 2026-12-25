@@ -77,7 +77,14 @@ type Options struct {
 	Pins   *pins.Store
 	// ApprovalLog is the file approval requests, decisions and grant uses
 	// are kept in; empty keeps them in memory, lost on restart.
-	ApprovalLog    string
+	ApprovalLog string
+	// Approvals, when set, is the store approval requests, decisions and
+	// grant uses are kept in, in place of ApprovalLog: one tenant's or
+	// organization's (approval.OpenStorage), so that the gateway and its
+	// admin API read and decide that scope's requests and no other's. Open
+	// it with Config.ApprovalStoreConfig to apply the configured approval
+	// settings. The caller owns it and closes it after the gateway.
+	Approvals      *approval.Store
 	AuditKey       []byte // HMAC key for argument digests in the audit log
 	AllowedOrigins []string
 	Log            *slog.Logger
@@ -109,8 +116,11 @@ type Gateway struct {
 	quota     *ratelimit.Quota
 	ruleQuota *platformlimit.Daily // daily limits of tool rules
 	approvals *approval.Store
-	notifiers []*approval.Notifier // approval webhooks
-	server    *mcp.Server
+	// ownApprovals is set when the gateway opened approvals itself and
+	// so closes it; a store given in Options.Approvals is the caller's.
+	ownApprovals bool
+	notifiers    []*approval.Notifier // approval webhooks
+	server       *mcp.Server
 
 	// cfgMu serializes SetAgents and Apply. applied is the agents config
 	// in force; cfg, the one the gateway was built with, still holds the
@@ -196,18 +206,20 @@ func New(opt Options) (*Gateway, error) {
 		}
 	}
 	c := opt.Config
-	ap := c.Approvals
-	acfg := approval.Config{
-		PendingTTL:  time.Duration(ap.PendingTTLSeconds) * time.Second,
-		MaxGrantTTL: time.Duration(ap.MaxGrantTTLSeconds) * time.Second,
-		Now:         opt.Now,
+	if opt.Approvals != nil && opt.ApprovalLog != "" {
+		return nil, errors.New("gateway: give an approval store or an approval log, not both")
 	}
-	approvals := approval.New(acfg)
-	if opt.ApprovalLog != "" {
+	acfg := c.ApprovalStoreConfig(opt.Now)
+	approvals, ownApprovals := opt.Approvals, opt.Approvals == nil
+	switch {
+	case opt.Approvals != nil:
+	case opt.ApprovalLog != "":
 		var err error
 		if approvals, err = approval.Open(opt.ApprovalLog, acfg); err != nil {
 			return nil, err
 		}
+	default:
+		approvals = approval.New(acfg)
 	}
 	if opt.StaticKeys == nil {
 		opt.StaticKeys, _ = keys.OpenStatic("") // in memory: can't fail
@@ -216,7 +228,7 @@ func New(opt Options) (*Gateway, error) {
 		limiter:   ratelimit.NewLimiter(opt.Now),
 		quota:     ratelimit.NewQuota(opt.Now),
 		ruleQuota: platformlimit.NewDaily(platformlimit.Options{Now: opt.Now}),
-		approvals: approvals,
+		approvals: approvals, ownApprovals: ownApprovals,
 	}
 	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
 		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
@@ -255,7 +267,7 @@ func New(opt Options) (*Gateway, error) {
 	g.m.Gauge("toolgate_audit_records", "Records in the audit log.", func() float64 { n, _ := opt.Audit.Head(); return float64(n) })
 	if err := g.startWebhooks(); err != nil {
 		_ = g.stopWebhooks()
-		_ = g.approvals.Close()
+		_ = g.closeApprovals()
 		return nil, err
 	}
 	g.collectRuleLimits()
@@ -275,7 +287,8 @@ func (g *Gateway) EndWaits() { g.endWaits() }
 // Close delivers the approval events still queued, for up to five
 // seconds, ends the background list refreshes and the upstreams'
 // notification streams, stops the stdio upstreams' processes and closes
-// the approval log. The gateway must not serve calls after it.
+// the approval log it opened (a store given in Options.Approvals stays
+// open). The gateway must not serve calls after it.
 func (g *Gateway) Close() error {
 	g.endWaits()
 	errs := []error{g.stopWebhooks()}
@@ -287,7 +300,15 @@ func (g *Gateway) Close() error {
 		wg.Go(func() { _ = u.client.Close() })
 	}
 	wg.Wait()
-	return errors.Join(append(errs, g.approvals.Close())...)
+	return errors.Join(append(errs, g.closeApprovals())...)
+}
+
+// closeApprovals closes the approval store if the gateway opened it.
+func (g *Gateway) closeApprovals() error {
+	if !g.ownApprovals {
+		return nil
+	}
+	return g.approvals.Close()
 }
 
 // Handler returns the agent-facing HTTP handler (/mcp and /healthz).

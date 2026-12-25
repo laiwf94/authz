@@ -400,6 +400,14 @@ or organization refuses to open and fails every later commit closed (no
 request opens, no grant is used, no new tool is trusted). Neither compacts the
 MVCC, since other key spaces may share it: its owner does.
 
+The MCP gateway takes such a store in `gateway.Options.Approvals`, in
+place of `ApprovalLog`: it then opens, waits on, decides and uses that
+scope's requests and no other's, and its admin API lists and decides
+them. The caller opens the store, with `Config.ApprovalStoreConfig` for
+the configured pending and grant lifetimes, and closes it after the
+gateway, as it does the pin store; giving both a store and a log is
+refused.
+
 Each package's existing tests run again, unchanged, in a child process
 (`TestOnStorage`) whose `New` and `Open` keep everything in a `memstore`,
 one per path so a restart finds what was written. Tests that read, cut,
@@ -4313,6 +4321,34 @@ read, expanded or looked up, does not meet a precondition (412), and its
 token is refused (400). `TestAuthzTenantIsolation` runs 40 inputs of 48
 calls from a fixed seed on every test run, and the target runs in the CI
 fuzz shards.
+
+`FuzzMCPTenantIsolation` (internal/agents/gateway) does the same for the
+MCP admin API: one gateway per scope (the default tenant, acme, globex
+and acme/eng), each over an `approval.OpenStorage` store (given in
+`Options.Approvals`) and a `pins.OpenStorage` store of that scope in one
+registry, each with the same break-glass token and the same named
+approver, carol. Every agent, tool, prompt, argument hash and definition
+hash a scope makes, and every request ID it is given, is filed as its
+marker. The calls are, on the agents' side, opening a request in the
+scope (needing one approval, two, or carol's alone), using the grant of
+any scope's request, and observing a new, changed or reverted definition
+of a tool or prompt (which quarantines it or ends the quarantine); on
+the admin side, listing the scope's requests, reading, approving and
+denying any scope's request as the break-glass admin or as carol with a
+grant of one of a few lengths, listing tools and prompts, and approving
+any scope's tool or prompt with any scope's trusted or pending hash; and
+the clock moving on, past the expiry of some requests and grants. With
+the same row and marker checks, a model of each scope gives every
+answer: another scope's request is 404 to read and decide, cannot be
+used and does not count against the scope's limit of open requests
+(set to 12 so the fuzzer reaches it), another scope's tool or prompt is
+404 to approve and absent from the lists, and another hash does not
+approve the scope's own (409). `TestMCPTenantIsolation` runs 40 inputs
+of 48 calls from a fixed seed on every test run, and checks that grants
+were used, requests decided and definitions approved, not only refused;
+the target runs in the CI fuzz shards. Routing one scope's gateway to
+another scope's approval or pin store fails it. It found no isolation
+bug in the MCP admin API.
 
 ## Event stream (internal/platform/events)
 
