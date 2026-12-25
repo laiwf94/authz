@@ -3,6 +3,8 @@ package mcp
 import (
 	"fmt"
 	"strings"
+
+	pcfg "github.com/laiwf94/authz/internal/platform/config"
 )
 
 // The gateway's environment variables keep their toolgate names, so an
@@ -21,6 +23,19 @@ var gatewayEnv = []string{
 	"STATE_DIR", "SIGNING_KEYS", "ALLOWED_ORIGINS", "POLICY_POLL", "LOG_LEVEL",
 	"TLS_CERT", "TLS_KEY", "TLS_CLIENT_CA", "DRAIN_DELAY", "DRAIN_TIMEOUT",
 	"KEYS_FILE", "SIGNING_ROTATE_EVERY", "SIGNING_OVERLAP",
+	"ADMIN_TOKEN_FILE", "AUDIT_KEY_FILE", "SIGNING_KEYS_FILE",
+}
+
+// secretEnv lists the gateway's secrets. Each may instead be read from the
+// file its _FILE variable names (TOOLGATE_ADMIN_TOKEN_FILE or
+// AUTHZ_MCP_ADMIN_TOKEN_FILE), as a mounted secret is, and that file must
+// pass pcfg.CheckSecretMode.
+var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "AUDIT_KEY", legacyPrefix + "SIGNING_KEYS"}
+
+// withSecretFiles answers a lookup of each of secretEnv with the content of
+// the file its _FILE variable names, read once now.
+func withSecretFiles(getenv func(string) string) (func(string) string, error) {
+	return pcfg.SecretFileEnv(getenv, secretEnv...)
 }
 
 // compatEnv returns a getenv that answers each TOOLGATE_<suffix> lookup with

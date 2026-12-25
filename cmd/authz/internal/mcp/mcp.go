@@ -55,6 +55,16 @@
 //	TOOLGATE_DRAIN_DELAY      AUTHZ_MCP_DRAIN_DELAY      after SIGTERM, how long the admin /readyz answers 503 while requests are still accepted (default 0s)
 //	TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
 //
+// The three secrets, TOOLGATE_ADMIN_TOKEN, TOOLGATE_AUDIT_KEY and
+// TOOLGATE_SIGNING_KEYS, can instead be read from a file named by the same
+// variable with _FILE added (TOOLGATE_ADMIN_TOKEN_FILE or
+// AUTHZ_MCP_ADMIN_TOKEN_FILE, TOOLGATE_AUDIT_KEY_FILE or
+// AUTHZ_MCP_AUDIT_KEY_FILE, TOOLGATE_SIGNING_KEYS_FILE or
+// AUTHZ_MCP_SIGNING_KEYS_FILE), as a mounted secret is. The file must be a
+// regular file that only its owner can change and that other users cannot
+// read (0600 or 0640, see pcfg.CheckSecretMode); setting a secret and its
+// _FILE variable both is an error.
+//
 // Upstream credentials are read from the environment variables the config
 // names in credential_env, exactly as named.
 //
@@ -170,6 +180,16 @@ different values is an error:
   TOOLGATE_DRAIN_DELAY      AUTHZ_MCP_DRAIN_DELAY      after SIGTERM, how long the admin /readyz answers 503
                                                        while requests are still accepted (default 0s)
   TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
+
+The admin token, audit key and signing keys can be read from files instead,
+named by their variable with _FILE added; setting both is an error:
+
+  TOOLGATE_ADMIN_TOKEN_FILE  AUTHZ_MCP_ADMIN_TOKEN_FILE
+  TOOLGATE_AUDIT_KEY_FILE    AUTHZ_MCP_AUDIT_KEY_FILE
+  TOOLGATE_SIGNING_KEYS_FILE AUTHZ_MCP_SIGNING_KEYS_FILE
+
+Each must be a regular file other users can neither change nor read (mode
+0600, or 0640 for the service's group); a looser mode stops the start.
 
 Logs are JSON lines on standard output. SIGHUP reloads the policy; SIGINT or
 SIGTERM drains requests and stops. Exit codes: 0 success, 1 failure (a failed
@@ -337,13 +357,16 @@ func parseKeys(v string) (map[string][]byte, string, error) {
 
 func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: "127.0.0.1:8080", adminAddr: "127.0.0.1:8081", poll: defaultPolicyPoll, signingPol: DefaultSigningPolicy}
+	getenv, err := withSecretFiles(getenv)
+	if err != nil {
+		return c, err
+	}
 	if v := getenv("TOOLGATE_ADDR"); v != "" {
 		c.addr = v
 	}
 	if v := getenv("TOOLGATE_ADMIN_ADDR"); v != "" {
 		c.adminAddr = v
 	}
-	var err error
 	if c.adminToken, err = required(getenv, "TOOLGATE_ADMIN_TOKEN"); err != nil {
 		return c, err
 	}
@@ -855,6 +878,10 @@ func mintRing(getenv func(string) string) (*keys.Ring, error) {
 			return nil, fmt.Errorf("%s: ring %s holds %s keys, want %s", path, keys.RingAgent, r.Alg(), keys.HS256)
 		}
 		return r, nil
+	}
+	getenv, err := withSecretFiles(getenv)
+	if err != nil {
+		return nil, err
 	}
 	ks, active, err := parseKeys(getenv("TOOLGATE_SIGNING_KEYS"))
 	if err != nil {

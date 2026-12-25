@@ -52,6 +52,11 @@
 //	GRANTD_DRAIN_DELAY after SIGTERM, how long /readyz answers 503 while requests are
 //	                   still accepted (default 0s)
 //	GRANTD_DRAIN_TIMEOUT how long in-flight requests may finish after that (default 20s)
+//
+// GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can instead
+// be read from the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE
+// or GRANTD_REPLICATION_KEYS_FILE, which must pass pcfg.CheckSecretMode;
+// setting a secret and its _FILE variable both is an error.
 package serve
 
 import (
@@ -163,6 +168,12 @@ Without a file, configuration comes from the environment, as grantd's did:
                         are still accepted (default 0s)
   GRANTD_DRAIN_TIMEOUT  how long in-flight requests may then finish (default 20s)
 
+GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can be read from
+the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE or
+GRANTD_REPLICATION_KEYS_FILE instead; setting both is an error. Each must be
+a regular file other users can neither change nor read (mode 0600, or 0640
+for the service's group); a looser mode stops the start.
+
 Logs are JSON lines on standard output. SIGINT or SIGTERM drains requests
 and stops. "authz check -serve" validates this environment, and
 "authz check -config file" the file, without starting.
@@ -261,6 +272,11 @@ type config struct {
 func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: ":8080", storage: StorageLog, cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy,
 		maxPending: api.DefaultMaxPendingWrites}
+	// Each secret may be read from the file its _FILE variable names.
+	getenv, err := pcfg.SecretFileEnv(getenv, "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_REPLICATION_KEYS")
+	if err != nil {
+		return c, err
+	}
 	if v := getenv("GRANTD_ADDR"); v != "" {
 		c.addr = v
 	}
@@ -285,7 +301,6 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.auditChk = b
 	}
-	var err error
 	if c.auditRot, err = audit.RotationFromEnv(getenv, "GRANTD_AUDIT_ROTATE_BYTES", "GRANTD_AUDIT_ROTATE_AGE"); err != nil {
 		return c, err
 	}

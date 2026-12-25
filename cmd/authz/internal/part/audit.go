@@ -3,7 +3,6 @@ package part
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -94,12 +93,9 @@ func AuditSigningFromEnv(getenv func(string) string) (AuditSigning, error) {
 	case key != "" && file != "":
 		return out, fmt.Errorf("%s: set by both %s and %s; unset one", AuditSigningKeyEnv, AuditSigningKeyEnv, fileVar)
 	case file != "":
-		b, err := os.ReadFile(file)
-		if err != nil {
+		var err error
+		if key, err = pcfg.ReadSecretFile(file, 0); err != nil {
 			return out, fmt.Errorf("%s: %v", fileVar, err)
-		}
-		if key = strings.TrimSpace(string(b)); key == "" {
-			return out, fmt.Errorf("%s: %s is empty", fileVar, file)
 		}
 	}
 	every := getenv(AuditCheckpointIntervalEnv)

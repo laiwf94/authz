@@ -92,6 +92,10 @@ func TestShipFromEnv(t *testing.T) {
 	caFile := newTLSSink(t, t.TempDir(), shipSecret).caFile
 	notPEM := filepath.Join(dir, "not.pem")
 	os.WriteFile(notPEM, []byte("hello"), 0o600)
+	// A secret file its group may change is refused (pcfg.CheckSecretMode).
+	looseFile := filepath.Join(dir, "loose")
+	os.WriteFile(looseFile, []byte(shipSecret+"\n"), 0o600)
+	os.Chmod(looseFile, 0o660)
 	const logPath = "/var/lib/authz/audit.jsonl"
 
 	a, err := ShipFromEnv(envOf(), "GRANTD_", logPath)
@@ -157,6 +161,7 @@ func TestShipFromEnv(t *testing.T) {
 		{with("AUTHZ_MCP_AUDIT_SHIP_SECRET", "short"), logPath, "AUTHZ_MCP_AUDIT_SHIP_SECRET must be at least 32 bytes"},
 		{with("AUTHZ_MCP_AUDIT_SHIP_SECRET_FILE", secretFile), logPath, "set by both AUTHZ_MCP_AUDIT_SHIP_SECRET and AUTHZ_MCP_AUDIT_SHIP_SECRET_FILE"},
 		{with("AUTHZ_MCP_AUDIT_SHIP_SECRET", "", "AUTHZ_MCP_AUDIT_SHIP_SECRET_FILE", filepath.Join(dir, "missing")), logPath, "AUTHZ_MCP_AUDIT_SHIP_SECRET_FILE: open"},
+		{with("AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET", "", "AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET_FILE", looseFile), logPath, "AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET_FILE: " + looseFile + ": mode 0660 lets others than its owner change the secret"},
 		{with("AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET", "short"), logPath, "AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET must be at least 32 bytes"},
 		{with("AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET", shipSecret), logPath, "AUTHZ_MCP_AUDIT_SHIP_PREVIOUS_SECRET is the same as secret"},
 		{with("AUTHZ_MCP_AUDIT_SHIP_CA_FILE", notPEM), logPath, "AUTHZ_MCP_AUDIT_SHIP_CA_FILE " + notPEM + " holds no PEM certificate"},

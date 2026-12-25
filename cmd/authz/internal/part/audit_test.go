@@ -23,6 +23,10 @@ func TestAuditSigningFromEnv(t *testing.T) {
 	os.WriteFile(keyFile, []byte(skey+"\n"), 0o600)
 	empty := filepath.Join(dir, "empty")
 	os.WriteFile(empty, []byte("\n"), 0o600)
+	// A key file every user may read is refused (pcfg.CheckSecretMode).
+	loose := filepath.Join(dir, "loose.key")
+	os.WriteFile(loose, []byte(skey+"\n"), 0o600)
+	os.Chmod(loose, 0o644)
 	getenv := func(kv ...string) func(string) string {
 		m := map[string]string{}
 		for i := 0; i < len(kv); i += 2 {
@@ -87,6 +91,7 @@ func TestAuditSigningFromEnv(t *testing.T) {
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY", vkey), "AUTHZ_AUDIT_SIGNING_KEY: signing key must have the form"},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY_FILE", filepath.Join(dir, "missing")), "AUTHZ_AUDIT_SIGNING_KEY_FILE: open "},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY_FILE", empty), "AUTHZ_AUDIT_SIGNING_KEY_FILE: " + empty + " is empty"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY_FILE", loose), "AUTHZ_AUDIT_SIGNING_KEY_FILE: " + loose + ": mode 0644 lets every user read the secret"},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY_FILE", filepath.Join(dir, "missing", "..", "empty", "x")), "AUTHZ_AUDIT_SIGNING_KEY_FILE:"},
 		{getenv("AUTHZ_AUDIT_CHECKPOINT_INTERVAL", "1m"), "AUTHZ_AUDIT_CHECKPOINT_INTERVAL: needs AUTHZ_AUDIT_SIGNING_KEY"},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_CHECKPOINT_INTERVAL", "100ms"), "AUTHZ_AUDIT_CHECKPOINT_INTERVAL: 100ms is shorter than the minimum of 1s"},

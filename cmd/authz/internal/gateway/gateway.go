@@ -66,6 +66,12 @@
 //	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no data directory,
 //	                        session file, keys file or tenancy section
 //
+// WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can
+// instead be read from the file named by WICKET_ADMIN_TOKEN_FILE,
+// WICKET_COOKIE_KEYS_FILE or WICKET_REPLICATION_KEYS_FILE, which must pass
+// pcfg.CheckSecretMode; setting a secret and its _FILE variable both is an
+// error.
+//
 // The configuration is reloaded on SIGHUP or POST /admin/reload.
 //
 // With -config file (or AUTHZ_CONFIG), the gateway starts from the gateway
@@ -206,6 +212,12 @@ else comes from the environment:
                           WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE,
                           WICKET_KEYS_FILE or tenancy section
 
+WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can be read
+from the file named by WICKET_ADMIN_TOKEN_FILE, WICKET_COOKIE_KEYS_FILE or
+WICKET_REPLICATION_KEYS_FILE instead; setting both is an error. Each must be a
+regular file other users can neither change nor read (mode 0600, or 0640 for
+the service's group); a looser mode stops the start.
+
 Logs are JSON lines on standard output. SIGHUP or POST /admin/reload reloads
 the configuration; SIGINT or SIGTERM drains requests and stops. Exit codes:
 0 success, 1 a gateway that cannot start or fails, or problems found by
@@ -339,6 +351,11 @@ func replicationError(problems [][2]string) error {
 func loadSettings(getenv func(string) string) (settings, error) {
 	s := settings{addr: ":4180", adminAddr: "127.0.0.1:4181", cookiePol: DefaultCookiePolicy, signingPol: DefaultSigningPolicy,
 		clientPol: DefaultClientPolicy}
+	// Each secret may be read from the file its _FILE variable names.
+	getenv, err := pcfg.SecretFileEnv(getenv, "WICKET_ADMIN_TOKEN", "WICKET_COOKIE_KEYS", "WICKET_REPLICATION_KEYS")
+	if err != nil {
+		return s, err
+	}
 	if s.configPath = getenv("WICKET_CONFIG"); s.configPath == "" {
 		return s, errors.New("WICKET_CONFIG is required")
 	}
@@ -395,7 +412,6 @@ func loadSettings(getenv func(string) string) (settings, error) {
 		return s, errors.New("set WICKET_DATA_DIR or WICKET_SESSION_FILE, not both: the data directory holds the sessions")
 	}
 	s.auditLog = getenv("WICKET_AUDIT_LOG")
-	var err error
 	if s.auditRot, err = audit.RotationFromEnv(getenv, "WICKET_AUDIT_ROTATE_BYTES", "WICKET_AUDIT_ROTATE_AGE"); err != nil {
 		return s, err
 	}

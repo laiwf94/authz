@@ -37,21 +37,28 @@ func TestSectionHasEveryVariable(t *testing.T) {
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		shipMembers[name] = true
 	}
-	members := map[string]bool{}
+	members, secrets := map[string]bool{}, map[string]bool{}
 	st := reflect.TypeFor[Settings]()
 	for i := range st.NumField() {
 		name, _, _ := strings.Cut(st.Field(i).Tag.Get("json"), ",")
 		members[name] = true
+		secrets[name] = st.Field(i).Type == reflect.TypeFor[pcfg.Secret]()
 	}
 	var stderr bytes.Buffer
 	Run(context.Background(), []string{"-h"}, env(nil), nil, io.Discard, &stderr)
 	seen := map[string]bool{}
+	files := 0
 	for _, v := range regexp.MustCompile(`\bWICKET_[A-Z_]+\b`).FindAllString(stderr.String(), -1) {
 		if v == "WICKET_CONFIG" || seen[v] {
 			continue
 		}
 		seen[v] = true
 		name := strings.ToLower(strings.TrimPrefix(v, "WICKET_"))
+		if base, ok := strings.CutSuffix(name, "_file"); ok && secrets[base] {
+			// A secret's _FILE spelling sets the same member.
+			files++
+			continue
+		}
 		if sub, ok := strings.CutPrefix(name, "audit_ship_"); ok {
 			// The WICKET_AUDIT_SHIP_ variables are the members of audit_ship.
 			if !members["audit_ship"] || !shipMembers[sub] {
@@ -63,7 +70,10 @@ func TestSectionHasEveryVariable(t *testing.T) {
 			t.Errorf("%s has no member in the gateway section", v)
 		}
 	}
-	if len(seen) != 27+len(shipMembers) {
+	if files != 3 {
+		t.Errorf("%d _FILE spellings of secrets documented, want 3 (admin_token, cookie_keys, replication_keys)", files)
+	}
+	if len(seen)-files != 27+len(shipMembers) {
 		t.Errorf("%d WICKET_ settings documented, want 27 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
 	}
 }

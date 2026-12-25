@@ -618,6 +618,23 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Secrets from files, and only from files other users cannot read** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  Every secret variable of the earlier binaries can now be read from a
+  file named by the same variable with `_FILE` added, as a mounted secret
+  is: `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE` and
+  `TOOLGATE_SIGNING_KEYS_FILE` (or their `AUTHZ_MCP_` names),
+  `GRANTD_API_KEYS_FILE`, `GRANTD_TOKEN_KEY_FILE`,
+  `GRANTD_REPLICATION_KEYS_FILE`, `WICKET_ADMIN_TOKEN_FILE`,
+  `WICKET_COOKIE_KEYS_FILE` and `WICKET_REPLICATION_KEYS_FILE`; setting both spellings is an error. Every
+  secret file, including `{"file": ...}` secrets in the configuration file,
+  the `AUTHZ_*_FILE` overrides, `AUTHZ_AUDIT_SIGNING_KEY_FILE` and the audit
+  shipping secrets, must now be a regular file that only its owner can
+  change and other users cannot read (0600, or 0640 for the service's
+  group); a looser mode stops the start with an error naming the file, its
+  mode and the `chmod` that fixes it. **Upgrade note:** a secret file
+  mounted world-readable (Kubernetes' default `defaultMode` is 0644) must
+  be mounted with `defaultMode: 0440` (and `fsGroup`) or `0400`. See
+  docs/OPERATIONS.md, "Secrets in files".
 - **Security assurance: stricter path and host allow-lists, checked against independent oracles** ([#102](https://github.com/laiwf94/authz/issues/102)).
   `x-path-prefix` and `x-allowed-hosts` are fuzzed in CI against a POSIX
   path resolver and an RFC 3986 parser written only for the tests. What the

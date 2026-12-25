@@ -161,6 +161,42 @@ development machine: 23,064 forward-auths, 40,859 checks and 37,353 MCP
 calls). With the overlap cut to one second, the same test fails within two
 seconds with refused cookies and consistency tokens.
 
+## Secrets in files
+
+Every secret can be kept out of the environment in a file, as container
+platforms mount secrets. In the configuration file a secret is
+`{"file": "/run/secrets/name"}`; every secret variable also has a `_FILE`
+spelling that names the file instead of holding the value:
+
+| subcommand | variables |
+|---|---|
+| serve | `GRANTD_API_KEYS_FILE`, `GRANTD_TOKEN_KEY_FILE`, `GRANTD_REPLICATION_KEYS_FILE` |
+| gateway | `WICKET_ADMIN_TOKEN_FILE`, `WICKET_COOKIE_KEYS_FILE`, `WICKET_REPLICATION_KEYS_FILE` |
+| mcp | `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE`, `TOOLGATE_SIGNING_KEYS_FILE` (or `AUTHZ_MCP_…_FILE`) |
+| all | `AUTHZ_AUDIT_SIGNING_KEY_FILE`, `…_AUDIT_SHIP_SECRET_FILE`, `…_AUDIT_SHIP_PREVIOUS_SECRET_FILE`, and the `AUTHZ_<SECTION>_<MEMBER>_FILE` override of every secret member |
+
+Surrounding white space is trimmed, so a trailing newline does no harm; an
+empty file, or a variable set together with its `_FILE` spelling, stops
+the start.
+
+A secret file must be a regular file (a symbolic link to one is followed,
+as Kubernetes mounts secrets) that only its owner can change and other
+users cannot read: mode 0600 or 0400, or 0640 or 0440 to let the service's
+group read a file root owns. Group or world write, or world read, stops the
+start with the file, its mode and the fix:
+
+```
+authz mcp: TOOLGATE_ADMIN_TOKEN_FILE: /run/secrets/admin: mode 0644 lets every user read the secret; chmod o-r /run/secrets/admin (0600 or 0640)
+```
+
+In Kubernetes, mount secrets with `defaultMode: 0440` and a pod
+`securityContext.fsGroup` the process runs under (or `defaultMode: 0400`
+with the process's own user), since the default of 0644 is refused. Docker
+swarm mounts secrets 0444 unless a service's `secrets` entry sets `mode`
+(0400, or 0440 with a `gid`); Compose without swarm bind-mounts the file
+from the host, so set its mode there. On Windows only the regular-file
+check applies.
+
 ## Configuration changes
 
 `authz serve`, `authz gateway` and `authz mcp serve` started with `-config

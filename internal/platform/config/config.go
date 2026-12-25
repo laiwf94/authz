@@ -359,7 +359,17 @@ type loader struct {
 }
 
 func (l *loader) read(path string, limit int64) ([]byte, error) {
-	b, err := readLimited(path, limit)
+	return l.record(path, limit, readLimited)
+}
+
+// readSecret is read for a secret file, which CheckSecretMode must accept.
+func (l *loader) readSecret(path string) ([]byte, error) {
+	return l.record(path, MaxSecretBytes, readSecret)
+}
+
+// record reads path with readFn and keeps it as one of the sources.
+func (l *loader) record(path string, limit int64, readFn func(string, int64) ([]byte, error)) ([]byte, error) {
+	b, err := readFn(path, limit)
 	src := Source{Path: path, limit: limit}
 	if err != nil {
 		src.Err = err.Error()
@@ -401,7 +411,7 @@ func (l *loader) resolve(v reflect.Value, path string, r *report) {
 				r.errorf(path, "environment variable %s is empty or unset", s.Env)
 			}
 		case s.File != "":
-			b, err := l.read(s.File, MaxSecretBytes)
+			b, err := l.readSecret(s.File)
 			if err != nil {
 				r.errorf(path, "%v", err)
 			} else if s.value = strings.TrimSpace(string(b)); s.value == "" {

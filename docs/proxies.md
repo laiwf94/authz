@@ -59,8 +59,12 @@ The main image (the root `Dockerfile`) contains the same binary, so
   `WICKET_CONFIG`, `WICKET_COOKIE_KEYS`, `WICKET_SIGNING_KEYS`,
   `WICKET_SESSION_FILE`, `WICKET_ADDR`, `WICKET_ADMIN_ADDR`,
   `WICKET_ADMIN_TOKEN`, `WICKET_TRUSTED_PROXIES`, `WICKET_LOGIN_RATE` and
-  `WICKET_LOG_LEVEL`. `authz gateway -h` describes each one. One variable
-  is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
+  `WICKET_LOG_LEVEL`. `authz gateway -h` describes each one. The
+  secrets can now also be read from a file, as a mounted secret is:
+  `WICKET_ADMIN_TOKEN_FILE`, `WICKET_COOKIE_KEYS_FILE` and
+  `WICKET_REPLICATION_KEYS_FILE` name it, and the file must be one other
+  users can neither change nor read (mode 0600, or 0640 for the service's
+  group). One variable is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
   hash-chained audit log, which then also receives every audit event as a
   typed record (see "One audit log" in docs/DESIGN.md), and with it
   `WICKET_AUDIT_ROTATE_BYTES` and `WICKET_AUDIT_ROTATE_AGE` cut that log

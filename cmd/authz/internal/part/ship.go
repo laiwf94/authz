@@ -315,11 +315,11 @@ func ShipFromEnv(getenv func(string) string, prefix, auditLog string) (AuditShip
 		case direct != "" && file != "":
 			return AuditShip{}, fmt.Errorf("%s: set by both %s and %s%s; unset one", name(s.member), name(s.member), name(s.member), pcfg.SecretFileSuffix)
 		case file != "":
-			b, err := os.ReadFile(file)
+			v, err := pcfg.ReadSecretFile(file, 0)
 			if err != nil {
 				return AuditShip{}, fmt.Errorf("%s%s: %v", name(s.member), pcfg.SecretFileSuffix, err)
 			}
-			*s.v, *s.set = strings.TrimSpace(string(b)), true
+			*s.v, *s.set = v, true
 		case direct != "":
 			*s.v, *s.set = strings.TrimSpace(direct), true
 		}
