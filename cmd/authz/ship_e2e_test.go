@@ -212,6 +212,14 @@ func TestRunShipsAuditThroughRestart(t *testing.T) {
 	if sink.head("node-1") != acked {
 		t.Fatal("a sink that is down stored records")
 	}
+	// The restart's records may reach the log a moment after the
+	// requests that made them return; until they do, the sink already
+	// holds everything the log does and waitShipped would return at once.
+	for deadline := time.Now().Add(15 * time.Second); records(t, chain) <= acked; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the log holds %d records after the restart, the sink acknowledged %d before it", records(t, chain), acked)
+		}
+	}
 	sink.down.Store(false)
 	waitShipped("after the sink came back")
 	if b := sink.batches("node-1")[before]; b.First != acked+1 {
