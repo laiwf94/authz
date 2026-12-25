@@ -52,7 +52,9 @@ func TestCheckSecretMode(t *testing.T) {
 		{0o602, "lets others than its owner change the secret"},
 		{0o666, "lets others than its owner change the secret"}, // writing is the worse of the two
 	} {
-		p := secretAt(t, dir, "s", value, tc.perm)
+		// A file per mode: a read-only one cannot be written again unless
+		// the test runs as root.
+		p := secretAt(t, dir, "s"+octal(tc.perm), value, tc.perm)
 		got, err := ReadSecretFile(p, 0)
 		if tc.want == "" {
 			if err != nil || got != value {
