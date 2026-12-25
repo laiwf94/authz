@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
@@ -42,6 +44,79 @@ type sessionStorage struct {
 	// mvcc is the disk store under data_dir that holds the sessions; nil
 	// without data_dir.
 	mvcc storage.MVCC
+	// scopes holds the store of every scope other than the default
+	// tenant's that the gateway has opened; nil without tenancy.
+	scopes *scopeSessions
+}
+
+// sessionsOf returns the store of scope sc: sessions for the zero scope
+// and the default tenant's, else the scope's, opened the first time.
+// Without tenancy only the default tenant has sessions.
+func (ss *sessionStorage) sessionsOf(sc tenant.Scope) (*session.Store, error) {
+	if sc == (tenant.Scope{}) || sc == ss.def {
+		return ss.sessions, nil
+	}
+	if ss.scopes == nil {
+		return nil, fmt.Errorf("%w: scope %s: this gateway has no tenancy", tenant.ErrNotFound, sc)
+	}
+	return ss.scopes.get(sc)
+}
+
+// eachSessions calls fn with every store the gateway has open, the
+// default tenant's first, which it names with the zero scope.
+func (ss *sessionStorage) eachSessions(fn func(tenant.Scope, *session.Store)) {
+	fn(tenant.Scope{}, ss.sessions)
+	if ss.scopes != nil {
+		ss.scopes.each(fn)
+	}
+}
+
+// scopeSessions opens the session store of each scope other than the
+// default tenant's once, and keeps it. It is the server's
+// Tenancy.Sessions, so the server, a leader storing its followers'
+// touches and a follower taking in replicated batches all use one store
+// a scope. The server closes the stores it was given; closing a store
+// over a tenant.Store closes nothing it holds, so the store stays usable
+// for whoever still has it.
+type scopeSessions struct {
+	open func(tenant.Scope) (*session.Store, error)
+	mu   sync.Mutex
+	m    map[tenant.Scope]*session.Store
+}
+
+func newScopeSessions(open func(tenant.Scope) (*session.Store, error)) *scopeSessions {
+	return &scopeSessions{open: open, m: map[tenant.Scope]*session.Store{}}
+}
+
+// get returns sc's store, opening it the first time. A failed open is not
+// kept, so the next call tries again. The scope must be usable: a store
+// is not opened for a scope the registry does not hold or has disabled.
+func (s *scopeSessions) get(sc tenant.Scope) (*session.Store, error) {
+	if err := sc.Validate(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.m[sc]; st != nil {
+		return st, nil
+	}
+	st, err := s.open(sc)
+	if err != nil {
+		return nil, err
+	}
+	s.m[sc] = st
+	return st, nil
+}
+
+// each calls fn with every open store, in no particular order.
+func (s *scopeSessions) each(fn func(tenant.Scope, *session.Store)) {
+	s.mu.Lock()
+	list := make(map[tenant.Scope]*session.Store, len(s.m))
+	maps.Copy(list, s.m)
+	s.mu.Unlock()
+	for sc, st := range list {
+		fn(sc, st)
+	}
 }
 
 // close closes the gateway's sessions and the MVCC under them. The server
@@ -107,7 +182,10 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 
 // openTenancy registers the tenants of cfg's tenancy section in m, with
 // the providers and apps each one seeds, and opens the default tenant's
-// sessions in it.
+// sessions in it. With timeouts.Follower, m is a follower's copy of its
+// leader's store: nothing is registered, since the leader did that and
+// the copy cannot be written, and every scope's sessions are opened as a
+// follower's.
 func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string, timeouts session.Options) (*sessionStorage, error) {
 	ten, publicURL := &cfg.Tenancy, cfg.PublicURL
 	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers}})
@@ -118,8 +196,10 @@ func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string,
 	if err != nil {
 		return nil, err
 	}
-	if err := seedTenants(ts, objs, cfg); err != nil {
-		return nil, err
+	if !timeouts.Follower {
+		if err := seedTenants(ts, objs, cfg); err != nil {
+			return nil, err
+		}
 	}
 	ss := &sessionStorage{tenants: ts, objects: objs, def: tenant.In(ten.Default())}
 	o := timeouts
@@ -139,12 +219,17 @@ func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string,
 	}
 	// Each tenant is served with its own providers and apps composed
 	// with the file (objs.Config); the server builds them again after a
-	// write to them (serve wires objs.OnChange to TenantChanged).
-	ss.tenancy = &server.Tenancy{Resolver: rv, Sessions: func(sc tenant.Scope) (*session.Store, error) {
+	// write to them (serve wires objs.OnChange to TenantChanged, and a
+	// follower calls it for each tenant a replicated batch changed).
+	ss.scopes = newScopeSessions(func(sc tenant.Scope) (*session.Store, error) {
+		if err := ts.Usable(sc); err != nil {
+			return nil, err
+		}
 		o := timeouts
 		o.Storage, o.Scope = ts, sc
 		return session.Open(o)
-	}, Config: objs.Config, Objects: objs}
+	})
+	ss.tenancy = &server.Tenancy{Resolver: rv, Sessions: ss.scopes.get, Config: objs.Config, Objects: objs}
 	return ss, nil
 }
 

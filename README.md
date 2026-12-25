@@ -215,7 +215,10 @@ leader's `WICKET_COOKIE_KEYS` and `WICKET_SIGNING_KEYS` answers `/auth` and
 `/auth/envoy/` from a copy of the leader's sessions in memory. It sends its
 lookups' touches to the leader and redirects sign-in, logout and every
 other write there with a `307`. Point the proxy's forward-auth at a
-follower beside it and the login routes at the leader.
+follower beside it and the login routes at the leader. A follower given
+the leader's `tenancy` section serves every tenant and organization,
+`/t/acme/auth` included, and picks up a tenant's own providers and apps
+as soon as the leader stores them.
 
 ```console
 $ WICKET_DATA_DIR=/var/lib/gateway WICKET_REPLICATION_KEYS=$RK authz gateway          # leader

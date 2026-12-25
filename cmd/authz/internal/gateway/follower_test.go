@@ -398,16 +398,6 @@ func TestFollowerRefused(t *testing.T) {
 		!strings.Contains(err.Error(), "following "+plain.public) {
 		t.Fatalf("a gateway that serves no replication: %v", err)
 	}
-	// A tenancy section is refused once the configuration is read.
-	cfg := filepath.Join(dir, "tenancy.json")
-	os.WriteFile(cfg, []byte(`{"public_url": "https://auth.example.com",
-	  "providers": [{"id": "corp", "type": "oidc", "issuer": "https://idp.example.com", "client_id": "c", "client_secret_env": "CORP_SECRET"}],
-	  "apps": [{"id": "app", "hosts": ["app.example.com"], "providers": ["corp"], "allow": {"any_user": true}}],
-	  "tenancy": {"host_suffix": ".auth.example.com"}}`), 0o600)
-	if _, err := startPart(t, with(map[string]string{"WICKET_CONFIG": cfg, "WICKET_FOLLOW": leader.public, "WICKET_REPLICATION_KEYS": replKey}), nil); err == nil ||
-		!strings.Contains(err.Error(), "tenancy") {
-		t.Fatalf("a follower with tenancy: %v", err)
-	}
 }
 
 // The replication variables and the section members follow the same
@@ -469,6 +459,11 @@ func TestReplicationSettings(t *testing.T) {
 	if len(r.Problems) != 0 {
 		t.Fatal(r.Problems)
 	}
+	// A follower takes a tenancy section: the leader's, which it serves
+	// from its copy.
+	if ps := check(good + `, "tenancy": {"host_suffix": "auth.example.com"}`); len(ps) != 0 {
+		t.Fatalf("a follower with tenancy: %v", ps)
+	}
 	st, err := sectionSettings(pcfg.Get[Settings](r.Config, SectionName))
 	if err != nil || st.follow != "https://leader:4180" || len(st.replKeys) != 1 || st.replKeys[0] != replKey {
 		t.Fatalf("section settings: %+v, %v", st, err)
@@ -478,7 +473,6 @@ func TestReplicationSettings(t *testing.T) {
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}`:                                                      "$.gateway.signing_keys",
 		`"replication_keys": {"env": "RK"}`:                                                                                       "$.gateway.replication_keys",
 		good + `, "data_dir": "` + dir + `"`:                                                                                      "$.gateway.data_dir",
-		good + `, "tenancy": {"host_suffix": ".auth.example.com"}`:                                                                "$.gateway.tenancy",
 		`"follow": "nope", "replication_keys": {"env": "RK"}, "signing_keys": [` + string(keyJSON) + `]`:                          "$.gateway.follow",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "SHORT"}, "signing_keys": [` + string(keyJSON) + `]`:        "$.gateway.replication_keys",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}, "keys_file": "` + filepath.Join(dir, "k.json") + `"`: "$.gateway.keys_file",

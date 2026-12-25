@@ -9,9 +9,12 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,8 +45,14 @@ import (
 // opens cookies with the leader's cookie_keys and signs upstream tokens
 // with its signing_keys, so a follower is configured with the same keys
 // and cannot use a keys_file, whose rings rotate in each process.
-// Gateways with a tenancy section keep the sessions of many scopes, which
-// followers do not serve yet.
+//
+// With a tenancy section, the same as its leader's, a follower serves
+// every tenant and organization from the copy: the registry, each scope's
+// sessions and each tenant's own providers and apps. Each replicated
+// batch is taken in by the session store of every scope the follower has
+// opened, and a tenant whose providers or apps the batch changed is built
+// again at its next request (server.TenantChanged). Touches are sent per
+// scope; the leader stores them in the scope's sessions.
 
 // ReplicationPath is where a leader serves its replication stream and
 // checkpoints, and where a follower asks for them.
@@ -51,8 +60,11 @@ const ReplicationPath = "/v1/replication"
 
 // TouchesPath is where a leader takes its followers' touches: POST with
 // one of the replication keys as the bearer token and a JSON body
-// {"touches": [{"id": "...", "at": "RFC 3339 time"}]}, answered with
-// {"stored": n}.
+// {"tenant": "...", "org": "...", "touches": [{"id": "...", "at": "RFC
+// 3339 time"}]}, answered with {"stored": n}. Without tenant the touches
+// are of the default tenant's sessions; a scope the leader does not hold,
+// or holds disabled, is answered with 404 and code unknown_scope, and the
+// follower drops those touches.
 const TouchesPath = ReplicationPath + "/touches"
 
 // MaxTouches is the most touches one request to TouchesPath may carry;
@@ -105,9 +117,6 @@ func replicationProblems(follow string, keys []string, dataDir, sessionFile, key
 	return out
 }
 
-// tenancyProblem is what a follower's tenancy section is refused with.
-const tenancyProblem = "followers serve a gateway without tenancy for now; remove the tenancy section or follow"
-
 // checkLeaderURL accepts an http or https base URL with a host and no
 // credentials, query or fragment.
 func checkLeaderURL(v string) error {
@@ -136,15 +145,26 @@ func newReplicationServer(m storage.MVCC, keys []string, log *slog.Logger) (*rep
 	return replication.NewServer(replication.ServerOptions{Source: m, Tokens: keys, Logger: log.With("component", "replication")})
 }
 
-// touchesRequest is the body of a request to TouchesPath.
+// touchesRequest is the body of a request to TouchesPath: touches of the
+// sessions of one scope, the default tenant's when Tenant is empty.
 type touchesRequest struct {
+	Tenant  string          `json:"tenant,omitempty"`
+	Org     string          `json:"org,omitempty"`
 	Touches []session.Touch `json:"touches"`
 }
 
+// scope is the scope the request's touches are of; the zero scope is the
+// default tenant's.
+func (r touchesRequest) scope() tenant.Scope { return tenant.InOrg(r.Tenant, r.Org) }
+
+// codeUnknownScope is the error code of touches of a scope the leader does
+// not serve.
+const codeUnknownScope = "unknown_scope"
+
 // leaderHandler puts the replication stream and the touches endpoint in
 // front of the gateway's public handler.
-func leaderHandler(public http.Handler, repl *replication.Server, sessions *session.Store, reg *metrics.Registry, log *slog.Logger) http.Handler {
-	stored := reg.Counter("wicket_follower_touches_stored_total", "", "Touches from followers that moved a session's last-seen time forward.")
+func leaderHandler(public http.Handler, repl *replication.Server, stored *sessionStorage, reg *metrics.Registry, log *slog.Logger) http.Handler {
+	touched := reg.Counter("wicket_follower_touches_stored_total", "", "Touches from followers that moved a session's last-seen time forward.")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ReplicationPath:
@@ -176,13 +196,27 @@ func leaderHandler(public http.Handler, repl *replication.Server, sessions *sess
 				replError(w, http.StatusRequestEntityTooLarge, "too_many", fmt.Sprintf("at most %d touches a request", MaxTouches))
 				return
 			}
+			if req.Tenant == "" && req.Org != "" {
+				replError(w, http.StatusBadRequest, "invalid", "an org needs its tenant")
+				return
+			}
+			sessions, err := stored.sessionsOf(req.scope())
+			if err != nil {
+				if errors.Is(err, tenant.ErrNotFound) || errors.Is(err, tenant.ErrDisabled) || errors.Is(err, tenant.ErrInvalid) {
+					replError(w, http.StatusNotFound, codeUnknownScope, fmt.Sprintf("this gateway does not serve the sessions of %s", req.scope()))
+					return
+				}
+				log.Error("opening the sessions of followers' touches failed", "scope", req.scope().String(), "error", err.Error())
+				replError(w, http.StatusServiceUnavailable, "unavailable", "the sessions could not be opened")
+				return
+			}
 			n, err := sessions.Touch(req.Touches)
 			if err != nil {
 				log.Error("storing followers' touches failed", "error", err.Error())
 				replError(w, http.StatusServiceUnavailable, "unavailable", "the sessions could not be written")
 				return
 			}
-			stored.Add(uint64(n))
+			touched.Add(uint64(n))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]int{"stored": n})
 		default:
@@ -198,12 +232,11 @@ func replError(w http.ResponseWriter, status int, code, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": msg}})
 }
 
-// servedByFollower reports whether a follower answers r on its public
-// listener: forward-auth and what only reads, the health check, the key
-// sets, SAML metadata and the sessions page. Everything else is the
-// leader's.
-func servedByFollower(r *http.Request) bool {
-	p := r.URL.Path
+// servedByFollower reports whether a follower answers r, whose path
+// below its scope's prefix is p, on its public listener: forward-auth and
+// what only reads, the health check, the key sets, SAML metadata and the
+// sessions page. Everything else is the leader's.
+func servedByFollower(r *http.Request, p string) bool {
 	if p == "/auth" || strings.HasPrefix(p, "/auth/envoy/") {
 		return true
 	}
@@ -219,11 +252,27 @@ func servedByFollower(r *http.Request) bool {
 }
 
 // followerPublic answers what a follower serves with h and redirects the
-// rest to the same path and query on the leader.
-func followerPublic(h http.Handler, leader string, reg *metrics.Registry) http.Handler {
+// rest to the same path and query on the leader. With tenancy, rv
+// resolves each request's scope first, so a route is known by its path
+// below the scope's prefix (/t/acme/auth is forward-auth); a request
+// whose scope does not resolve is refused by h as the leader would refuse
+// it.
+func followerPublic(h http.Handler, leader string, rv *tenant.Resolver, reg *metrics.Registry) http.Handler {
 	redirects := reg.Counter("wicket_follower_redirects_total", "", "Requests a follower redirected to its leader.")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if servedByFollower(r) {
+		p := r.URL.Path
+		if rv != nil {
+			_, rest, err := rv.Resolve(r)
+			if err != nil {
+				h.ServeHTTP(w, r)
+				return
+			}
+			// rest is a tail of the escaped path.
+			if u, err := url.PathUnescape(rest); err == nil {
+				p = u
+			}
+		}
+		if servedByFollower(r, p) {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -254,17 +303,20 @@ type followed struct {
 	run    *replication.Running
 	stored *sessionStorage
 	head   atomic.Uint64 // the leader's head in the latest heartbeat
+	// tenants follows which tenants' own providers and apps the
+	// replicated batches change; nil without tenancy.
+	tenants *tenantWatch
 }
 
 // startFollower streams the leader's store into a copy in memory, waits
 // until it has caught up with the leader's head as the first heartbeat
 // gave it, and opens the default tenant's sessions over it as a
-// follower's. The stream runs until ctx ends or the sessions are closed,
-// or stops with an error retrying cannot fix, which done reports.
-func startFollower(ctx context.Context, st settings, cfg *config.Config, now func() time.Time, log *slog.Logger) (*followed, error) {
-	if cfg.Tenancy.Enabled() {
-		return nil, errors.New("tenancy: " + tenancyProblem)
-	}
+// follower's, with, under a tenancy section, the registry, the tenants'
+// own providers and apps and each scope's sessions as they are first
+// asked for. The stream runs until ctx ends or the sessions are closed,
+// or stops with an error retrying cannot fix, which done reports. getenv
+// resolves the client_secret_env of the tenants' own providers.
+func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv func(string) string, now func() time.Time, log *slog.Logger) (*followed, error) {
 	fl := &followed{leader: leaderURL(st.follow)}
 	client := &replication.Client{URL: fl.leader + ReplicationPath, Token: st.replKeys[0],
 		OnRetry: func(err error, wait time.Duration) {
@@ -278,11 +330,22 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, now fun
 		return m, nil
 	}
 	f := replication.NewFollower(client, memstore.New(), restore)
-	var sessions atomic.Pointer[session.Store]
+	var stored atomic.Pointer[sessionStorage]
 	takeIn := func() {
-		if s := sessions.Load(); s != nil {
-			if _, err := s.Sync(); err != nil {
-				log.Error("taking in replicated sessions failed", "error", err.Error())
+		ss := stored.Load()
+		if ss == nil {
+			return
+		}
+		ss.eachSessions(func(sc tenant.Scope, s *session.Store) {
+			if _, err := s.Sync(); err != nil && !errors.Is(err, tenant.ErrNotFound) && !errors.Is(err, tenant.ErrDisabled) {
+				// A scope the leader removed or disabled is refused by
+				// the resolver; its sessions need no taking in.
+				log.Error("taking in replicated sessions failed", "scope", scopeName(sc), "error", err.Error())
+			}
+		})
+		if fl.tenants != nil {
+			if err := fl.tenants.scan(); err != nil {
+				log.Error("reading the tenants a replicated batch changed failed", "error", err.Error())
 			}
 		}
 	}
@@ -310,12 +373,10 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, now fun
 		run.Stop()
 		return f.Store().Close()
 	}
-	ts, err := tenant.New(f.View(), tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers}})
-	var s *session.Store
-	if err == nil {
-		s, err = session.Open(session.Options{Storage: ts, Scope: tenant.In(cfg.Tenancy.Default()), Follower: true, Now: now,
-			IdleTimeout: time.Duration(cfg.Session.IdleTimeout), AbsoluteTimeout: time.Duration(cfg.Session.AbsoluteTimeout)})
-	}
+	// The registry and every row a follower reads are in the copy;
+	// openTenancy writes nothing to it with Follower set.
+	ss, err := openTenancy(f.View(), cfg, getenv, session.Options{Follower: true, Now: now,
+		IdleTimeout: time.Duration(cfg.Session.IdleTimeout), AbsoluteTimeout: time.Duration(cfg.Session.AbsoluteTimeout)})
 	if err != nil {
 		closeAll()
 		if errors.Is(err, replication.ErrReadOnly) {
@@ -323,16 +384,124 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, now fun
 		}
 		return nil, fmt.Errorf("opening the follower's sessions: %w", err)
 	}
-	sessions.Store(s)
-	if _, err := s.Sync(); err != nil {
-		s.Close()
-		closeAll()
-		return nil, fmt.Errorf("opening the follower's sessions: %w", err)
+	ss.closeStore = closeAll
+	if ss.tenancy != nil {
+		fl.tenants = newTenantWatch(f.View(), ss.tenants)
 	}
-	fl.stored = &sessionStorage{sessions: s, closeStore: closeAll}
-	log.Info("caught up with the leader", "leader", fl.leader, "revision", uint64(f.Store().Head()), "sessions", s.Len(),
-		"seconds", time.Since(start).Seconds())
+	stored.Store(ss)
+	// What the stream applied between opening the stores and storing
+	// them is taken in now; Sync is idempotent.
+	var syncErr error
+	ss.eachSessions(func(_ tenant.Scope, s *session.Store) {
+		if _, err := s.Sync(); err != nil {
+			syncErr = errors.Join(syncErr, err)
+		}
+	})
+	if syncErr != nil {
+		ss.close()
+		return nil, fmt.Errorf("opening the follower's sessions: %w", syncErr)
+	}
+	fl.stored = ss
+	log.Info("caught up with the leader", "leader", fl.leader, "revision", uint64(f.Store().Head()), "sessions", ss.sessions.Len(),
+		"tenancy", ss.tenancy != nil, "seconds", time.Since(start).Seconds())
 	return fl, nil
+}
+
+// scopeName names a scope in logs: the zero scope is the default tenant.
+func scopeName(sc tenant.Scope) string {
+	if sc == (tenant.Scope{}) {
+		return "default"
+	}
+	return sc.String()
+}
+
+// tenantWatch reads a follower's copy for the tenants whose own
+// providers and apps (storage.SpaceConfig) the replicated batches changed,
+// and tells the server, which builds each again at its next request.
+type tenantWatch struct {
+	m  storage.MVCC
+	ts *tenant.Store
+	mu sync.Mutex
+	// after is the revision read up to; batches after it are read next.
+	after storage.Revision
+	// changed is server.TenantChanged once the server exists.
+	changed func(tenantID string)
+}
+
+func newTenantWatch(m storage.MVCC, ts *tenant.Store) *tenantWatch {
+	return &tenantWatch{m: m, ts: ts, after: m.Head()}
+}
+
+// notify calls fn with every tenant the batches applied from now on
+// change.
+func (w *tenantWatch) notify(fn func(tenantID string)) {
+	w.mu.Lock()
+	w.changed = fn
+	w.mu.Unlock()
+}
+
+// tenantWatchPage is how many batches scan reads at a time.
+const tenantWatchPage = 256
+
+// scan reads the batches applied since the last scan. When the copy no
+// longer holds them, because a checkpoint replaced its history, every
+// tenant in the registry is taken to have changed.
+func (w *tenantWatch) scan() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	head := w.m.Head()
+	changed := map[string]bool{}
+	for w.after < head {
+		if w.after < w.m.MinRevision() {
+			return w.allChangedLocked(head)
+		}
+		batches, err := w.m.Changes(w.after, tenantWatchPage)
+		if errors.Is(err, storage.ErrCompacted) {
+			return w.allChangedLocked(head)
+		}
+		if err != nil {
+			return err
+		}
+		if len(batches) == 0 {
+			break
+		}
+		for _, b := range batches {
+			scopes, err := tenant.ScopesIn(b, storage.SpaceConfig)
+			if err != nil {
+				return err
+			}
+			for _, sc := range scopes {
+				changed[sc.Tenant] = true
+			}
+			w.after = b.Revision
+		}
+	}
+	if w.after < head {
+		w.after = head
+	}
+	if w.changed != nil {
+		for _, id := range slices.Sorted(maps.Keys(changed)) {
+			w.changed(id)
+		}
+	}
+	return nil
+}
+
+// allChangedLocked tells the server that every tenant changed, and reads
+// on from head.
+func (w *tenantWatch) allChangedLocked(head storage.Revision) error {
+	w.after = head
+	if w.changed == nil {
+		return nil
+	}
+	list, err := w.ts.Tenants()
+	if err != nil {
+		return err
+	}
+	for _, t := range list {
+		w.changed(t.ID)
+	}
+	return nil
 }
 
 // done is closed when the stream stops; err says why.
@@ -351,19 +520,20 @@ func (fl *followed) ready() http.Handler {
 	})
 }
 
-// touchSender sends a follower's touches to its leader.
+// touchSender sends a follower's touches to its leader, a request per
+// scope.
 type touchSender struct {
-	url      string
-	key      string
-	client   *http.Client
-	sessions *session.Store
-	log      *slog.Logger
-	sent     *metrics.Counter
-	failed   *metrics.Counter
+	url    string
+	key    string
+	client *http.Client
+	stored *sessionStorage
+	log    *slog.Logger
+	sent   *metrics.Counter
+	failed *metrics.Counter
 }
 
-func newTouchSender(leader, key string, sessions *session.Store, reg *metrics.Registry, log *slog.Logger) *touchSender {
-	return &touchSender{url: leader + TouchesPath, key: key, client: &http.Client{Timeout: 10 * time.Second}, sessions: sessions, log: log,
+func newTouchSender(leader, key string, stored *sessionStorage, reg *metrics.Registry, log *slog.Logger) *touchSender {
+	return &touchSender{url: leader + TouchesPath, key: key, client: &http.Client{Timeout: 10 * time.Second}, stored: stored, log: log,
 		sent:   reg.Counter("wicket_follower_touches_sent_total", "", "Touches a follower sent to its leader."),
 		failed: reg.Counter("wicket_follower_touch_failures_total", "", "Sends of touches to the leader that failed; the touches are sent again.")}
 }
@@ -386,27 +556,42 @@ func (t *touchSender) run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// flush sends what the follower's lookups kept, MaxTouches at a time.
-// What the leader did not take is kept for the next flush.
+// flush sends what the lookups of every open scope kept.
 func (t *touchSender) flush(ctx context.Context) {
-	ts, err := t.sessions.TakeTouches()
+	t.stored.eachSessions(func(sc tenant.Scope, s *session.Store) { t.flushScope(ctx, sc, s) })
+}
+
+// flushScope sends what the follower's lookups in scope sc kept,
+// MaxTouches at a time. What the leader did not take is kept for the next
+// flush, unless the leader does not serve the scope: those touches are
+// dropped.
+func (t *touchSender) flushScope(ctx context.Context, sc tenant.Scope, sessions *session.Store) {
+	ts, err := sessions.TakeTouches()
 	if err != nil || len(ts) == 0 {
 		return
 	}
 	for i := 0; i < len(ts); i += MaxTouches {
 		part := ts[i:min(i+MaxTouches, len(ts))]
-		if err := t.send(ctx, part); err != nil {
+		if err := t.send(ctx, sc, part); err != nil {
 			t.failed.Inc()
-			_ = t.sessions.KeepTouches(ts[i:])
-			t.log.Warn("sending touches to the leader failed; they are sent again", "leader", t.url, "touches", len(ts)-i, "error", err.Error())
+			if errors.Is(err, errUnknownScope) {
+				t.log.Warn("the leader does not serve this scope; its touches are dropped", "leader", t.url, "scope", scopeName(sc), "touches", len(ts)-i)
+				return
+			}
+			_ = sessions.KeepTouches(ts[i:])
+			t.log.Warn("sending touches to the leader failed; they are sent again", "leader", t.url, "scope", scopeName(sc), "touches", len(ts)-i, "error", err.Error())
 			return
 		}
 		t.sent.Add(uint64(len(part)))
 	}
 }
 
-func (t *touchSender) send(ctx context.Context, ts []session.Touch) error {
-	body, err := json.Marshal(touchesRequest{Touches: ts})
+// errUnknownScope is the leader's answer to touches of a scope it does
+// not serve.
+var errUnknownScope = errors.New("the leader does not serve the scope")
+
+func (t *touchSender) send(ctx context.Context, sc tenant.Scope, ts []session.Touch) error {
+	body, err := json.Marshal(touchesRequest{Tenant: sc.Tenant, Org: sc.Org, Touches: ts})
 	if err != nil {
 		return err
 	}
@@ -421,9 +606,12 @@ func (t *touchSender) send(ctx context.Context, ts []session.Touch) error {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("the leader answered %d", resp.StatusCode)
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		return nil
+	case resp.StatusCode == http.StatusNotFound && bytes.Contains(msg, []byte(`"code":"`+codeUnknownScope+`"`)):
+		return errUnknownScope
 	}
-	return nil
+	return fmt.Errorf("the leader answered %d", resp.StatusCode)
 }

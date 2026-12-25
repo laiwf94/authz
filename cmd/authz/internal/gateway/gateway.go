@@ -64,7 +64,8 @@
 //	                        touches to the leader and redirects sign-in, logout and the other
 //	                        writes there; it needs WICKET_REPLICATION_KEYS, the leader's
 //	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no data directory,
-//	                        session file, keys file or tenancy section
+//	                        session file or keys file; with the leader's tenancy section it
+//	                        serves every tenant and organization
 //
 // WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can
 // instead be read from the file named by WICKET_ADMIN_TOKEN_FILE,
@@ -117,6 +118,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/seal"
+	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Summary is the one-line description shown in "authz help".
@@ -209,8 +211,9 @@ else comes from the environment:
                           touches of its lookups to the leader and redirects sign-in, logout and
                           every other write there (307; admin writes are refused with 409). It
                           needs WICKET_REPLICATION_KEYS and the leader's WICKET_COOKIE_KEYS and
-                          WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE,
-                          WICKET_KEYS_FILE or tenancy section
+                          WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE
+                          or WICKET_KEYS_FILE. With the leader's tenancy section it serves every
+                          tenant and organization from the copy
 
 WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can be read
 from the file named by WICKET_ADMIN_TOKEN_FILE, WICKET_COOKIE_KEYS_FILE or
@@ -649,7 +652,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		follower *followed
 	)
 	if st.follow != "" {
-		follower, err = startFollower(ctx, st, cfg, now, log)
+		follower, err = startFollower(ctx, st, cfg, getenv, now, log)
 		if err == nil {
 			stored = follower.stored
 		}
@@ -727,6 +730,11 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	defer srv.Close()
 	if stored.tenancy != nil {
 		stored.objects.OnChange(srv.TenantChanged)
+		if follower != nil && follower.tenants != nil {
+			// A follower's tenants change through replicated batches,
+			// not through its own writes.
+			follower.tenants.notify(srv.TenantChanged)
+		}
 		rd, _ := stored.tenancy.Resolver.Default()
 		log.Info("serving per tenant", "default_tenant", rd.String(), "host_suffix", cfg.Tenancy.HostSuffix,
 			"hosts", len(cfg.Tenancy.Hosts), "path_prefix", cfg.Tenancy.PathPrefix, "login_hint_domains", len(cfg.Tenancy.LoginHintDomains))
@@ -758,7 +766,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	if follower == nil {
 		go func() { srv.RunRevalidation(rctx, server.RevalidateEvery); close(revalDone) }()
 	} else {
-		ts := newTouchSender(follower.leader, st.replKeys[0], sessions, reg, log)
+		ts := newTouchSender(follower.leader, st.replKeys[0], stored, reg, log)
 		go func() { ts.run(rctx, touchEvery); close(revalDone) }()
 	}
 	defer func() { stopReval(); <-revalDone }()
@@ -774,12 +782,16 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	var stopped <-chan struct{} // a follower's stream stopping
 	switch {
 	case follower != nil:
-		public, admin = followerPublic(public, follower.leader, reg), followerAdmin(admin, follower.leader)
+		var rv *tenant.Resolver
+		if stored.tenancy != nil {
+			rv = stored.tenancy.Resolver
+		}
+		public, admin = followerPublic(public, follower.leader, rv, reg), followerAdmin(admin, follower.leader)
 		readyz, stopped = follower.ready(), follower.done()
 	case repl != nil:
 		// Replication streams set their own deadline for every write,
 		// so the listener's write timeout does not cut them.
-		public = leaderHandler(public, repl, sessions, reg, log)
+		public = leaderHandler(public, repl, stored, reg, log)
 	}
 	g, err := h.Binder()(st.http,
 		httpserver.Spec{Name: "public", Addr: st.addr, Handler: public, Limits: publicLimits},

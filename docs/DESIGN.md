@@ -1316,10 +1316,41 @@ head from the latest heartbeat. The follower seals and opens cookies with
 the leader's `cookie_keys` and signs upstream tokens with its
 `signing_keys`, so both are required to be the leader's and `keys_file`,
 whose rings rotate in each process, is refused. So are `data_dir` and
-`session_file`, since the copy is in memory, and a `tenancy` section,
-whose many scopes followers do not serve yet. A follower whose stream
+`session_file`, since the copy is in memory. A follower whose stream
 stops for good (a refused key, a follower ahead of its leader) shuts down
 with that error.
+
+**Followers with tenancy.** A follower given the leader's `tenancy`
+section serves every tenant and organization from the copy (#95). It
+opens the registry, the tenants' own providers and apps and the default
+tenant's sessions over `Follower.View()` with the same `openTenancy` the
+leader uses, minus the seeding, which only the leader writes. Each other
+scope's `session.Store` is opened as a follower's the first time a
+request or a touch names it, and kept in one place, `scopeSessions`,
+which is also the server's `Tenancy.Sessions`: so the server, the
+follower taking in batches and the leader storing touches use one store
+a scope. After every change frame and checkpoint the follower calls
+`Sync` on every open scope's store. A tenant's runtime is cached by the
+server, so the follower also reads each applied batch for rows of
+`storage.SpaceConfig` (`tenant.ScopesIn`, which names the scopes a batch
+wrote without asking each scope's feed) and calls
+`server.TenantChanged` for their tenants; when a checkpoint has replaced
+the history it would read, every tenant in the registry is built again.
+A tenant disabled or removed on the leader is refused by the resolver,
+which reads the registry in the copy. The route filter resolves each
+request's scope first, so `/t/acme/auth` is forward-auth and
+`/t/acme/logout` goes to the same path on the leader. Touches are sent
+one request a scope, with `tenant` and `org` in the body; the leader
+stores them in that scope's sessions and answers a scope it does not
+serve, or serves disabled, with 404 `unknown_scope`, and the follower
+drops those touches rather than sending them forever.
+`gateway.TestFollowerTenancy` runs a leader and a follower with a tenant,
+an organization and a disabled tenant: sessions of each scope answer
+only there, touches reach each scope's sessions on the leader, a
+revocation in the organization and an app stored for the tenant reach
+the follower, and prefixed writes are redirected. `TestTenantWatch` and
+`TestTouchSenderScopes` cover the change scan, its fallback after
+compaction and dropping touches of an unknown scope.
 
 `session.TestFollowerTakesInLeaderSessions` covers sign-ins, revocations
 of a session, a subject and a provider session, and expired rows.

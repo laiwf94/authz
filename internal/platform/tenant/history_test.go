@@ -436,3 +436,79 @@ func lastWins(entries []string) []string {
 type emptyChanges struct{ storage.MVCC }
 
 func (emptyChanges) Changes(storage.Revision, int) ([]storage.Change, error) { return nil, nil }
+
+// ScopesIn names exactly the scopes each committed batch wrote rows of
+// in a space, over look-alike scopes and batches of other spaces and of
+// the registry, and refuses a key of the space that is not a row key.
+func TestScopesIn(t *testing.T) {
+	m := memstore.New()
+	s := newStore(t, m)
+	_, log := history(t, m, s, 300)
+	want := map[storage.Revision]map[storage.Space][]tenant.Scope{}
+	for _, w := range log {
+		if want[w.rev] == nil {
+			want[w.rev] = map[storage.Space][]tenant.Scope{}
+		}
+		if !slices.Contains(want[w.rev][w.space], w.scope) {
+			want[w.rev][w.space] = append(want[w.rev][w.space], w.scope)
+		}
+	}
+	var batches []storage.Change
+	for after := storage.Revision(0); after < m.Head(); {
+		page, err := m.Changes(after, 64)
+		if err != nil || len(page) == 0 {
+			t.Fatalf("Changes(%d) = %d batches, %v", after, len(page), err)
+		}
+		batches = append(batches, page...)
+		after = page[len(page)-1].Revision
+	}
+	seen := 0
+	for _, b := range batches {
+		for _, sp := range append(slices.Clone(spaces), storage.SpaceConfig) {
+			got, err := tenant.ScopesIn(b, sp)
+			if err != nil {
+				t.Fatalf("ScopesIn(%d, %s): %v", b.Revision, sp, err)
+			}
+			// One transaction is one scope.
+			if len(got) > 1 {
+				t.Fatalf("ScopesIn(%d, %s) = %v: one transaction wrote more than one scope", b.Revision, sp, got)
+			}
+			w := want[b.Revision][sp]
+			if fmt.Sprint(got) != fmt.Sprint(w) {
+				t.Fatalf("ScopesIn(%d, %s) = %v, want %v", b.Revision, sp, got, w)
+			}
+			seen += len(got)
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no scoped batches")
+	}
+
+	// A batch with rows of two scopes names both, once each, in order.
+	two := storage.Change{Revision: 9, Mutations: []storage.Mutation{
+		{Key: rowKey(storage.SpaceConfig, "b", "o", "x")},
+		{Key: rowKey(storage.SpaceSessions, "c", "", "x")},
+		{Key: rowKey(storage.SpaceConfig, "a", "", "x"), Delete: true},
+		{Key: rowKey(storage.SpaceConfig, "b", "o", "y")},
+	}}
+	if got, err := tenant.ScopesIn(two, storage.SpaceConfig); err != nil ||
+		!slices.Equal(got, []tenant.Scope{tenant.InOrg("b", "o"), tenant.In("a")}) {
+		t.Errorf("ScopesIn(two) = %v, %v", got, err)
+	}
+	bad := storage.Change{Revision: 10, Mutations: []storage.Mutation{{Key: []byte{byte(storage.SpaceConfig), 'x'}}}}
+	if _, err := tenant.ScopesIn(bad, storage.SpaceConfig); !errors.Is(err, storage.ErrInvalid) {
+		t.Errorf("ScopesIn(bad) = %v, want ErrInvalid", err)
+	}
+	if got, err := tenant.ScopesIn(bad, storage.SpaceSessions); err != nil || len(got) != 0 {
+		t.Errorf("ScopesIn(bad, another space) = %v, %v", got, err)
+	}
+}
+
+// rowKey is the key of a scoped row as package tenant lays it out.
+func rowKey(sp storage.Space, tn, org string, parts ...string) []byte {
+	k := storage.AppendString(storage.AppendString([]byte{byte(sp)}, tn), org)
+	for _, p := range parts {
+		k = storage.AppendString(k, p)
+	}
+	return k
+}

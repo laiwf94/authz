@@ -104,3 +104,32 @@ func scopeChange(b storage.Change, pre []byte) (Change, error) {
 	}
 	return c, nil
 }
+
+// ScopesIn returns the scopes whose rows of space sp the mutations of b
+// wrote, each once, in the order their first row appears. It is for a
+// reader of the MVCC's own change feed, such as a follower of a
+// replicated store, that wants to know which scopes a batch touched
+// without asking each scope's feed. Every key of sp must be a scoped row
+// key; one that is not is an error wrapping storage.ErrInvalid.
+func ScopesIn(b storage.Change, sp storage.Space) ([]Scope, error) {
+	var out []Scope
+	seen := map[Scope]bool{}
+	for _, m := range b.Mutations {
+		if len(m.Key) == 0 || storage.Space(m.Key[0]) != sp {
+			continue
+		}
+		t, rest, err := storage.ReadString(m.Key[1:])
+		var o string
+		if err == nil {
+			o, _, err = storage.ReadString(rest)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: tenant: row key %q at revision %d: %v", storage.ErrInvalid, m.Key, b.Revision, err)
+		}
+		if sc := InOrg(t, o); !seen[sc] {
+			seen[sc] = true
+			out = append(out, sc)
+		}
+	}
+	return out, nil
+}
