@@ -44,6 +44,8 @@ type Store struct {
 
 	statesMu sync.RWMutex
 	states   map[string]recordState // by record key; see recordState
+
+	usable usableCache
 }
 
 // New returns a Store over m. The first New over an MVCC moves the rows
@@ -57,6 +59,7 @@ func New(m storage.MVCC, o Options) (*Store, error) {
 		return nil, fmt.Errorf("%w: no key spaces to scope", ErrInvalid)
 	}
 	s := &Store{m: m, clk: clock.Or(o.Clock), retries: o.Retries, adopted: map[storage.Space]int{}, states: map[string]recordState{}}
+	s.usable.init(m.Head())
 	for _, sp := range o.Spaces {
 		if sp == storage.SpaceMeta || sp == storage.SpaceTenants {
 			return nil, fmt.Errorf("%w: space %s cannot be scoped by tenant", ErrInvalid, sp)

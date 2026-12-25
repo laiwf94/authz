@@ -270,31 +270,9 @@ func (s *Store) open(scope Scope, writable bool) (*Tx, []storage.Condition, erro
 
 // openOn is open on reader r, which must be at the head.
 func (s *Store) openOn(r storage.Reader, scope Scope, writable bool) (*Tx, []storage.Condition, error) {
-	tk := tenantKey(scope.Tenant)
-	disabled, trev, err := s.recordState(r, tk, func() (bool, storage.Revision, error) {
-		t, rev, err := readTenant(r, scope.Tenant)
-		return t.Disabled, rev, err
-	})
+	tk, ok, trev, orev, err := s.scopeState(r, scope)
 	if err != nil {
 		return nil, nil, err
-	}
-	if disabled {
-		return nil, nil, fmt.Errorf("%w: tenant %q", ErrDisabled, scope.Tenant)
-	}
-	var ok []byte
-	var orev storage.Revision
-	if scope.Org != "" {
-		ok = orgKey(scope.Tenant, scope.Org)
-		disabled, orev, err = s.recordState(r, ok, func() (bool, storage.Revision, error) {
-			o, rev, err := readOrg(r, scope.Tenant, scope.Org)
-			return o.Disabled, rev, err
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		if disabled {
-			return nil, nil, fmt.Errorf("%w: organization %q", ErrDisabled, scope)
-		}
 	}
 	tx := &Tx{s: s, scope: scope, r: r, prefix: scopePrefix(scope), writable: writable}
 	if !writable {
@@ -307,6 +285,37 @@ func (s *Store) openOn(r storage.Reader, scope Scope, writable bool) (*Tx, []sto
 		conds = append(conds, storage.Condition{Key: ok, Kind: storage.ModRevisionIs, Revision: orev})
 	}
 	return tx, conds, nil
+}
+
+// scopeState checks that scope's tenant, and its organization if it has
+// one, exist and are enabled at r, and returns their record keys (ok is
+// nil for a whole tenant) and the revisions that wrote them.
+func (s *Store) scopeState(r storage.Reader, scope Scope) (tk, ok []byte, trev, orev storage.Revision, err error) {
+	tk = tenantKey(scope.Tenant)
+	disabled, trev, err := s.recordState(r, tk, func() (bool, storage.Revision, error) {
+		t, rev, err := readTenant(r, scope.Tenant)
+		return t.Disabled, rev, err
+	})
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	if disabled {
+		return nil, nil, 0, 0, fmt.Errorf("%w: tenant %q", ErrDisabled, scope.Tenant)
+	}
+	if scope.Org != "" {
+		ok = orgKey(scope.Tenant, scope.Org)
+		disabled, orev, err = s.recordState(r, ok, func() (bool, storage.Revision, error) {
+			o, rev, err := readOrg(r, scope.Tenant, scope.Org)
+			return o.Disabled, rev, err
+		})
+		if err != nil {
+			return nil, nil, 0, 0, err
+		}
+		if disabled {
+			return nil, nil, 0, 0, fmt.Errorf("%w: organization %q", ErrDisabled, scope)
+		}
+	}
+	return tk, ok, trev, orev, nil
 }
 
 // recordState is whether the tenant or organization record at key, read
@@ -444,12 +453,3 @@ func (s *Store) Enqueue(scope Scope, fn func(*Tx) error) (storage.Revision, func
 }
 
 func noWait() error { return nil }
-
-// Usable reports whether scope exists and is enabled at the head: nil, or
-// an error wrapping ErrInvalid, ErrNotFound or ErrDisabled. It costs what
-// opening a transaction does (a point read of each record, decoded only
-// when it changed), and is what a Resolver checks a request's scope with.
-func (s *Store) Usable(scope Scope) error {
-	_, _, err := s.open(scope, false)
-	return err
-}

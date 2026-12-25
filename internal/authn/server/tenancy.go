@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
@@ -104,6 +106,67 @@ type tenantRuntimes struct {
 	mu     sync.RWMutex
 	base   *runtime // the runtime every entry was built over
 	m      map[string]*tenantRuntime
+	// gen goes up after every change to m that drops an entry (a reload,
+	// TenantChanged), so a runtime cached in a scope's slot
+	// (scopeRuntime) is used only while its tenant's entry stands.
+	gen atomic.Uint64
+	// shared is the handle of the runtime most tenants are served with,
+	// the base, at the current generation: one object every scope's slot
+	// points to, so finding a tenant's runtime reads no memory of the
+	// tenant's own.
+	shared atomic.Pointer[runtimeHandle]
+}
+
+// runtimeHandle is a tenant's runtime as of generation gen of
+// tenantRuntimes.gen. It never changes once made.
+type runtimeHandle struct {
+	rt  *runtime
+	gen uint64
+}
+
+// handle returns the handle of rt at generation g: the shared one when
+// rt is the base runtime.
+func (tr *tenantRuntimes) handle(rt *runtime, g uint64) *runtimeHandle {
+	if h := tr.shared.Load(); h != nil && h.rt == rt && h.gen == g {
+		return h
+	}
+	h := &runtimeHandle{rt: rt, gen: g}
+	tr.mu.RLock()
+	base := tr.base
+	tr.mu.RUnlock()
+	if rt == base {
+		tr.shared.Store(h)
+	}
+	return h
+}
+
+// scopeRuntime is runtimeFor tenant id, for a request in a scope of it
+// whose registry slot is sl (nil without one): the runtime the slot
+// keeps, while no reload or TenantChanged has dropped it since, so a
+// request at a node with many tenants neither looks its tenant up in a
+// second map nor reads memory of the tenant's own. The slot points to a
+// runtimeHandle, which for every tenant served with the base runtime is
+// one shared object.
+func (s *Server) scopeRuntime(ctx context.Context, sl *tenant.Slot, id string) (*runtime, error) {
+	tr := s.runtimes
+	if tr == nil {
+		return s.rt.Load(), nil
+	}
+	g := tr.gen.Load()
+	if sl != nil {
+		if h, _ := sl.Aux.Load().(*runtimeHandle); h != nil && h.gen == g {
+			return h.rt, nil
+		}
+	}
+	rt, err := s.runtimeFor(ctx, id)
+	if err == nil && sl != nil {
+		// g was read before the lookup, so the handle never names a
+		// generation newer than the runtime; one stored by a request that
+		// started at an older generation only makes the next request look
+		// the runtime up again.
+		sl.Aux.Store(tr.handle(rt, g))
+	}
+	return rt, err
 }
 
 // runtimeFor returns the runtime tenant id is served with, building it
@@ -131,7 +194,8 @@ func (s *Server) runtimeFor(ctx context.Context, id string) (*runtime, error) {
 		e = tr.m[id]
 		if e == nil {
 			e = &tenantRuntime{ready: make(chan struct{})}
-			tr.m[id] = e
+			// id comes from the request; the map keeps a copy.
+			tr.m[strings.Clone(id)] = e
 			base := tr.base
 			tr.mu.Unlock()
 			s.buildTenant(ctx, tr, base, id, e)
@@ -150,6 +214,7 @@ func (s *Server) runtimeFor(ctx context.Context, id string) (*runtime, error) {
 		tr.mu.Lock()
 		if tr.m[id] == e {
 			delete(tr.m, id)
+			tr.gen.Add(1)
 		}
 		tr.mu.Unlock()
 	}
@@ -161,6 +226,7 @@ func (s *Server) runtimeFor(ctx context.Context, id string) (*runtime, error) {
 func (tr *tenantRuntimes) reset(base *runtime) {
 	tr.mu.Lock()
 	tr.base, tr.m = base, map[string]*tenantRuntime{}
+	tr.gen.Add(1)
 	tr.mu.Unlock()
 }
 
@@ -206,6 +272,7 @@ func (s *Server) TenantChanged(id string) {
 	if tr := s.runtimes; tr != nil {
 		tr.mu.Lock()
 		delete(tr.m, id)
+		tr.gen.Add(1)
 		tr.mu.Unlock()
 	}
 }
@@ -263,12 +330,15 @@ type scopeStore struct {
 	err      error
 	tag      string // seal purpose suffix; "" for the default tenant
 	opened   bool   // opened by Tenancy.Sessions, so Close closes it
+	// isOpen is set once sessions is, so a request finds an open store
+	// without reading ready.
+	isOpen atomic.Bool
 }
 
 // tenantStores holds the session store of every scope served so far.
 type tenantStores struct {
 	open func(tenant.Scope) (*session.Store, error)
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	m    map[tenant.Scope]*scopeStore
 	// timeouts are the configuration's session timeouts, applied to each
 	// store as it opens and to all of them on a reload.
@@ -279,6 +349,7 @@ func newTenantStores(t *Tenancy, def *session.Store) *tenantStores {
 	ts := &tenantStores{open: t.Sessions, m: map[tenant.Scope]*scopeStore{}}
 	if sc, ok := t.Resolver.Default(); ok {
 		e := &scopeStore{ready: make(chan struct{}), sessions: def}
+		e.isOpen.Store(true)
 		close(e.ready)
 		ts.m[sc] = e
 	}
@@ -289,8 +360,23 @@ func newTenantStores(t *Tenancy, def *session.Store) *tenantStores {
 // first requests share one open; a failed open is forgotten, so the next
 // request tries again.
 func (ts *tenantStores) get(sc tenant.Scope) (*scopeStore, error) {
-	ts.mu.Lock()
+	// Every public request looks its store up: under the read lock, so
+	// requests to open stores do not queue behind each other.
+	ts.mu.RLock()
 	e := ts.m[sc]
+	ts.mu.RUnlock()
+	if e != nil && e.isOpen.Load() {
+		return e, nil
+	}
+	if e != nil {
+		<-e.ready
+		if e.err != nil {
+			return nil, e.err
+		}
+		return e, nil
+	}
+	ts.mu.Lock()
+	e = ts.m[sc]
 	if e != nil {
 		ts.mu.Unlock()
 		<-e.ready
@@ -300,6 +386,9 @@ func (ts *tenantStores) get(sc tenant.Scope) (*scopeStore, error) {
 		return e, nil
 	}
 	e = &scopeStore{ready: make(chan struct{}), tag: scopeTag(sc), opened: true}
+	// sc's IDs come from the request; the map keeps copies, not the
+	// request's path or host.
+	sc = tenant.Scope{Tenant: strings.Clone(sc.Tenant), Org: strings.Clone(sc.Org)}
 	ts.m[sc] = e
 	idle, absolute := ts.idle, ts.absolute
 	ts.mu.Unlock()
@@ -317,8 +406,26 @@ func (ts *tenantStores) get(sc tenant.Scope) (*scopeStore, error) {
 	}
 	st.SetTimeouts(idle, absolute)
 	e.sessions = st
+	e.isOpen.Store(true)
 	close(e.ready)
 	return e, nil
+}
+
+// scope is get for a resolved request: the store the scope's Slot holds
+// when the resolver's Check gave one (one lookup per request finds the
+// registry's answer and the store), else get's, which the Slot then
+// keeps.
+func (ts *tenantStores) scope(res tenant.Resolution) (*scopeStore, error) {
+	if res.Slot != nil {
+		if e, _ := res.Slot.Value.Load().(*scopeStore); e != nil {
+			return e, nil
+		}
+	}
+	e, err := ts.get(res.Scope)
+	if err == nil && res.Slot != nil {
+		res.Slot.Value.Store(e)
+	}
+	return e, err
 }
 
 var errTenantSessions = errors.New("tenant sessions unavailable")
@@ -452,7 +559,7 @@ func contextWithError(r *http.Request, err error) context.Context {
 
 // scopeSite is what the tenancy middleware learned about a request.
 type scopeSite struct {
-	res   tenant.Resolution
+	res   *tenant.Resolution
 	store *scopeStore
 }
 
@@ -522,31 +629,61 @@ func (s *Server) tenantHandler(next http.Handler) http.Handler {
 	fail := func(w http.ResponseWriter, r *http.Request, err error) {
 		refuse.ServeHTTP(w, r.WithContext(contextWithError(r, err)))
 	}
-	resolved := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		res, _ := tenant.ResolutionFrom(r.Context())
-		e, err := s.tenants.get(res.Scope)
-		if err != nil {
-			fail(w, r, err)
-			return
-		}
-		rt, err := s.runtimeFor(r.Context(), res.Scope.Tenant)
-		if err != nil {
-			fail(w, r, err)
-			return
-		}
-		if rt != s.rt.Load() {
-			r = withRuntime(r, rt)
-		}
-		next.ServeHTTP(w, r.WithContext(withSite(r, &scopeSite{res: res, store: e})))
-	})
-	h := s.opts.Tenancy.Resolver.Handler(resolved, fail)
+	rv := s.opts.Tenancy.Resolver
+	// What Resolver.Handler does, with the server's site and runtime put
+	// in the same request: every public request pays for one request
+	// copy and two context allocations, not one of each per value.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		h.ServeHTTP(w, r)
+		res, path, err := rv.Resolve(r)
+		if err != nil {
+			fail(w, r, err)
+			return
+		}
+		sc := &siteContext{ResolvedContext: tenant.ResolvedContext{Context: r.Context(), Resolution: res}}
+		e, err := s.tenants.scope(res)
+		var rt *runtime
+		if err == nil {
+			rt, err = s.scopeRuntime(sc, res.Slot, res.Scope.Tenant)
+		}
+		if err != nil {
+			fail(w, tenant.Routed(r, &sc.ResolvedContext, path), err)
+			return
+		}
+		sc.site = scopeSite{res: &sc.Resolution, store: e}
+		if rt != s.rt.Load() {
+			sc.rt = rt
+		}
+		next.ServeHTTP(w, tenant.RoutedTo(r, sc, path, &sc.url))
 	})
+}
+
+// siteContext is a resolved public request's context: its resolution,
+// its scopeSite and, when it is not the running configuration's, the
+// runtime its tenant is served with, and the request's URL without the
+// tenant prefix, in one allocation.
+type siteContext struct {
+	tenant.ResolvedContext
+	site scopeSite
+	rt   *runtime // nil: the running configuration's
+	url  url.URL
+}
+
+func (c *siteContext) Value(key any) any {
+	switch key.(type) {
+	case siteKey:
+		if c.site.store != nil {
+			return &c.site
+		}
+	case runtimeKey:
+		if c.rt != nil {
+			return c.rt
+		}
+	}
+	return c.ResolvedContext.Value(key)
 }
 
 func tenantRefusalText(reason string) string {
@@ -629,7 +766,7 @@ func (s *Server) adminScope(w http.ResponseWriter, r *http.Request, name string)
 	}
 	r = r.WithContext(tenant.WithResolution(r.Context(), res))
 	r = withRuntime(r, trt)
-	r = r.WithContext(withSite(r, &scopeSite{res: res, store: e}))
+	r = r.WithContext(withSite(r, &scopeSite{res: &res, store: e}))
 	return r, s.site(r, rt), true
 }
 

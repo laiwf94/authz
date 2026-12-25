@@ -12,8 +12,16 @@
 // and its limits: ns, the most nanoseconds per operation, held against the
 // median of the runs so one run on a busy machine does not decide; allocs
 // and bytes, the most allocations and bytes per operation, held against
-// every run. A limited benchmark that did not run, or ran without
-// -benchmem when allocs or bytes are limited, fails too.
+// every run. Any other name is a unit the benchmark reports with
+// b.ReportMetric, such as rss-B/tenant for the resident memory of an idle
+// tenant (#91), whose limit is held against the median like ns:
+//
+//	go test -run '^$' -bench '^BenchmarkTenantMemory$' -benchtime 1x -count 3 ./cmd/authz/internal/gateway \
+//	  | go run scripts/bench-limit.go -limit 'BenchmarkTenantMemory:rss-B/tenant=4096'
+//
+// A limited benchmark that did not run, ran without -benchmem when allocs
+// or bytes are limited, or did not report a limited unit in every run,
+// fails too.
 //
 // These are absolute limits, a floor every runner must meet. Regressions
 // relative to a baseline are bench/thresholds.json's job (#86).
@@ -38,6 +46,15 @@ type limit struct {
 	ns, allocs, bytes    float64 // -1: no limit
 	nsRuns               []float64
 	allocsRuns, bytesRun []float64
+	// units are the limits on b.ReportMetric units, in the order given,
+	// and unitRuns their values.
+	units    []unitLimit
+	unitRuns map[string][]float64
+}
+
+type unitLimit struct {
+	unit string
+	max  float64
 }
 
 type limits []*limit
@@ -49,7 +66,7 @@ func (l *limits) Set(v string) error {
 	if !ok || name == "" || spec == "" {
 		return fmt.Errorf("want NAME:ns=N,allocs=N,bytes=N, got %q", v)
 	}
-	lim := &limit{name: name, ns: -1, allocs: -1, bytes: -1}
+	lim := &limit{name: name, ns: -1, allocs: -1, bytes: -1, unitRuns: map[string][]float64{}}
 	for _, kv := range strings.Split(spec, ",") {
 		k, val, ok := strings.Cut(kv, "=")
 		n, err := strconv.ParseFloat(val, 64)
@@ -63,8 +80,10 @@ func (l *limits) Set(v string) error {
 			lim.allocs = n
 		case "bytes":
 			lim.bytes = n
+		case "ns/op", "allocs/op", "B/op", "":
+			return fmt.Errorf("bad limit %q in %q: use ns, allocs, bytes or a reported unit", kv, v)
 		default:
-			return fmt.Errorf("unknown limit %q in %q: use ns, allocs or bytes", k, v)
+			lim.units = append(lim.units, unitLimit{unit: k, max: n})
 		}
 	}
 	*l = append(*l, lim)
@@ -76,7 +95,7 @@ var line = regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+(.*)$`)
 
 func main() {
 	var ls limits
-	flag.Var(&ls, "limit", "NAME:ns=N,allocs=N,bytes=N (repeatable)")
+	flag.Var(&ls, "limit", "NAME:ns=N,allocs=N,bytes=N,UNIT=N (repeatable)")
 	flag.Parse()
 	if len(ls) == 0 || flag.NArg() > 0 {
 		fmt.Fprintln(os.Stderr, "usage: go test -bench ... -benchmem | go run scripts/bench-limit.go -limit NAME:ns=N,allocs=N,bytes=N ...")
@@ -123,6 +142,8 @@ func read(r io.Reader, ls limits) error {
 				lim.allocsRuns = append(lim.allocsRuns, v)
 			case "B/op":
 				lim.bytesRun = append(lim.bytesRun, v)
+			default:
+				lim.unitRuns[f[i+1]] = append(lim.unitRuns[f[i+1]], v)
 			}
 		}
 	}
@@ -141,16 +162,24 @@ func check(w io.Writer, ls limits) bool {
 			continue
 		}
 		if l.ns >= 0 {
-			runs := slices.Clone(l.nsRuns)
-			slices.Sort(runs)
-			med := runs[len(runs)/2]
-			if len(runs)%2 == 0 {
-				med = (runs[len(runs)/2-1] + runs[len(runs)/2]) / 2
-			}
+			med := median(l.nsRuns)
 			if med > l.ns {
-				fail("%s: median %.1f ns/op over %d runs, limit %g", l.name, med, len(runs), l.ns)
+				fail("%s: median %.1f ns/op over %d runs, limit %g", l.name, med, len(l.nsRuns), l.ns)
 			} else {
-				fmt.Fprintf(w, "ok   %s: median %.1f ns/op over %d runs, limit %g\n", l.name, med, len(runs), l.ns)
+				fmt.Fprintf(w, "ok   %s: median %.1f ns/op over %d runs, limit %g\n", l.name, med, len(l.nsRuns), l.ns)
+			}
+		}
+		for _, u := range l.units {
+			runs := l.unitRuns[u.unit]
+			if len(runs) != len(l.nsRuns) {
+				fail("%s: no %s in every run", l.name, u.unit)
+				continue
+			}
+			med := median(runs)
+			if med > u.max {
+				fail("%s: median %.1f %s over %d runs, limit %g", l.name, med, u.unit, len(runs), u.max)
+			} else {
+				fmt.Fprintf(w, "ok   %s: median %.1f %s over %d runs, limit %g\n", l.name, med, u.unit, len(runs), u.max)
 			}
 		}
 		for _, c := range []struct {
@@ -174,4 +203,14 @@ func check(w io.Writer, ls limits) bool {
 		}
 	}
 	return ok
+}
+
+// median of runs, which is not empty.
+func median(runs []float64) float64 {
+	runs = slices.Clone(runs)
+	slices.Sort(runs)
+	if len(runs)%2 == 0 {
+		return (runs[len(runs)/2-1] + runs[len(runs)/2]) / 2
+	}
+	return runs[len(runs)/2]
 }

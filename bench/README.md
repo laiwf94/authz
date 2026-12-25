@@ -331,7 +331,12 @@ baseline so the gain is held.
 scale has its own, in "On disk at scale" below): `BenchmarkDecide` at most
 2,000 ns/op (the median) and no allocation in any run, the roadmap's bar
 for a gateway decision (#82). ci.yml's "Benchmark limits" step holds the
-same limit as a cheap floor on every job.
+same limit as a cheap floor on every job, and the roadmap's two bars for
+10,000 tenants on one node (#91): `BenchmarkTenantRouting` at most 1,000
+ns/op (the median of five) and `BenchmarkTenantMemory` at most 4,096
+bytes of resident memory per idle tenant (`rss-B/tenant`, the median of
+three); docs/DESIGN.md, "10,000 tenants on one node", says what they
+measure.
 
 **Recording a baseline.** Run the bench workflow by hand with `baseline`
 set: it measures main 20 times on `ubuntu-latest` and uploads the new

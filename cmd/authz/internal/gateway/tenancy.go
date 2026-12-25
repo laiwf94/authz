@@ -211,7 +211,7 @@ func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string,
 		return ss, nil
 	}
 	ro := ten.ResolverOptions(publicURL, server.TenantCookieBase)
-	ro.Usable = ts.Usable
+	ro.Usable, ro.Check = ts.Usable, ts.Check
 	rv, err := tenant.NewResolver(ro)
 	if err != nil {
 		ss.sessions.Close()

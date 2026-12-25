@@ -130,7 +130,7 @@ func newTenantHarness(t testing.TB, o harnessOpts) *tenantHarness {
 		t.Fatal(err)
 	}
 	if th.resolver, err = tenant.NewResolver(tenant.ResolverOptions{PublicURL: public, PathPrefix: "/t",
-		Default: tenant.Default, CookieName: TenantCookieBase, Usable: ts.Usable}); err != nil {
+		Default: tenant.Default, CookieName: TenantCookieBase, Usable: ts.Usable, Check: ts.Check}); err != nil {
 		t.Fatal(err)
 	}
 	sessions, err := session.Open(session.Options{Now: h.clk.Now})
@@ -689,7 +689,7 @@ func TestSiteCookies(t *testing.T) {
 		"https://notexample.com:8443/t/ac": "__Host-wicket.acme ",
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r = r.WithContext(withSite(r, &scopeSite{res: tenant.Resolution{Scope: tenant.In("acme"), PublicURL: public,
+		r = r.WithContext(withSite(r, &scopeSite{res: &tenant.Resolution{Scope: tenant.In("acme"), PublicURL: public,
 			Cookie: "wicket.acme"}, store: &scopeStore{tag: scopeTag(tenant.In("acme"))}}))
 		st := (&Server{}).site(r, rt)
 		if got := st.cookie + " " + st.domain; got != want {

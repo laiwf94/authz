@@ -216,7 +216,7 @@ func TestOrgMembershipLookup(t *testing.T) {
 	}
 	s := &Server{opts: Options{Tenancy: &Tenancy{Orgs: st}}, m: metrics.New()}
 	in := func(sc tenant.Scope) context.Context {
-		return context.WithValue(context.Background(), siteKey{}, &scopeSite{res: tenant.Resolution{Scope: sc}})
+		return context.WithValue(context.Background(), siteKey{}, &scopeSite{res: &tenant.Resolution{Scope: sc}})
 	}
 	alice := &policy.Identity{Provider: "corp", Subject: "alice"}
 	for name, c := range map[string]struct {

@@ -88,6 +88,10 @@ type ResolverOptions struct {
 	// Usable checks a resolved scope; Store.Usable fits. Nil takes every
 	// valid scope.
 	Usable func(Scope) error
+	// Check, when set, checks a request's scope in place of Usable and
+	// returns the scope's Slot, which Resolve hands back in the
+	// Resolution; Store.Check fits. Address still checks with Usable.
+	Check func(Scope) (*Slot, error)
 }
 
 // Resolution is the scope of a request and where that scope is served.
@@ -99,6 +103,8 @@ type Resolution struct {
 	PublicURL string
 	// Cookie is the scope's cookie name.
 	Cookie string
+	// Slot is the scope's Slot when the resolver has a Check, else nil.
+	Slot *Slot
 }
 
 // Resolver finds the tenant of a request from its host, a path prefix or
@@ -115,6 +121,7 @@ type Resolver struct {
 	hasDefault bool
 	cookie     string
 	usable     func(Scope) error
+	check      func(Scope) (*Slot, error)
 }
 
 // NewResolver checks o and returns a Resolver.
@@ -125,7 +132,7 @@ func NewResolver(o ResolverOptions) (*Resolver, error) {
 	}
 	rv := &Resolver{base: strings.TrimSuffix(o.PublicURL, "/"), basePath: strings.TrimSuffix(u.EscapedPath(), "/"),
 		hosts: map[string]Scope{}, hintPaths: map[string]bool{}, domains: map[string]Scope{},
-		cookie: o.CookieName, usable: o.Usable}
+		cookie: o.CookieName, usable: o.Usable, check: o.Check}
 	if rv.cookie == "" || strings.ContainsAny(rv.cookie, "()<>@,;:\\\"/[]?={} \t") {
 		return nil, fmt.Errorf("%w: cookie name %q", ErrInvalid, o.CookieName)
 	}
@@ -233,17 +240,20 @@ func (rv *Resolver) Resolve(r *http.Request) (Resolution, string, error) {
 	var (
 		res    Resolution
 		found  bool
-		host   = requestHost(r.Host)
+		host   string // r.Host as a name, read only when hosts name scopes
 		hostOf string // the host part of the public URL
 	)
-	if sc, ok := rv.hosts[host]; ok {
-		res, found, hostOf = Resolution{Scope: sc, Source: SourceHost}, true, r.Host
-	} else if rv.suffix != "" && strings.HasSuffix(host, rv.suffix) {
-		label := host[:len(host)-len(rv.suffix)]
-		if ValidID(label) != nil {
-			return Resolution{}, "", fmt.Errorf("%w: host %q names no tenant", ErrNotFound, host)
+	if len(rv.hosts) > 0 || rv.suffix != "" {
+		host = requestHost(r.Host)
+		if sc, ok := rv.hosts[host]; ok {
+			res, found, hostOf = Resolution{Scope: sc, Source: SourceHost}, true, r.Host
+		} else if rv.suffix != "" && strings.HasSuffix(host, rv.suffix) {
+			label := host[:len(host)-len(rv.suffix)]
+			if ValidID(label) != nil {
+				return Resolution{}, "", fmt.Errorf("%w: host %q names no tenant", ErrNotFound, host)
+			}
+			res, found, hostOf = Resolution{Scope: In(label), Source: SourceHost}, true, r.Host
 		}
-		res, found, hostOf = Resolution{Scope: In(label), Source: SourceHost}, true, r.Host
 	}
 	path := r.URL.EscapedPath()
 	var tail string // the public URL's path below the base path
@@ -279,18 +289,62 @@ func (rv *Resolver) Resolve(r *http.Request) (Resolution, string, error) {
 		}
 		res = Resolution{Scope: rv.def, Source: SourceDefault}
 	}
-	if rv.usable != nil {
+	switch {
+	case rv.check != nil:
+		sl, err := rv.check(res.Scope)
+		if err != nil {
+			return Resolution{}, "", err
+		}
+		res.Slot = sl
+	case rv.usable != nil:
 		if err := rv.usable(res.Scope); err != nil {
 			return Resolution{}, "", err
 		}
 	}
-	if hostOf != "" {
-		res.PublicURL = "https://" + strings.ToLower(hostOf) + rv.basePath + tail
-	} else {
-		res.PublicURL = rv.base + tail
-	}
-	res.Cookie = rv.cookieName(res.Scope)
+	rv.address(&res, hostOf, tail)
 	return res, path, nil
+}
+
+// address sets res's PublicURL and Cookie for a request at host hostOf
+// ("" when the host names no scope) whose path names the scope with tail
+// ("" when it does not). With a Slot it keeps them in the slot and
+// reuses them while the request's host and tail are the last ones, so a
+// request to a known scope builds no strings.
+func (rv *Resolver) address(res *Resolution, hostOf, tail string) {
+	var a *address
+	if res.Slot != nil {
+		a = res.Slot.addr.Load()
+		if a != nil && a.rv == rv && a.host == hostOf && a.tail == tail {
+			res.PublicURL, res.Cookie = a.public, a.cookie
+			return
+		}
+	}
+	switch {
+	case hostOf != "":
+		res.PublicURL = "https://" + strings.ToLower(hostOf) + rv.basePath + tail
+	case tail != "":
+		res.PublicURL = rv.base + tail
+	default:
+		res.PublicURL = rv.base
+	}
+	if a != nil && a.rv == rv {
+		res.Cookie = a.cookie
+	} else {
+		res.Cookie = rv.cookieName(res.Scope)
+	}
+	if res.Slot != nil {
+		// Copies: hostOf and tail are the request's.
+		res.Slot.addr.Store(&address{rv: rv, host: strings.Clone(hostOf), tail: strings.Clone(tail),
+			public: res.PublicURL, cookie: res.Cookie})
+	}
+}
+
+// address is a scope's public URL and cookie name as Resolver rv gave
+// them to the last request at host and tail.
+type address struct {
+	rv             *Resolver
+	host, tail     string
+	public, cookie string
 }
 
 // Address is where scope sc is served when no request names it, such as
@@ -391,15 +445,77 @@ func requestHost(h string) string {
 
 type resolutionKey struct{}
 
+// ResolvedContext is a context carrying a resolution, and its scope for
+// FromContext, in one allocation: a Resolver resolves every request it
+// serves. Its Value answers ResolutionFrom and FromContext with a pointer
+// to Resolution, which boxes without allocating, and asks Context for any
+// other key. A handler that adds values of its own to a resolved request
+// can embed it in a context type of its own, to add them in the same
+// allocation.
+type ResolvedContext struct {
+	context.Context
+	Resolution Resolution
+}
+
+// Value implements context.Context.
+func (c *ResolvedContext) Value(key any) any {
+	switch key.(type) {
+	case scopeKey, resolutionKey:
+		return &c.Resolution
+	}
+	return c.Context.Value(key)
+}
+
 // WithResolution returns ctx carrying res, and res.Scope for FromContext.
 func WithResolution(ctx context.Context, res Resolution) context.Context {
-	return context.WithValue(WithScope(ctx, res.Scope), resolutionKey{}, res)
+	return &ResolvedContext{Context: ctx, Resolution: res}
 }
 
 // ResolutionFrom returns the resolution WithResolution put in ctx.
 func ResolutionFrom(ctx context.Context) (Resolution, bool) {
-	res, ok := ctx.Value(resolutionKey{}).(Resolution)
-	return res, ok
+	if res, ok := ctx.Value(resolutionKey{}).(*Resolution); ok {
+		return *res, true
+	}
+	return Resolution{}, false
+}
+
+// Routed is r as the handler behind a Resolver sees it: with context ctx,
+// which should carry the resolution (WithResolution), and the escaped
+// path Resolve returned for r, with the tenant prefix taken off as
+// http.StripPrefix does. It copies r once, and r.URL only when the path
+// changed.
+func Routed(r *http.Request, ctx context.Context, path string) *http.Request {
+	return RoutedTo(r, ctx, path, nil)
+}
+
+// RoutedTo is Routed that writes the URL's copy, when the path changed,
+// to u rather than a new URL, such as a field of ctx, so the request is
+// handed on with one allocation fewer. u must not be used for anything
+// else; nil allocates.
+func RoutedTo(r *http.Request, ctx context.Context, path string, u *url.URL) *http.Request {
+	r2 := r.WithContext(ctx)
+	esc := r.URL.EscapedPath()
+	if path == esc {
+		return r2
+	}
+	if u == nil {
+		u = new(url.URL)
+	}
+	*u = *r.URL
+	if u.RawPath == "" && esc == u.Path {
+		// The path needed no escaping, so neither does its tail: the
+		// common case, without unescaping and escaping it again.
+		u.Path = path
+	} else {
+		// path is a tail of an escaped path, so it unescapes.
+		p, _ := url.PathUnescape(path)
+		u.Path, u.RawPath = p, ""
+		if u.EscapedPath() != path {
+			u.RawPath = path
+		}
+	}
+	r2.URL = u
+	return r2
 }
 
 // Handler resolves each request's scope and serves it with next, with the
@@ -413,18 +529,7 @@ func (rv *Resolver) Handler(next http.Handler, fail func(http.ResponseWriter, *h
 			fail(w, r, err)
 			return
 		}
-		r2 := r.WithContext(WithResolution(r.Context(), res))
-		if path != r.URL.EscapedPath() {
-			u := *r.URL
-			// path is a tail of an escaped path, so it unescapes.
-			p, _ := url.PathUnescape(path)
-			u.Path, u.RawPath = p, ""
-			if u.EscapedPath() != path {
-				u.RawPath = path
-			}
-			r2.URL = &u
-		}
-		next.ServeHTTP(w, r2)
+		next.ServeHTTP(w, Routed(r, WithResolution(r.Context(), res), path))
 	})
 }
 

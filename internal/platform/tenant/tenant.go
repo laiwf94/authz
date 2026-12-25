@@ -129,10 +129,15 @@ func WithScope(ctx context.Context, s Scope) context.Context {
 	return context.WithValue(ctx, scopeKey{}, s)
 }
 
-// FromContext returns the scope WithScope put in ctx.
+// FromContext returns the scope WithScope or WithResolution put in ctx.
 func FromContext(ctx context.Context) (Scope, bool) {
-	s, ok := ctx.Value(scopeKey{}).(Scope)
-	return s, ok
+	switch v := ctx.Value(scopeKey{}).(type) {
+	case Scope:
+		return v, true
+	case *Resolution:
+		return v.Scope, true
+	}
+	return Scope{}, false
 }
 
 // Tenant is a registered tenant.

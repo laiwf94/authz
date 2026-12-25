@@ -3931,29 +3931,57 @@ refused (`tenant_not_found`, 404), never served as the default tenant;
 the path's tenant must be in canonical form, so `/t/%61cme` and `/t/Acme`
 are refused rather than decoded. Every resolved scope is checked with
 `ResolverOptions.Usable` (`Store.Usable`: the scope exists and it and its
-tenant are enabled, one point read per record, decoded only when it
-changed), so a disabled tenant or organization is refused
-(`tenant_disabled`, 403) on its first request. `RefusalOf` maps the
+tenant are enabled), so a disabled tenant or organization is refused
+(`tenant_disabled`, 403) on its first request. `Store.Usable` opens no
+transaction, and remembers each scope it found usable with the revision
+it read the records at (#91): while no commit has written the registry
+since, it answers from memory. It learns of registry writes by reading
+the MVCC's change feed (`Changes`) from where it last stopped whenever
+the head has moved, once per commit, by whichever request gets there
+first (a request that finds another reading it reads the records
+instead of waiting); the feed's recent batches are in memory in both
+stores. Any commit to the `tenants` space, through this store or another
+writer of the MVCC such as a replica applying its leader's commits,
+empties the cache, and a feed compacted past where it stopped is taken as
+a change, so the next check of every scope reads its records again. Only
+usable scopes are remembered: names that are not registered cannot grow
+it. `ResolverOptions.Check` (`Store.Check`) is the same check returning
+the scope's `Slot`, which `Resolve` hands back in `Resolution.Slot`: a
+place beside the remembered answer where the caller keeps two values of
+its own for the scope, and where the resolver keeps the scope's public
+URL and cookie name for the last host and path prefix it was reached at,
+so a request to a known scope builds no strings. A slot lasts as long as
+the answer: a registry change gives every scope a new, empty one. `RefusalOf` maps the
 errors to these statuses and reasons; a registry that cannot be read is
 `tenant_unavailable` (503).
 
 `Resolution` carries the scope, the source, the scope's public URL (for
-links, redirects, callback addresses and issuers) and its cookie name:
+links, redirects, callback addresses and issuers), its slot and its cookie
+name:
 the default tenant keeps `CookieName`, and every other scope gets
 `<CookieName>.<tenant>[.<org>]`, so scopes that share a host (path and
 login hint tenants) never overwrite or read each other's cookies, and a
 `__Host-` name keeps its prefix. `Resolver.Handler` serves a request with
 the resolution and its scope in the context (`ResolutionFrom`,
 `FromContext`) and the tenant segment taken off the path, as
-`http.StripPrefix` does, keeping escaped segments.
+`http.StripPrefix` does, keeping escaped segments (`Routed`). The context
+is a `ResolvedContext`, one allocation that answers both lookups, which a
+handler adding values of its own can embed, and `RoutedTo` writes the
+stripped URL into memory the caller gives, such as that same context.
 
 `TestResolve` covers each source, the precedence rules, every refusal and
 the public URLs and cookies; `FuzzResolve` checks, for any host and
 target, that a resolved scope is the one the host or path names, that the
 handler's path is the request's less exactly the scope's segment, and
-that the cookie is the scope's. On a 4-vCPU container resolving by host
-costs 0.40 us, by path 0.54 us and the default 0.32 us, the registry
-check on a `memstore` included (`BenchmarkResolve`).
+that the cookie is the scope's. `TestResolveWithCheck` resolves requests
+moving between hosts and paths through a resolver with `Check`, and a
+second one with another public URL sharing its slots, and finds every
+resolution the same as one without; `TestCheckRemembers`,
+`TestCheckSeesOtherWriters` (another store, a raw commit, a compacted
+feed) and `TestCheckConcurrent` cover the cache. On a 4-vCPU container
+resolving by host costs 0.31 us, by path 0.34 us and the default 0.14
+us, the registry check on a `memstore` included (`BenchmarkResolve`;
+0.40, 0.54 and 0.32 us before the check was remembered).
 
 ### Serving the sign-on gateway per tenant
 
@@ -4214,7 +4242,12 @@ the configuration to build it from:
   cache is keyed by tenant ID. Concurrent first requests share one build.
 - **Idle tenants cost a map entry.** When `Config` returns the file's
   configuration itself (the same pointer) the entry holds the running
-  runtime, nothing is built and no audit record is written. A tenant
+  runtime, nothing is built and no audit record is written. A request
+  finds its runtime in its scope's registry slot (`scopeRuntime`): a
+  handle of the runtime and the cache's generation, which goes up on
+  every reload and `TenantChanged`, so a handle of an older generation is
+  looked up again. Every tenant served with the running runtime points to
+  one shared handle. A tenant
   with objects of its own is built over the running runtime: a provider
   whose configuration and claim names are the same as the running one's
   is taken as it is (`buildOptions.reuse`), so its discovery, SAML
@@ -4243,6 +4276,60 @@ the configuration to build it from:
 `TestTenantRuntimeBackchannelLogout` and `TestTenantRuntimeSAML`
 (internal/authn/server) and `TestOnChange` (internal/authn/tenantconfig)
 cover this.
+
+### 10,000 tenants on one node
+
+The roadmap's bar for tenancy (#91) is 10,000 tenants on one node, with
+an idle tenant under 4 KB of resident memory and tenant routing adding
+under 1 us to a request. CI's "Benchmark limits" step holds both.
+
+**Routing.** `BenchmarkTenantRouting` (internal/authn/server) registers
+10,000 tenants, serves each once through the gateway's tenancy
+middleware, then serves requests to `/t/<tenant>/auth` over all of them
+in a shuffled order, so a tenant's state is not in the CPU's cache from
+its last request; the handler behind the middleware only answers 204.
+What it measures is everything tenancy adds to a public request:
+resolving the tenant from the path, the registry check, finding the
+scope's session store and runtime, and the request handed on with them
+in its context and the prefix taken off its path. A request finds all of
+that with one map lookup: `Store.Check`'s remembered answer, whose slot
+holds the scope's `scopeStore` (`Value`) and its runtime handle (`Aux`),
+the public URL and the cookie name. It then makes one copy of the
+request (`WithContext`) and one other allocation, a `siteContext` that
+is the resolved context, the scope's site and the stripped URL at once.
+`TestTenantRouting` checks each scope's slot holds that scope's own
+store, also after a registry change empties the slots.
+
+On a 4-vCPU container it costs 0.59 to 0.67 us a request (the median of
+five runs, over several sets; CI fails over 1 us), 626 B and 3
+allocations, one of them the benchmark's own path. Before the work for this limit it was 2.7 us and
+16 allocations: three request copies, a transaction opened to check the
+tenant, a point read of its record in the MVCC (0.4 us alone at 10,000
+tenants), a context value per key, and three maps keyed by scope or
+tenant each read on every request.
+
+**Memory.** `BenchmarkTenantMemory` (cmd/authz/internal/gateway) seeds a
+data directory with one tenant and another with 10,001, starts `authz
+gateway` over each (`run`, a `tenancy` section with `path_prefix`, the
+registry and sessions in a disk store under `data_dir`) in a process of
+its own, serves the default tenant, samples memory, sends one
+forward-auth request to every tenant, and samples again; each sample
+follows a collection that returns freed memory to the system
+(`debug.FreeOSMemory`). The difference between the two processes, per
+tenant, is what an idle tenant costs: its registry record (in the disk
+store's memtable after the log is replayed), its open session store, its
+remembered registry answer, slot and address, its entry in the runtime
+cache and the store map. `TestTenantMemory` runs the same on 50 tenants
+and checks a served tenant leaves no goroutine behind.
+
+| Per idle tenant, 10,000 tenants | Resident (RSS) | Live heap |
+| --- | --- | --- |
+| registered and served once | 2.2 KB | 1.6 KB |
+| of which serving it added | 1.9 KB | 1.3 KB |
+
+CI fails when the median RSS per tenant of three runs is over 4,096
+bytes. `scripts/bench-limit.go` holds a unit a benchmark reports with
+`b.ReportMetric` (`rss-B/tenant`) to a limit as it holds ns/op.
 
 ### Organization members and invitations (internal/authn/orgs)
 

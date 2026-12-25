@@ -62,12 +62,20 @@ jobs:
       # a gateway decision in an app with 1,000 path and claim rules under
       # 2 us with no allocations (#82), held against the median of five
       # runs. Regressions against a baseline are the bench gate's (#86).
+      # Then 10,000 tenants on one node (#91): tenant routing (resolving a
+      # request's tenant, checking it, finding its sessions and runtime)
+      # under 1 us, the median of five runs, and an idle tenant under 4 KB
+      # of resident memory, the median of three.
       - name: Benchmark limits
         shell: bash
         run: |
           set -o pipefail
           go test -run '^$' -bench '^BenchmarkDecide$' -benchmem -count 5 ./internal/authn/policy \
             | go run scripts/bench-limit.go -limit 'BenchmarkDecide:ns=2000,allocs=0'
+          go test -run '^$' -bench '^BenchmarkTenantRouting$' -benchmem -count 5 ./internal/authn/server \
+            | go run scripts/bench-limit.go -limit 'BenchmarkTenantRouting:ns=1000'
+          go test -run '^$' -bench '^BenchmarkTenantMemory$' -benchtime 1x -count 3 ./cmd/authz/internal/gateway \
+            | go run scripts/bench-limit.go -limit 'BenchmarkTenantMemory:rss-B/tenant=4096'
 
   secret-scan:
     runs-on: ubuntu-latest

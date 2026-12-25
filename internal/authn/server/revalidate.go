@@ -136,7 +136,7 @@ func (s *Server) revalidateStores() []revalidateStore {
 		}
 		s.tenants.each(func(sc tenant.Scope, e *scopeStore) {
 			if e.opened {
-				ctx := context.WithValue(context.Background(), siteKey{}, &scopeSite{res: tenant.Resolution{Scope: sc}, store: e})
+				ctx := context.WithValue(context.Background(), siteKey{}, &scopeSite{res: &tenant.Resolution{Scope: sc}, store: e})
 				out = append(out, revalidateStore{sessions: e.sessions, tag: e.tag, ctx: ctx, tenant: sc.Tenant})
 			}
 		})
