@@ -982,6 +982,33 @@ The admin and agent APIs listen on separate addresses, both loopback by
 default. The admin API always wants its own token of 32 or more characters,
 compared in constant time, and agent credentials are useless there.
 
+Admin credentials rotate with an overlap that ends at a fixed time, not a
+duration counted from the start: a restart or a reload during the overlap
+cannot stretch it, and the old token stops working at the gateway's clock
+with no action needed. The check is made on every request, so an old token
+cannot outlive its end on a long-running process. The break-glass token's
+previous value is compared in constant time like the current one; an
+administrator's previous digest is a second map lookup, so neither tells an
+attacker how close a guess came. A previous digest may not be any agent's
+or administrator's current or previous one, and not its own new one, so a
+rotation cannot hand one credential to two principals. Each use of an old
+token is counted and logged with the administrator's id, so the operator
+can see who has still to switch before the end; a use after the end is
+logged apart, so a 401 from a stale client is explained.
+
+The audit log's checkpoint key rotates the same way
+(`AUTHZ_AUDIT_PREVIOUS_KEY` and `_UNTIL`, `audit.Options.Previous`). The
+old key is held as a public key only: it can never sign. During the overlap
+a checkpoint it signed counts as the log's own in the two places the log
+reads its own checkpoints back. The first is the open, which still refuses a
+log cut at its end. The second is retention, which still relies on the last
+export. After the overlap such a checkpoint is ignored. The time limit
+matters: a leaked old key could otherwise forge an "exported" checkpoint
+and let retention remove segments nobody exported. The log never adopts an
+old-key checkpoint as its newest, so the open signs the same state again
+with the new key and `GET /admin/audit/checkpoint` serves only new-key
+checkpoints.
+
 Secrets stay out of logs. Tokens are never logged; upstream credentials come
 from environment variables named in the config, and errors name the variable,
 not its value; internal errors return a request id to the caller and keep the

@@ -38,6 +38,8 @@ grantd_rate_limited_total counter
 grantd_write_rejected_total counter
 mcpfake_http_request_duration_seconds histogram route server
 mcpfake_http_requests_total counter code route server
+toolgate_admin_expired_token_total counter admin
+toolgate_admin_previous_token_total counter admin
 toolgate_admin_refusals_total counter route
 toolgate_approval_notifications_queued gauge
 toolgate_approval_notifications_total counter result webhook

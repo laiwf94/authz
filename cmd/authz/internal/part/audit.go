@@ -69,6 +69,13 @@ const (
 	// exported checkpoint covers them. They need the signing key.
 	AuditRetainBytesEnv = "AUTHZ_AUDIT_RETAIN_BYTES"
 	AuditRetainAgeEnv   = "AUTHZ_AUDIT_RETAIN_AGE"
+	// AuditPreviousKeyEnv is, while the signing key is rotated, the
+	// public key of the one it replaced (<name>+<hash>+<key>, as "authz
+	// audit keygen" prints it), and AuditPreviousKeyUntilEnv the RFC 3339
+	// time the overlap ends. Until then a checkpoint the old key signed
+	// counts as the log's own (audit.Options.Previous).
+	AuditPreviousKeyEnv      = "AUTHZ_AUDIT_PREVIOUS_KEY"
+	AuditPreviousKeyUntilEnv = "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL"
 )
 
 // AuditSigning is the checkpoint configuration the environment gives.
@@ -77,11 +84,17 @@ type AuditSigning struct {
 	Signer *audit.Signer
 	Every  time.Duration
 	Retain audit.Retention
+	// Previous and PreviousUntil are the replaced key and the end of
+	// its overlap; Previous is nil outside a rotation.
+	Previous      *audit.Verifier
+	PreviousUntil time.Time
 }
 
 // AuditSigningFromEnv reads AUTHZ_AUDIT_SIGNING_KEY (or its _FILE
 // spelling), AUTHZ_AUDIT_CHECKPOINT_INTERVAL and the retention limits
-// AUTHZ_AUDIT_RETAIN_BYTES and AUTHZ_AUDIT_RETAIN_AGE. A malformed key,
+// AUTHZ_AUDIT_RETAIN_BYTES and AUTHZ_AUDIT_RETAIN_AGE, and during a key
+// rotation AUTHZ_AUDIT_PREVIOUS_KEY and AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL. A
+// malformed key,
 // interval or limit, both spellings of the key, a key file that cannot be
 // read, or an interval or a limit without a key is an error that starts
 // with the variable's name and a colon; no error repeats the key.
@@ -100,6 +113,7 @@ func AuditSigningFromEnv(getenv func(string) string) (AuditSigning, error) {
 	}
 	every := getenv(AuditCheckpointIntervalEnv)
 	retainBytes, retainAge := getenv(AuditRetainBytesEnv), getenv(AuditRetainAgeEnv)
+	prev, prevUntil := getenv(AuditPreviousKeyEnv), getenv(AuditPreviousKeyUntilEnv)
 	if _, err := audit.ParseRetention(retainBytes, ""); err != nil {
 		return out, fmt.Errorf("%s: %v", AuditRetainBytesEnv, err)
 	}
@@ -109,6 +123,7 @@ func AuditSigningFromEnv(getenv func(string) string) (AuditSigning, error) {
 	if key == "" {
 		for _, v := range []struct{ name, val string }{
 			{AuditCheckpointIntervalEnv, every}, {AuditRetainBytesEnv, retainBytes}, {AuditRetainAgeEnv, retainAge},
+			{AuditPreviousKeyEnv, prev}, {AuditPreviousKeyUntilEnv, prevUntil},
 		} {
 			if v.val != "" {
 				return out, fmt.Errorf("%s: needs %s", v.name, AuditSigningKeyEnv)
@@ -128,7 +143,36 @@ func AuditSigningFromEnv(getenv func(string) string) (AuditSigning, error) {
 	if out.Every, err = audit.ParseCheckpointEvery(every); err != nil {
 		return AuditSigning{}, fmt.Errorf("%s: %v", AuditCheckpointIntervalEnv, err)
 	}
+	if out.Previous, out.PreviousUntil, err = previousAuditKey(out.Signer, prev, prevUntil); err != nil {
+		return AuditSigning{}, err
+	}
 	return out, nil
+}
+
+// previousAuditKey reads the replaced checkpoint key and the end of its
+// overlap: both or neither, a public key that is not the signer's own,
+// and an RFC 3339 time.
+func previousAuditKey(s *audit.Signer, key, until string) (*audit.Verifier, time.Time, error) {
+	switch {
+	case key == "" && until == "":
+		return nil, time.Time{}, nil
+	case key == "":
+		return nil, time.Time{}, fmt.Errorf("%s: needs %s", AuditPreviousKeyUntilEnv, AuditPreviousKeyEnv)
+	case until == "":
+		return nil, time.Time{}, fmt.Errorf("%s: needs %s, the RFC 3339 time the previous key stops counting", AuditPreviousKeyEnv, AuditPreviousKeyUntilEnv)
+	}
+	v, err := audit.ParseVerifier(key)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%s: %s", AuditPreviousKeyEnv, strings.TrimPrefix(err.Error(), "audit: "))
+	}
+	if v.String() == s.Verifier().String() {
+		return nil, time.Time{}, fmt.Errorf("%s: is the public key of %s itself; a rotation needs a new signing key", AuditPreviousKeyEnv, AuditSigningKeyEnv)
+	}
+	t, err := time.Parse(time.RFC3339, until)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%s: %q is not an RFC 3339 time such as 2027-01-08T00:00:00Z", AuditPreviousKeyUntilEnv, until)
+	}
+	return v, t, nil
 }
 
 // Options adds the signer, its interval and a reporter of failed
@@ -140,6 +184,7 @@ func (s AuditSigning) Options(o audit.Options, log *slog.Logger) audit.Options {
 		return o
 	}
 	o.Signer, o.CheckpointEvery, o.Retention = s.Signer, s.Every, s.Retain
+	o.Previous, o.PreviousUntil = s.Previous, s.PreviousUntil
 	o.OnCheckpointError = func(err error) {
 		log.Warn("audit checkpoint not written; the next one tries again", "err", err.Error())
 	}

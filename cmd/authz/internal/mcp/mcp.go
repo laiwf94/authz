@@ -23,6 +23,9 @@
 //	TOOLGATE_ADDR             AUTHZ_MCP_ADDR             agent listener (default "127.0.0.1:8080")
 //	TOOLGATE_ADMIN_ADDR       AUTHZ_MCP_ADMIN_ADDR       admin listener (default "127.0.0.1:8081")
 //	TOOLGATE_ADMIN_TOKEN      AUTHZ_MCP_ADMIN_TOKEN      bearer token for the admin API, at least 32 characters (required)
+//	TOOLGATE_ADMIN_PREVIOUS_TOKEN AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN  the admin token before a rotation, still accepted
+//	                                                     until TOOLGATE_ADMIN_PREVIOUS_UNTIL
+//	TOOLGATE_ADMIN_PREVIOUS_UNTIL AUTHZ_MCP_ADMIN_PREVIOUS_UNTIL  RFC 3339 time the previous admin token stops working
 //	TOOLGATE_CONFIG           AUTHZ_MCP_CONFIG           path of the JSON config: agents, upstreams, limits (required)
 //	TOOLGATE_POLICY           AUTHZ_MCP_POLICY           path of the JSON policy, reloaded when it changes (required)
 //	TOOLGATE_AUDIT_LOG        AUTHZ_MCP_AUDIT_LOG        path of the append-only audit log (required); may be
@@ -55,10 +58,12 @@
 //	TOOLGATE_DRAIN_DELAY      AUTHZ_MCP_DRAIN_DELAY      after SIGTERM, how long the admin /readyz answers 503 while requests are still accepted (default 0s)
 //	TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
 //
-// The three secrets, TOOLGATE_ADMIN_TOKEN, TOOLGATE_AUDIT_KEY and
-// TOOLGATE_SIGNING_KEYS, can instead be read from a file named by the same
-// variable with _FILE added (TOOLGATE_ADMIN_TOKEN_FILE or
-// AUTHZ_MCP_ADMIN_TOKEN_FILE, TOOLGATE_AUDIT_KEY_FILE or
+// The secrets, TOOLGATE_ADMIN_TOKEN, TOOLGATE_ADMIN_PREVIOUS_TOKEN,
+// TOOLGATE_AUDIT_KEY and TOOLGATE_SIGNING_KEYS, can instead be read from a
+// file named by the same variable with _FILE added
+// (TOOLGATE_ADMIN_TOKEN_FILE or AUTHZ_MCP_ADMIN_TOKEN_FILE,
+// TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE or AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE,
+// TOOLGATE_AUDIT_KEY_FILE or
 // AUTHZ_MCP_AUDIT_KEY_FILE, TOOLGATE_SIGNING_KEYS_FILE or
 // AUTHZ_MCP_SIGNING_KEYS_FILE), as a mounted secret is. The file must be a
 // regular file that only its owner can change and that other users cannot
@@ -134,6 +139,10 @@ different values is an error:
   TOOLGATE_ADDR             AUTHZ_MCP_ADDR             agent listener (default "127.0.0.1:8080")
   TOOLGATE_ADMIN_ADDR       AUTHZ_MCP_ADMIN_ADDR       admin listener (default "127.0.0.1:8081")
   TOOLGATE_ADMIN_TOKEN      AUTHZ_MCP_ADMIN_TOKEN      admin API bearer token, at least 32 characters (required)
+  TOOLGATE_ADMIN_PREVIOUS_TOKEN  AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN  during a rotation, the admin token being
+                                                       replaced, still accepted until the next variable
+  TOOLGATE_ADMIN_PREVIOUS_UNTIL  AUTHZ_MCP_ADMIN_PREVIOUS_UNTIL  RFC 3339 time the previous admin token
+                                                       stops working (required with it)
   TOOLGATE_CONFIG           AUTHZ_MCP_CONFIG           JSON config: agents, upstreams, limits (required)
   TOOLGATE_POLICY           AUTHZ_MCP_POLICY           JSON policy, reloaded when it changes (required)
   TOOLGATE_AUDIT_LOG        AUTHZ_MCP_AUDIT_LOG        append-only audit log (required); may be the
@@ -181,10 +190,11 @@ different values is an error:
                                                        while requests are still accepted (default 0s)
   TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
 
-The admin token, audit key and signing keys can be read from files instead,
+The admin tokens, audit key and signing keys can be read from files instead,
 named by their variable with _FILE added; setting both is an error:
 
   TOOLGATE_ADMIN_TOKEN_FILE  AUTHZ_MCP_ADMIN_TOKEN_FILE
+  TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE  AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE
   TOOLGATE_AUDIT_KEY_FILE    AUTHZ_MCP_AUDIT_KEY_FILE
   TOOLGATE_SIGNING_KEYS_FILE AUTHZ_MCP_SIGNING_KEYS_FILE
 
@@ -300,6 +310,8 @@ func cliAs(ctx context.Context, prog string, args []string, getenv func(string) 
 type config struct {
 	addr, adminAddr string
 	adminToken      string
+	adminPrevious   string    // TOOLGATE_ADMIN_PREVIOUS_TOKEN
+	adminPrevUntil  time.Time // TOOLGATE_ADMIN_PREVIOUS_UNTIL
 	configPath      string
 	policyPath      string
 	auditPath       string
@@ -315,6 +327,44 @@ type config struct {
 	poll            time.Duration
 	logLevel        slog.Level
 	http            httpserver.Options // TOOLGATE_TLS_* and TOOLGATE_DRAIN_*
+}
+
+// previousAdminToken checks the break-glass token a rotation replaces and
+// the time it stops working: both or neither, the token at least 32
+// characters and not the current one, the time in RFC 3339. Its errors
+// start with the suffix of the member or variable they are about: TOKEN
+// or UNTIL.
+func previousAdminToken(current, previous, until string) (string, time.Time, error) {
+	switch {
+	case previous == "" && until == "":
+		return "", time.Time{}, nil
+	case until == "":
+		return "", time.Time{}, errors.New("UNTIL is required with the previous admin token: the time it stops working, in RFC 3339")
+	case previous == "":
+		return "", time.Time{}, errors.New("UNTIL needs the previous admin token")
+	case len(previous) < 32:
+		return "", time.Time{}, errors.New("TOKEN must be at least 32 characters")
+	case previous == current:
+		return "", time.Time{}, errors.New("TOKEN is the admin token; a rotation needs a new one")
+	}
+	t, err := time.Parse(time.RFC3339, until)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("UNTIL %q is not an RFC 3339 time such as 2027-01-08T00:00:00Z", until)
+	}
+	return previous, t, nil
+}
+
+// previousMember splits an error of previousAdminToken into the section
+// member it is about, admin_previous_token or admin_previous_until, and
+// the rest of its message.
+func previousMember(err error) (string, string) {
+	suffix, msg, _ := strings.Cut(err.Error(), " ")
+	return "admin_previous_" + strings.ToLower(suffix), msg
+}
+
+// adminTokens are the break-glass credentials cfg gives the admin API.
+func (c config) adminTokens() gateway.AdminTokens {
+	return gateway.AdminTokens{Token: c.adminToken, Previous: c.adminPrevious, PreviousUntil: c.adminPrevUntil}
 }
 
 func required(getenv func(string) string, name string) (string, error) {
@@ -372,6 +422,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if len(c.adminToken) < 32 {
 		return c, errors.New("TOOLGATE_ADMIN_TOKEN must be at least 32 characters")
+	}
+	if c.adminPrevious, c.adminPrevUntil, err = previousAdminToken(c.adminToken, getenv("TOOLGATE_ADMIN_PREVIOUS_TOKEN"),
+		getenv("TOOLGATE_ADMIN_PREVIOUS_UNTIL")); err != nil {
+		return c, fmt.Errorf("TOOLGATE_ADMIN_PREVIOUS_%s", err)
 	}
 	if c.configPath, err = required(getenv, "TOOLGATE_CONFIG"); err != nil {
 		return c, err
@@ -518,6 +572,16 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 				"config", fm.path, "ignored", ignored)
 		}
 	}
+	if cfg.adminPrevious != "" {
+		until := cfg.adminPrevUntil.UTC().Format(time.RFC3339)
+		if time.Now().Before(cfg.adminPrevUntil) {
+			log.Info("previous admin token accepted until the overlap ends; switch every client to the new token before then",
+				"previous_until", until)
+		} else {
+			log.Warn("the previous admin token's overlap has ended, so it is refused; remove it from the configuration",
+				"previous_until", until)
+		}
+	}
 	// Agent tokens are signed and verified on a key ring: the keys file's
 	// agent ring, or the signing keys as a configured one.
 	ring, fk, err := agentRing(h, cfg, gc, time.Now(), log, fm != nil)
@@ -622,7 +686,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	lim := httpserver.Limits{WriteTimeout: 6 * time.Minute, MaxHeaderBytes: 32 << 10}
 	g, err := h.Binder()(cfg.http,
 		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: gw.Handler(), Limits: lim},
-		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandler(cfg.adminToken), Limits: lim,
+		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandlerTokens(cfg.adminTokens()), Limits: lim,
 			ReadyPath: "/readyz", Ready: gw.ReadyHandler()})
 	if err != nil {
 		return err

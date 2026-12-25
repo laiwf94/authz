@@ -24,13 +24,14 @@ var gatewayEnv = []string{
 	"TLS_CERT", "TLS_KEY", "TLS_CLIENT_CA", "DRAIN_DELAY", "DRAIN_TIMEOUT",
 	"KEYS_FILE", "SIGNING_ROTATE_EVERY", "SIGNING_OVERLAP",
 	"ADMIN_TOKEN_FILE", "AUDIT_KEY_FILE", "SIGNING_KEYS_FILE",
+	"ADMIN_PREVIOUS_TOKEN", "ADMIN_PREVIOUS_TOKEN_FILE", "ADMIN_PREVIOUS_UNTIL",
 }
 
 // secretEnv lists the gateway's secrets. Each may instead be read from the
 // file its _FILE variable names (TOOLGATE_ADMIN_TOKEN_FILE or
 // AUTHZ_MCP_ADMIN_TOKEN_FILE), as a mounted secret is, and that file must
 // pass pcfg.CheckSecretMode.
-var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "AUDIT_KEY", legacyPrefix + "SIGNING_KEYS"}
+var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "ADMIN_PREVIOUS_TOKEN", legacyPrefix + "AUDIT_KEY", legacyPrefix + "SIGNING_KEYS"}
 
 // withSecretFiles answers a lookup of each of secretEnv with the content of
 // the file its _FILE variable names, read once now.

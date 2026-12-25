@@ -127,14 +127,18 @@ type Log struct {
 
 	// Checkpoints (checkpoint.go); signer is nil without them. cp and
 	// cpNote are the newest checkpoint, guarded by mu.
-	signer    *Signer
-	verifier  *Verifier
-	cp        Checkpoint
-	cpNote    []byte
-	onCPError func(error)
-	cpStop    chan struct{}
-	cpDone    chan struct{}
-	closeOnce sync.Once
+	signer   *Signer
+	verifier *Verifier
+	// previous verifies checkpoints of the key signer replaced, before
+	// previousUntil (Options.Previous).
+	previous      *Verifier
+	previousUntil time.Time
+	cp            Checkpoint
+	cpNote        []byte
+	onCPError     func(error)
+	cpStop        chan struct{}
+	cpDone        chan struct{}
+	closeOnce     sync.Once
 
 	// tree is the Merkle tree of every record (tree.go), kept with a
 	// signer only; guarded by mu.
@@ -165,6 +169,17 @@ type Options struct {
 	// when records were added, after each rotation and on Close.
 	Signer          *Signer
 	CheckpointEvery time.Duration
+	// Previous, if set, is the public key of the signing key Signer
+	// replaced. Until PreviousUntil a checkpoint it signed counts as the
+	// log's own: the stored checkpoint still guards against records cut
+	// from the log's end when the log opens under the new key, and
+	// retention still relies on the last checkpoint exported under the
+	// old one. From PreviousUntil on, such a checkpoint counts for
+	// nothing. The log signs only with Signer, so the first checkpoint
+	// after the open replaces the old key's. Previous needs Signer and
+	// PreviousUntil, and must not be Signer's own key.
+	Previous      *Verifier
+	PreviousUntil time.Time
 	// OnCheckpointError, if set, is told about checkpoints that could not
 	// be written on the timer or after a rotation; neither fails an
 	// append.
@@ -196,6 +211,16 @@ func OpenWith(path string, o Options) (*Log, error) {
 	}
 	if o.Retention.MaxBytes < 0 || o.Retention.MaxAge < 0 {
 		return nil, errors.New("audit: retention limits must not be negative")
+	}
+	if o.Previous != nil {
+		switch {
+		case o.Signer == nil:
+			return nil, errors.New("audit: a previous checkpoint key needs a signing key")
+		case o.PreviousUntil.IsZero():
+			return nil, errors.New("audit: a previous checkpoint key needs the time its overlap ends")
+		case o.Previous.name == o.Signer.name && o.Previous.hash == o.Signer.hash:
+			return nil, errors.New("audit: the previous checkpoint key is the signing key's own")
+		}
 	}
 	if o.Retention.Enabled() && o.Signer == nil {
 		return nil, errors.New("audit: retention needs a signing key: only segments an exported checkpoint covers are removed")
@@ -262,6 +287,7 @@ func OpenWith(path string, o Options) (*Log, error) {
 			return nil, errors.New("audit: negative checkpoint interval")
 		}
 		l.signer, l.verifier, l.onCPError = o.Signer, o.Signer.Verifier(), o.OnCheckpointError
+		l.previous, l.previousUntil = o.Previous, o.PreviousUntil
 		if l.tree = resume.tree(res); l.tree == nil {
 			if err := l.rebuildTree(); err != nil {
 				f.Close()

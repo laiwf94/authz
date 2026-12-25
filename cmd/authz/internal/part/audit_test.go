@@ -80,6 +80,20 @@ func TestAuditSigningFromEnv(t *testing.T) {
 		t.Fatalf("reported %q", reported)
 	}
 
+	// A rotation: the replaced key's public half until the overlap ends.
+	_, oldV, err := audit.GenerateKey(rand.Reader, "audit.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = AuditSigningFromEnv(getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", oldV,
+		"AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T09:00:00+09:00"))
+	if err != nil || s.Previous == nil || s.Previous.String() != oldV || !s.PreviousUntil.Equal(time.Date(2027, 1, 8, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("previous key: %+v %v", s, err)
+	}
+	if o := s.Options(audit.Options{}, log); o.Previous != s.Previous || !o.PreviousUntil.Equal(s.PreviousUntil) {
+		t.Fatalf("Options: %+v", o)
+	}
+
 	bad := strings.Replace(skey, "audit.example", "audit.other", 1)
 	for _, tc := range []struct {
 		env  func(string) string
@@ -102,6 +116,14 @@ func TestAuditSigningFromEnv(t *testing.T) {
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_RETAIN_BYTES", "1MB"), `AUTHZ_AUDIT_RETAIN_BYTES: size limit "1MB" is not a whole number`},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_RETAIN_AGE", "10m"), "AUTHZ_AUDIT_RETAIN_AGE: age limit 10m0s is under the minimum"},
 		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_RETAIN_AGE", "-1h"), "AUTHZ_AUDIT_RETAIN_AGE: must not be negative"},
+		{getenv("AUTHZ_AUDIT_PREVIOUS_KEY", oldV, "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY: needs AUTHZ_AUDIT_SIGNING_KEY"},
+		{getenv("AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL: needs AUTHZ_AUDIT_SIGNING_KEY"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", oldV), "AUTHZ_AUDIT_PREVIOUS_KEY: needs AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL: needs AUTHZ_AUDIT_PREVIOUS_KEY"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", vkey, "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY: is the public key of AUTHZ_AUDIT_SIGNING_KEY itself"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY: that is a signing key"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", "hunter2", "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08T00:00:00Z"), "AUTHZ_AUDIT_PREVIOUS_KEY: public key:"},
+		{getenv("AUTHZ_AUDIT_SIGNING_KEY", skey, "AUTHZ_AUDIT_PREVIOUS_KEY", oldV, "AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL", "2027-01-08"), `AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL: "2027-01-08" is not an RFC 3339 time`},
 	} {
 		s, err := AuditSigningFromEnv(tc.env)
 		if err == nil || !strings.HasPrefix(err.Error(), tc.want) || s.Signer != nil {

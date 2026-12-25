@@ -618,6 +618,20 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Admin tokens and the audit signing key rotate with an overlap** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  `TOOLGATE_ADMIN_PREVIOUS_TOKEN` (or `_FILE`, `AUTHZ_MCP_` names,
+  `$.mcp.admin_previous_token`) with `TOOLGATE_ADMIN_PREVIOUS_UNTIL` keeps
+  the old break-glass token working until an RFC 3339 time; an
+  administrator in the agents config does the same with
+  `previous_token_sha256` and `previous_until`, applied on reload. Uses of
+  an old token are counted in `toolgate_admin_previous_token_total{admin}`
+  and logged; after the end it is a 401, counted in
+  `toolgate_admin_expired_token_total{admin}`. `AUTHZ_AUDIT_PREVIOUS_KEY`
+  with `AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL` keeps the old checkpoint key's
+  checkpoints counting until the end: a log cut at its end is still
+  refused at start after the key changes, and retention still relies on the
+  last export made under the old key. See docs/OPERATIONS.md, "Admin tokens
+  and the audit signing key".
 - **Secrets from files, and only from files other users cannot read** ([#102](https://github.com/laiwf94/authz/issues/102)).
   Every secret variable of the earlier binaries can now be read from a
   file named by the same variable with `_FILE` added, as a mounted secret

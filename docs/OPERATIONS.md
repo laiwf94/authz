@@ -161,6 +161,49 @@ development machine: 23,064 forward-auths, 40,859 checks and 37,353 MCP
 calls). With the overlap cut to one second, the same test fails within two
 seconds with refused cookies and consistency tokens.
 
+### Admin tokens and the audit signing key
+
+Credentials that are not on a key ring rotate with an overlap you set: the
+new value is put in force beside the old one, the old one keeps working
+until a time you give, and from then on it is refused without a reload or
+restart.
+
+- **The mcp break-glass token.** Set the new token in
+  `TOOLGATE_ADMIN_TOKEN` (or `AUTHZ_MCP_ADMIN_TOKEN`, or `$.mcp.admin_token`),
+  the old one in `TOOLGATE_ADMIN_PREVIOUS_TOKEN` (`_FILE`, or
+  `$.mcp.admin_previous_token`), and its end in RFC 3339 in
+  `TOOLGATE_ADMIN_PREVIOUS_UNTIL` (`$.mcp.admin_previous_until`), then
+  restart. The start logs `previous admin token accepted until the overlap
+  ends`, or warns that it has ended already.
+- **Each administrator's token.** In the agents config, move the old
+  digest to `previous_token_sha256`, put the new one in `token_sha256` and
+  the end in `previous_until`; it applies on reload:
+
+  ```json
+  {"id": "carol", "token_sha256": "<new>", "roles": ["approver"],
+   "previous_token_sha256": "<old>", "previous_until": "2027-01-08T00:00:00Z"}
+  ```
+
+- **The audit signing key.** Generate a new key with `authz audit keygen`,
+  put it in `AUTHZ_AUDIT_SIGNING_KEY` (or `_FILE`) on every process writing
+  the log, the old key's public half in `AUTHZ_AUDIT_PREVIOUS_KEY` and the
+  end in `AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL`, then restart them. Until the end,
+  the checkpoint the old key signed still stops a start on a log cut at its
+  end, and retention still removes the segments the last checkpoint
+  exported under the old key covers. Each open signs the log again with the
+  new key, so export once under the new key (`POST /admin/audit/export`)
+  before the overlap ends: after it, retention removes nothing until an
+  export under the new key. Auditors check older checkpoints with the old
+  public key, as before (`authz audit verify -key OLD -checkpoint NOTE`).
+
+During an overlap every admin request made with an old token is counted in
+`toolgate_admin_previous_token_total{admin}` and logged at warning level
+with the administrator's id, so you can see who has still to switch. An old
+token presented after the end is a 401, counted in
+`toolgate_admin_expired_token_total{admin}`. Remove the previous values
+once the overlap is over. A token that leaked is not rotated with an
+overlap: replace it and leave the previous value unset.
+
 ## Secrets in files
 
 Every secret can be kept out of the environment in a file, as container
@@ -172,7 +215,7 @@ spelling that names the file instead of holding the value:
 |---|---|
 | serve | `GRANTD_API_KEYS_FILE`, `GRANTD_TOKEN_KEY_FILE`, `GRANTD_REPLICATION_KEYS_FILE` |
 | gateway | `WICKET_ADMIN_TOKEN_FILE`, `WICKET_COOKIE_KEYS_FILE`, `WICKET_REPLICATION_KEYS_FILE` |
-| mcp | `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE`, `TOOLGATE_SIGNING_KEYS_FILE` (or `AUTHZ_MCP_…_FILE`) |
+| mcp | `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE`, `TOOLGATE_SIGNING_KEYS_FILE` (or `AUTHZ_MCP_…_FILE`) |
 | all | `AUTHZ_AUDIT_SIGNING_KEY_FILE`, `…_AUDIT_SHIP_SECRET_FILE`, `…_AUDIT_SHIP_PREVIOUS_SECRET_FILE`, and the `AUTHZ_<SECTION>_<MEMBER>_FILE` override of every secret member |
 
 Surrounding white space is trimmed, so a trailing newline does no harm; an

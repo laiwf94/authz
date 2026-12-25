@@ -23,12 +23,18 @@ import (
 // credentials are separate from any agent's, so an agent cannot approve
 // its own calls.
 func (g *Gateway) AdminHandler(adminToken string) http.Handler {
+	return g.AdminHandlerTokens(AdminTokens{Token: adminToken})
+}
+
+// AdminHandlerTokens is AdminHandler with the break-glass token's previous
+// value accepted until its overlap ends (AdminTokens).
+func (g *Gateway) AdminHandlerTokens(tokens AdminTokens) http.Handler {
 	hs := &httpx.Server{Name: "admin", Prefix: "toolgate", Log: g.log, Metrics: g.m}
 	mux := http.NewServeMux()
 	for _, rt := range g.adminRoutes() {
 		path := rt.pattern[strings.IndexByte(rt.pattern, ' ')+1:]
 		mux.Handle(rt.pattern, hs.Wrap(path, func(w http.ResponseWriter, r *http.Request) {
-			p := g.authenticateAdmin(r, adminToken)
+			p := g.authenticateAdmin(r, tokens)
 			if p == nil {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="toolgate-admin"`)
 				httpx.WriteError(w, r, http.StatusUnauthorized, "unauthenticated", "missing or invalid admin token")

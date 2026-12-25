@@ -367,8 +367,9 @@ func (l *Log) retainNow() {
 }
 
 // exported returns the last exported checkpoint of the log, checked: signed
-// by the log's key, within the log, and naming the hash its record has (or
-// the base's, once that record was removed). Size 0 when there is none.
+// by the log's key (or the key it replaced, during the overlap), within
+// the log, and naming the hash its record has (or the base's, once that
+// record was removed). Size 0 when there is none.
 func (l *Log) exported(segs []string, base *removedBase) (Checkpoint, []byte, error) {
 	note, err := os.ReadFile(ExportedPath(l.path))
 	if errors.Is(err, os.ErrNotExist) {
@@ -378,7 +379,7 @@ func (l *Log) exported(segs []string, base *removedBase) (Checkpoint, []byte, er
 		return Checkpoint{}, nil, fmt.Errorf("audit: %w", err)
 	}
 	name := filepath.Base(ExportedPath(l.path))
-	c, err := OpenCheckpoint(note, l.verifier)
+	c, _, err := l.openOwn(note)
 	if err != nil {
 		return Checkpoint{}, nil, fmt.Errorf("audit: %s: %v", name, err)
 	}

@@ -729,7 +729,13 @@ of its own, put in force on reload like the agents:
 
 An ID is 1 to 128 of `A-Z a-z 0-9 _ - = . + / |` (it is the subject the
 engine is asked about for approvers), not `admin`; a digest may not be an
-agent's or another administrator's. Each endpoint lists the roles it takes
+agent's or another administrator's. A token is rotated with an overlap:
+`previous_token_sha256` holds the old token's digest and `previous_until`
+the RFC 3339 time it stops working, and the break-glass token's old value
+goes in `TOOLGATE_ADMIN_PREVIOUS_TOKEN` with `TOOLGATE_ADMIN_PREVIOUS_UNTIL`.
+Until then both work, and each use of an old one is counted in
+`toolgate_admin_previous_token_total{admin}` and logged; from then on it is
+a 401 (docs/OPERATIONS.md, "Admin tokens and the audit signing key"). Each endpoint lists the roles it takes
 (`admin` takes all) and refuses any other with 403 `permission_denied`,
 counted in `toolgate_admin_refusals_total{route}`:
 

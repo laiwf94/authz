@@ -37,6 +37,13 @@ type Settings struct {
 	AdminAddr string `json:"admin_addr"`
 	// AdminToken is TOOLGATE_ADMIN_TOKEN.
 	AdminToken pcfg.Secret `json:"admin_token"`
+	// AdminPreviousToken is TOOLGATE_ADMIN_PREVIOUS_TOKEN: during a
+	// rotation, the admin token being replaced, accepted until
+	// AdminPreviousUntil.
+	AdminPreviousToken pcfg.Secret `json:"admin_previous_token"`
+	// AdminPreviousUntil is TOOLGATE_ADMIN_PREVIOUS_UNTIL: the RFC 3339
+	// time the previous admin token stops working.
+	AdminPreviousUntil string `json:"admin_previous_until"`
 	// Config is TOOLGATE_CONFIG: agents, upstreams and limits.
 	Config string `json:"config"`
 	// Policy is TOOLGATE_POLICY.
@@ -133,6 +140,10 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("admin_token"), "is required")
 	} else if v := s.AdminToken.Value(); (v != "" || blankSecret(s.AdminToken)) && len(v) < 32 {
 		c.Errorf(c.Field("admin_token"), "must be at least 32 characters")
+	}
+	if _, _, err := previousAdminToken(s.AdminToken.Value(), s.AdminPreviousToken.Value(), s.AdminPreviousUntil); err != nil {
+		member, msg := previousMember(err)
+		c.Errorf(c.Field(member), "%s", msg)
 	}
 
 	var gc *gateway.Config

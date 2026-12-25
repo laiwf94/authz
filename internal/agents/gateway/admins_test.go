@@ -304,7 +304,7 @@ func TestAdminsConfigValidation(t *testing.T) {
 	if err := checkAdmins(ok, agents); err != nil {
 		t.Fatal(err)
 	}
-	if p := newAdminSet(&Config{Admins: ok})[identity.HashToken("x")]; p == nil || p.id != "carol" || len(p.roles) != 2 {
+	if p := newAdminSet(&Config{Admins: ok}).current[identity.HashToken("x")]; p == nil || p.id != "carol" || len(p.roles) != 2 {
 		t.Fatalf("admin set: %+v", p)
 	}
 	// The section parses through ParseConfig.

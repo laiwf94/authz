@@ -2532,6 +2532,20 @@ rotations, records cut from the end are caught by `verify -key` and stop
 serve from starting, and a public key passed as the signing key stops every
 subcommand and `authz check`.
 
+The key rotates with an overlap. `AUTHZ_AUDIT_PREVIOUS_KEY` holds the
+public key of the key replaced, and `AUTHZ_AUDIT_PREVIOUS_KEY_UNTIL` the
+RFC 3339 time it stops counting (`audit.Options.Previous` and
+`PreviousUntil`). Until then a checkpoint it signed is the log's own where
+the log reads its checkpoints back: the open still refuses a log shorter
+than, or with a last record other than, what the old key signed, and
+retention still trusts the last checkpoint exported under it. It is never
+adopted as the newest checkpoint, so every open signs the state again with
+the new key. After the end it counts for nothing, so a leaked old key cannot
+forge an export that lets retention remove unexported segments. Both
+variables or neither, the previous key public and not the new key's own;
+`TestCheckpointKeyRotation` and `TestRetentionAcrossKeyRotation` check both
+sides of the end to the nanosecond.
+
 ### Merkle tree
 
 The chain proves that nothing before a signed head changed, but only to

@@ -51,7 +51,9 @@ import (
 //
 // Opening a log whose FILE.checkpoint, signed by Options.Signer, covers more
 // records than the log holds fails: records were removed from its end since
-// they were signed.
+// they were signed. While a signing key is rotated, a checkpoint signed by
+// the key it replaced (Options.Previous) counts too, until the overlap
+// ends.
 
 // DefaultCheckpointEvery is how often a log with a signer signs its state
 // when Options.CheckpointEvery is zero.
@@ -260,9 +262,26 @@ func (l *Log) checkpoint() error {
 	return nil
 }
 
+// openOwn opens msg as a checkpoint of the log: signed by its key, or by
+// the key it replaced while the overlap lasts (Options.Previous). current
+// reports which. The error is the current key's.
+func (l *Log) openOwn(msg []byte) (c Checkpoint, current bool, err error) {
+	c, err = OpenCheckpoint(msg, l.verifier)
+	if err == nil {
+		return c, true, nil
+	}
+	if l.previous != nil && l.now().Before(l.previousUntil) {
+		if pc, perr := OpenCheckpoint(msg, l.previous); perr == nil {
+			return pc, false, nil
+		}
+	}
+	return Checkpoint{}, false, err
+}
+
 // checkOpenCheckpoint refuses a log that ends before the records its
-// stored checkpoint, signed by the log's key, covers. A checkpoint by
-// another key, or one that does not open, is replaced by the next one.
+// stored checkpoint, signed by the log's key or, during an overlap, by the
+// key it replaced, covers. A checkpoint by another key, or one that does
+// not open, is replaced by the next one.
 func (l *Log) checkOpenCheckpoint() error {
 	msg, err := os.ReadFile(CheckpointPath(l.path))
 	if err != nil {
@@ -271,7 +290,7 @@ func (l *Log) checkOpenCheckpoint() error {
 		}
 		return fmt.Errorf("audit: %w", err)
 	}
-	c, err := OpenCheckpoint(msg, l.verifier)
+	c, current, err := l.openOwn(msg)
 	if err != nil {
 		return nil
 	}
@@ -294,7 +313,9 @@ func (l *Log) checkOpenCheckpoint() error {
 				l.path, c.Time.Format(time.RFC3339), c.Size)
 		}
 	}
-	if c.Size == l.seq {
+	// A checkpoint by the previous key is not the log's newest: the open
+	// signs the same state again with the current key.
+	if c.Size == l.seq && current {
 		l.cp, l.cpNote = c, msg
 	}
 	return nil

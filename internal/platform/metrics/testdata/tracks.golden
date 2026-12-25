@@ -37,6 +37,12 @@ grantd_write_rejected_total 2
 # HELP mcpfake_http_requests_total HTTP requests.
 # TYPE mcpfake_http_requests_total counter
 mcpfake_http_requests_total{server="mcpfake",route="/mcp",code="200"} 1
+# HELP toolgate_admin_expired_token_total Admin API requests refused because they carried an administrator's previous token after its overlap ended.
+# TYPE toolgate_admin_expired_token_total counter
+toolgate_admin_expired_token_total{admin="carol"} 1
+# HELP toolgate_admin_previous_token_total Admin API requests authenticated by an administrator's previous token during its rotation overlap.
+# TYPE toolgate_admin_previous_token_total counter
+toolgate_admin_previous_token_total{admin="carol"} 1
 # HELP toolgate_admin_refusals_total Admin API requests refused for a missing role.
 # TYPE toolgate_admin_refusals_total counter
 toolgate_admin_refusals_total{route="/admin/approvals/{id}/approve"} 1

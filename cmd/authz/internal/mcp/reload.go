@@ -79,6 +79,10 @@ func sectionConfig(s *Settings) (config, error) {
 		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), stateDir: s.StateDir, poll: time.Duration(s.PolicyPoll),
 		keysFile: s.KeysFile, signingPol: s.signingPolicy()}
 	var err error
+	if c.adminPrevious, c.adminPrevUntil, err = previousAdminToken(c.adminToken, s.AdminPreviousToken.Value(), s.AdminPreviousUntil); err != nil {
+		member, msg := previousMember(err)
+		return c, fmt.Errorf("$.mcp.%s %s", member, msg)
+	}
 	if c.auditKey, err = hex.DecodeString(s.AuditKey.Value()); err != nil || len(c.auditKey) != 32 {
 		return c, errors.New("$.mcp.audit_key must be 64 hex characters")
 	}
@@ -332,6 +336,8 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	add(a.addr != b.addr, "addr")
 	add(a.adminAddr != b.adminAddr, "admin_addr")
 	add(a.adminToken != b.adminToken, "admin_token")
+	add(a.adminPrevious != b.adminPrevious, "admin_previous_token")
+	add(!a.adminPrevUntil.Equal(b.adminPrevUntil), "admin_previous_until")
 	add(!reflect.DeepEqual(ga.Approvals, gb.Approvals), "config.approvals")
 	add(a.policyPath != b.policyPath, "policy")
 	add(a.auditPath != b.auditPath, "audit_log")
