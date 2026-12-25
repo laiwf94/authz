@@ -426,10 +426,18 @@ func testServeDeliversEvents(t *testing.T, storageKind string) {
 			t.Fatalf("read at the last event's token: %s is not in the receiver", rel)
 		}
 	}
-	metricsBody := do(r, "GET", "/metrics", "")
-	if !regexp.MustCompile(`(?m)^authz_events_deliveries_total\{result="delivered",subscription="search"\} 2[2-9]$|` +
-		`(?m)^authz_events_deliveries_total\{subscription="search",result="delivered"\} 2[2-9]$`).MatchString(metricsBody) {
-		t.Fatalf("no deliveries counted for search:\n%s", metricsBody)
+	// The receiver holds the last event once its answer is sent, a
+	// moment before the deliverer counts the delivery.
+	delivered := regexp.MustCompile(`(?m)^authz_events_deliveries_total\{result="delivered",subscription="search"\} 2[2-9]$|` +
+		`(?m)^authz_events_deliveries_total\{subscription="search",result="delivered"\} 2[2-9]$`)
+	var metricsBody string
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if metricsBody = do(r, "GET", "/metrics", ""); delivered.MatchString(metricsBody) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no deliveries counted for search:\n%s", metricsBody)
+		}
 	}
 
 	// Queued while the receiver is down, then the server stops and more
