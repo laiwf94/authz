@@ -616,6 +616,54 @@ link the roadmap issue they come from.
     binary: three tenants, two of them allowed, with reloads that add and
     drop a tenant.
 
+- **Tenants and organizations for the whole platform** ([#91](https://github.com/laiwf94/authz/issues/91)).
+  [docs/TENANCY.md](docs/TENANCY.md) covers setup, addresses, invitations
+  and moving a single-tenant gateway.
+  - `internal/platform/tenant` scopes every stored row by tenant and
+    organization. Sessions, the authorization store's relationships and
+    schemas, MCP approvals and pins, tenant configuration objects and
+    organization members are read and written through a transaction that
+    cannot reach another tenant's rows. Rows written before tenancy move
+    into the `default` tenant, in batches, the first time a store opens.
+  - A `tenancy` section in the gateway's configuration turns it on:
+    `host_suffix`, `hosts`, `path_prefix` and `login_hint_domains` name a
+    request's tenant or organization, `default_tenant` and
+    `require_tenant` decide requests that name none, and `tenants`
+    registers tenants and organizations at start-up. `data_dir`
+    (`WICKET_DATA_DIR`) keeps the registry and every scope's sessions on
+    disk; `authz gateway check` checks the section.
+  - Each scope has its own address, cookie (`__Host-wicket.<tenant>[.<org>]`),
+    sessions, OIDC callbacks and SAML service provider. A missing scope
+    is 404 `tenant_not_found` and a disabled one 403 `tenant_disabled`.
+  - Each tenant can have its own providers and apps, seeded from
+    `tenancy.tenants[].providers` and `apps` or written through
+    `/admin/tenants/{tenant}/config`, `/providers` and `/apps`. Every
+    write is checked against the running file (400 `invalid_config` with
+    the problems), and the next request uses it.
+  - Organizations hold members with roles and invitations with signed,
+    single-use links that expire (7 days by default, 30 at most), under
+    `/admin/tenants/{tenant}/orgs/{org}/`. The accept page at the
+    organization's address signs the user in with the tenant's providers.
+  - `allow.org` with `roles` or `any_roles`, on an app or a path rule,
+    admits members of the request's organization (403 `org_required`,
+    `org_not_member`, `org_role_missing`). `/admin/explain` shows the
+    membership.
+  - The admin session API and `/admin/explain` take a `tenant`.
+  - Audit records carry the tenant. New events: `tenant_config_written`,
+    `tenant_config_rejected`, `org_member_written`,
+    `org_invitation_written`, `org_invitation_accepted` and
+    `org_request_rejected`. New metrics:
+    `wicket_org_invitations_accepted_total` and
+    `wicket_org_membership_errors_total`.
+  - 10,000 tenants on one node: tenant routing adds 0.6 µs to a request
+    and an idle tenant costs 2.2 KB of resident memory. CI fails above
+    1 µs and 4 KB.
+  - Isolation fuzz tests for the gateway, the authorization API and the
+    MCP admin API check from the stored rows that no call reads or
+    changes another tenant's rows. `TestGatewayTenancyEndToEnd` runs two
+    tenants with separate providers and an organization invitation
+    through the binary, across a restart.
+
 ### Agent gateway (agents)
 
 - **Admin tokens and the audit signing key rotate with an overlap** ([#102](https://github.com/laiwf94/authz/issues/102)).
