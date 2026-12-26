@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -61,6 +62,15 @@ type Settings struct {
 	AuditKey pcfg.Secret `json:"audit_key"`
 	// StateDir is TOOLGATE_STATE_DIR.
 	StateDir string `json:"state_dir"`
+	// DataDir is AUTHZ_MCP_DATA_DIR: the directory of the disk store
+	// holding the pins and approvals in place of state_dir's files, which
+	// are moved into it the first time it opens (see datadir.go).
+	DataDir string `json:"data_dir"`
+	// ReplicationKeys is AUTHZ_MCP_REPLICATION_KEYS: comma-separated keys
+	// of at least 16 characters. With data_dir, the gateway serves its
+	// disk store to followers presenting one of them at
+	// /v1/replication on the agent listener.
+	ReplicationKeys pcfg.Secret `json:"replication_keys"`
 	// SigningKeys is TOOLGATE_SIGNING_KEYS: kid=<64 hex>[,kid=<64 hex>...].
 	SigningKeys pcfg.Secret `json:"signing_keys"`
 	// KeysFile is TOOLGATE_KEYS_FILE: the process's ring file
@@ -179,6 +189,18 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			c.Errorf(c.Field("state_dir"), "%v", err)
 		}
+	}
+	if s.DataDir != "" {
+		if fi, err := os.Stat(s.DataDir); err == nil && !fi.IsDir() {
+			c.Errorf(c.Field("data_dir"), "%s exists and is not a directory", s.DataDir)
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.Errorf(c.Field("data_dir"), "%v", err)
+		} else if s.StateDir != "" && filepath.Clean(s.DataDir) == filepath.Clean(s.StateDir) {
+			c.Errorf(c.Field("data_dir"), "must not be state_dir: the disk store needs a directory of its own")
+		}
+	}
+	for _, p := range replicationProblems(splitList(s.ReplicationKeys.Value()), s.DataDir) {
+		c.Errorf(c.Field(p[0]), "%s", p[1])
 	}
 	var keys map[string][]byte
 	var active string

@@ -76,7 +76,8 @@ func serveArgs(prog string, args []string, getenv func(string) string, stderr io
 func sectionConfig(s *Settings) (config, error) {
 	c := config{addr: s.Addr, adminAddr: s.AdminAddr, adminToken: s.AdminToken.Value(), configPath: s.Config,
 		policyPath: s.Policy, auditPath: s.AuditLog,
-		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), stateDir: s.StateDir, poll: time.Duration(s.PolicyPoll),
+		auditRot: part.AuditRotation(s.AuditRotateBytes, s.AuditRotateAge), stateDir: s.StateDir, dataDir: s.DataDir,
+		replKeys: splitList(s.ReplicationKeys.Value()), poll: time.Duration(s.PolicyPoll),
 		keysFile: s.KeysFile, signingPol: s.signingPolicy()}
 	var err error
 	if c.adminPrevious, c.adminPrevUntil, err = previousAdminToken(c.adminToken, s.AdminPreviousToken.Value(), s.AdminPreviousUntil); err != nil {
@@ -347,6 +348,8 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	}
 	add(string(a.auditKey) != string(b.auditKey), "audit_key")
 	add(a.stateDir != b.stateDir, "state_dir")
+	add(a.dataDir != b.dataDir, "data_dir")
+	add(!slices.Equal(a.replKeys, b.replKeys), "replication_keys")
 	add(a.keysFile != "" && !sameKeys(a, b), "signing_keys")
 	add(a.keysFile != b.keysFile, "keys_file")
 	add(a.signingPol != b.signingPol, "signing_rotation")

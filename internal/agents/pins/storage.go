@@ -147,3 +147,45 @@ func (s *Store) commitLocked(p *Pin) error {
 	clear(s.unsaved)
 	return nil
 }
+
+// CopyTo writes every pin s holds, of every kind, into the pins of scope
+// in ts, in one transaction, and returns how many it wrote. It writes
+// nothing and returns 0 when the scope already holds a pin, so a copy
+// made once is not made again over pins changed since. It moves a pin
+// file into a storage.MVCC: open the file with Open, copy it, and then
+// open the scope with OpenStorage. ts must scope storage.SpacePins, and
+// the scope must exist and be enabled.
+func (s *Store) CopyTo(ts *tenant.Store, scope tenant.Scope) (int, error) {
+	s.mu.Lock()
+	vals := make(map[key][]byte, len(s.pins))
+	for k, p := range s.pins {
+		v, err := codec{}.Marshal(*p)
+		if err != nil {
+			s.mu.Unlock()
+			return 0, fmt.Errorf("pins: %w", err)
+		}
+		vals[k] = v
+	}
+	s.mu.Unlock()
+	n := 0
+	if _, err := ts.Update(scope, func(tx *tenant.Tx) error {
+		n = 0
+		held := false
+		if err := tx.Scan(storage.SpacePins, nil, func([]string, []byte) bool {
+			held = true
+			return false
+		}); err != nil || held {
+			return err
+		}
+		for k, v := range vals {
+			if err := tx.Put(storage.SpacePins, v, pinParts(k)...); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	}); err != nil {
+		return 0, fmt.Errorf("pins: %w", err)
+	}
+	return n, nil
+}

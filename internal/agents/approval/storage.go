@@ -168,3 +168,43 @@ func (s *Store) commitLocked(r record) error {
 	clear(s.dead)
 	return nil
 }
+
+// CopyTo writes every live request s holds into the approvals of scope in
+// ts, in one transaction, and returns how many it wrote. It writes
+// nothing and returns 0 when the scope already holds a request, so a copy
+// made once is not made again over requests decided since. It moves an
+// approval log into a storage.MVCC: open the log with Open, copy it, and
+// then open the scope with OpenStorage. ts must scope
+// storage.SpaceApprovals, and the scope must exist and be enabled.
+func (s *Store) CopyTo(ts *tenant.Store, scope tenant.Scope) (int, error) {
+	list := s.List()
+	vals := make(map[string][]byte, len(list))
+	for _, q := range list {
+		v, err := json.Marshal(q)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		vals[q.ID] = v
+	}
+	n := 0
+	if _, err := ts.Update(scope, func(tx *tenant.Tx) error {
+		n = 0
+		held := false
+		if err := tx.Scan(storage.SpaceApprovals, nil, func([]string, []byte) bool {
+			held = true
+			return false
+		}); err != nil || held {
+			return err
+		}
+		for id, v := range vals {
+			if err := tx.Put(storage.SpaceApprovals, v, requestParts(id)...); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	}); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return n, nil
+}

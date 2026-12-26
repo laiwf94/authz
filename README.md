@@ -225,6 +225,18 @@ $ WICKET_DATA_DIR=/var/lib/gateway WICKET_REPLICATION_KEYS=$RK authz gateway    
 $ WICKET_FOLLOW=https://auth.example.com WICKET_REPLICATION_KEYS=$RK authz gateway   # follower
 ```
 
+The MCP gateway keeps its tool pins and approval requests in a disk store
+when given `AUTHZ_MCP_DATA_DIR` (`data_dir` in the `mcp` section). The
+first start moves `pins.json` and `approvals.wal` from the state directory
+into it and renames them with `.imported` added; static keys stay in the
+state directory. With `AUTHZ_MCP_REPLICATION_KEYS` as well, it serves that
+store at `/v1/replication` on its agent listener, the leader half of MCP
+followers.
+
+```console
+$ AUTHZ_MCP_DATA_DIR=/var/lib/mcp AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp            # leader
+```
+
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
 the address in `AUTHZ_URL` (default `http://localhost:8080`):
 

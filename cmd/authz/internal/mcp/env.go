@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
@@ -33,10 +34,14 @@ var gatewayEnv = []string{
 // pass pcfg.CheckSecretMode.
 var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "ADMIN_PREVIOUS_TOKEN", legacyPrefix + "AUDIT_KEY", legacyPrefix + "SIGNING_KEYS"}
 
-// withSecretFiles answers a lookup of each of secretEnv with the content of
-// the file its _FILE variable names, read once now.
+// newSecretEnv lists the secrets new with the platform, which have only
+// their AUTHZ_MCP_ name and so only its _FILE spelling.
+var newSecretEnv = []string{newPrefix + "REPLICATION_KEYS"}
+
+// withSecretFiles answers a lookup of each of secretEnv and newSecretEnv
+// with the content of the file its _FILE variable names, read once now.
 func withSecretFiles(getenv func(string) string) (func(string) string, error) {
-	return pcfg.SecretFileEnv(getenv, secretEnv...)
+	return pcfg.SecretFileEnv(getenv, append(slices.Clone(secretEnv), newSecretEnv...)...)
 }
 
 // compatEnv returns a getenv that answers each TOOLGATE_<suffix> lookup with
@@ -67,6 +72,18 @@ func compatEnv(getenv func(string) string, suffixes []string) (func(string) stri
 		}
 		return getenv(k)
 	}, nil
+}
+
+// splitList returns the non-empty members of a comma-separated list,
+// trimmed.
+func splitList(v string) []string {
+	var out []string
+	for _, e := range strings.Split(v, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // aliasHint names the AUTHZ_MCP_ spelling of a TOOLGATE_ variable for error

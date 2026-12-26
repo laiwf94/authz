@@ -43,6 +43,12 @@
 //	                                                     and _INTERVAL as for authz serve's GRANTD_AUDIT_SHIP_
 //	TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters; keys the argument digests in the audit log (required)
 //	TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        directory for trusted tool definitions and approvals; empty keeps them in memory only
+//	                          AUTHZ_MCP_DATA_DIR         directory of a disk store holding the pins and approvals instead; the
+//	                                                     first start moves pins.json and approvals.wal from the state directory
+//	                                                     into it (see datadir.go)
+//	                          AUTHZ_MCP_REPLICATION_KEYS comma-separated keys of at least 16 characters (or _FILE): with
+//	                                                     AUTHZ_MCP_DATA_DIR, serve the disk store to followers presenting one
+//	                                                     at /v1/replication on the agent listener
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
 //	TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list: agent tokens are
 //	                                                     signed and verified on its HS256 "agent" ring, which rotates on its own;
@@ -65,7 +71,8 @@
 // TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE or AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE,
 // TOOLGATE_AUDIT_KEY_FILE or
 // AUTHZ_MCP_AUDIT_KEY_FILE, TOOLGATE_SIGNING_KEYS_FILE or
-// AUTHZ_MCP_SIGNING_KEYS_FILE), as a mounted secret is. The file must be a
+// AUTHZ_MCP_SIGNING_KEYS_FILE, and AUTHZ_MCP_REPLICATION_KEYS_FILE), as a
+// mounted secret is. The file must be a
 // regular file that only its owner can change and that other users cannot
 // read (0600 or 0640, see pcfg.CheckSecretMode); setting a secret and its
 // _FILE variable both is an error.
@@ -98,6 +105,7 @@ import (
 
 	"github.com/laiwf94/authz/cmd/authz/internal/auditcmd"
 	"github.com/laiwf94/authz/cmd/authz/internal/part"
+	"github.com/laiwf94/authz/internal/agents/approval"
 	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/pins"
@@ -107,6 +115,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/httpserver"
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/logging"
+	"github.com/laiwf94/authz/internal/platform/replication"
 )
 
 // Summary is the one-line description shown in "authz help".
@@ -170,6 +179,14 @@ different values is an error:
                             AUTHZ_MCP_AUDIT_SHIP_INTERVAL  how often new records are looked for (default 1s)
   TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters keying argument digests (required)
   TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        tool pins and approvals; empty keeps them in memory
+                            AUTHZ_MCP_DATA_DIR         disk store holding the pins and approvals instead;
+                                                       the first start moves pins.json and approvals.wal
+                                                       from the state directory into it and renames them
+                                                       with .imported added
+                            AUTHZ_MCP_REPLICATION_KEYS comma-separated keys of at least 16 characters:
+                                                       with AUTHZ_MCP_DATA_DIR, serve the disk store to
+                                                       followers presenting one at /v1/replication on
+                                                       the agent listener
   TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,...] for signed agent tokens
   TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list:
                                                        agent tokens are signed and verified on its "agent"
@@ -190,13 +207,15 @@ different values is an error:
                                                        while requests are still accepted (default 0s)
   TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
 
-The admin tokens, audit key and signing keys can be read from files instead,
-named by their variable with _FILE added; setting both is an error:
+The admin tokens, audit key, signing keys and replication keys can be read
+from files instead, named by their variable with _FILE added; setting both
+is an error:
 
   TOOLGATE_ADMIN_TOKEN_FILE  AUTHZ_MCP_ADMIN_TOKEN_FILE
   TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE  AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE
   TOOLGATE_AUDIT_KEY_FILE    AUTHZ_MCP_AUDIT_KEY_FILE
   TOOLGATE_SIGNING_KEYS_FILE AUTHZ_MCP_SIGNING_KEYS_FILE
+                             AUTHZ_MCP_REPLICATION_KEYS_FILE
 
 Each must be a regular file other users can neither change nor read (mode
 0600, or 0640 for the service's group); a looser mode stops the start.
@@ -319,6 +338,8 @@ type config struct {
 	auditShip       part.AuditShip // AUTHZ_MCP_AUDIT_SHIP_*
 	auditKey        []byte
 	stateDir        string
+	dataDir         string   // AUTHZ_MCP_DATA_DIR
+	replKeys        []string // AUTHZ_MCP_REPLICATION_KEYS
 	keys            map[string][]byte
 	activeKey       string
 	keysFile        string      // TOOLGATE_KEYS_FILE: agent tokens on its agent ring
@@ -451,6 +472,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return c, errors.New("TOOLGATE_AUDIT_KEY must be 64 hex characters")
 	}
 	c.stateDir = getenv("TOOLGATE_STATE_DIR")
+	// New with the platform, so only under the AUTHZ_MCP_ names.
+	c.dataDir, c.replKeys = getenv(newPrefix+"DATA_DIR"), splitList(getenv(newPrefix+"REPLICATION_KEYS"))
+	if c.dataDir != "" && c.stateDir != "" && filepath.Clean(c.dataDir) == filepath.Clean(c.stateDir) {
+		return c, errors.New(newPrefix + "DATA_DIR must not be TOOLGATE_STATE_DIR: the disk store needs a directory of its own")
+	}
+	if p := replicationProblems(c.replKeys, c.dataDir); len(p) > 0 {
+		return c, fmt.Errorf("%s%s: %s", newPrefix, strings.ToUpper(p[0][0]), strings.ReplaceAll(p[0][1], "data_dir", newPrefix+"DATA_DIR"))
+	}
 	if c.keys, c.activeKey, err = parseKeys(getenv("TOOLGATE_SIGNING_KEYS")); err != nil {
 		return c, err
 	}
@@ -632,16 +661,41 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		pinPath = filepath.Join(cfg.stateDir, "pins.json")
 		approvalPath = filepath.Join(cfg.stateDir, "approvals.wal")
 		staticPath = filepath.Join(cfg.stateDir, "static-keys.json")
+	} else if cfg.dataDir != "" {
+		// Nothing to warn about: the data directory keeps the pins and
+		// approvals, and static keys issued on the admin API are the
+		// only state kept in memory.
 	} else if fm != nil {
 		log.Warn("$.mcp.state_dir not set; trusted tool definitions and approvals are kept in memory and reset on restart")
 	} else {
 		log.Warn("TOOLGATE_STATE_DIR not set; trusted tool definitions and approvals are kept in memory and reset on restart")
 	}
-	pinStore, err := pins.Open(pinPath, nil)
-	if err != nil {
-		return err
+	// With a data directory, the pins and approvals are kept in its disk
+	// store, and a leader serves that store to followers.
+	var (
+		pinStore  *pins.Store
+		approvals *approval.Store
+		repl      *replication.Server
+	)
+	if cfg.dataDir != "" {
+		ds, err := openDataStore(cfg.dataDir, cfg.stateDir, gc.ApprovalStoreConfig(time.Now), log)
+		if err != nil {
+			return err
+		}
+		defer ds.close()
+		pinStore, approvals, approvalPath = ds.pins, ds.approvals, ""
+		if len(cfg.replKeys) > 0 {
+			if repl, err = newReplicationServer(ds.m, cfg.replKeys, log); err != nil {
+				return err
+			}
+			defer repl.Close()
+		}
+	} else {
+		if pinStore, err = pins.Open(pinPath, nil); err != nil {
+			return err
+		}
+		defer pinStore.Close()
 	}
-	defer pinStore.Close()
 	// Static keys issued, rotated and revoked on the admin API.
 	staticKeys, err := keys.OpenStatic(staticPath)
 	if err != nil {
@@ -661,7 +715,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	defer stopTelemetry()
 	cfg.http.Tracer = tracer
 	gw, err := gateway.New(gateway.Options{Config: gc, Auth: auth, Policy: pol, Audit: auditLog, Pins: pinStore,
-		ApprovalLog: approvalPath, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
+		ApprovalLog: approvalPath, Approvals: approvals, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
 		Engine: h.Engine})
 	if err != nil {
 		return err
@@ -684,8 +738,12 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	// plus an approval wait (60 s), a slot wait (1 s) and the call itself
 	// (120 s), at the configuration maximums.
 	lim := httpserver.Limits{WriteTimeout: 6 * time.Minute, MaxHeaderBytes: 32 << 10}
+	agent := gw.Handler()
+	if repl != nil {
+		agent = leaderHandler(agent, repl)
+	}
 	g, err := h.Binder()(cfg.http,
-		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: gw.Handler(), Limits: lim},
+		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: agent, Limits: lim},
 		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandlerTokens(cfg.adminTokens()), Limits: lim,
 			ReadyPath: "/readyz", Ready: gw.ReadyHandler()})
 	if err != nil {
@@ -700,8 +758,12 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	}
 	addrs := g.Addrs()
 	n, head := auditLog.Head()
-	log.Info("listening", "addr", addrs[0], "admin_addr", addrs[1],
-		"policy", pol.Current().Hash, "audit_records", n, "audit_head", head, "upstreams", len(gc.Upstreams), "issuers", len(gc.Issuers))
+	attrs := []any{"addr", addrs[0], "admin_addr", addrs[1],
+		"policy", pol.Current().Hash, "audit_records", n, "audit_head", head, "upstreams", len(gc.Upstreams), "issuers", len(gc.Issuers)}
+	if repl != nil {
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+	}
+	log.Info("listening", attrs...)
 	if ready != nil {
 		ready(addrs[0], addrs[1])
 	}
@@ -756,6 +818,11 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	// Calls waiting for an approval answer "pending" now, so the drain
 	// is not held up by a wait the agent can resume on the next gateway.
 	gw.EndWaits()
+	if repl != nil {
+		// Open streams would otherwise hold up the drain until it
+		// times out.
+		repl.Close()
+	}
 	stop()
 	return <-done
 }

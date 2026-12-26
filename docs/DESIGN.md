@@ -1363,6 +1363,47 @@ leader's key set, its lookups move the leader's last-seen times, a
 revocation on the leader ends the session on the follower, and each
 public write is redirected while admin writes are refused.
 
+### MCP leaders
+
+`authz mcp` with `data_dir` (`AUTHZ_MCP_DATA_DIR`) keeps its tool and
+prompt pins and its approval requests in a disk store there, in the
+default tenant's rows of `storage.SpacePins` and `storage.SpaceApprovals`,
+with the layout `pins.OpenStorage` and `approval.OpenStorage` already
+define for tenants (#95). The gateway is given the approval store through
+`gateway.Options.Approvals`, opened with the agents config's approval
+settings. `state_dir` still holds `static-keys.json`; it must not be the
+data directory. Without `data_dir` nothing changes.
+
+The first start with a data directory moves the old files in. A
+`pins.json` or `approvals.wal` in `state_dir` is opened as before, copied
+with `pins.Store.CopyTo` or `approval.Store.CopyTo` in one transaction,
+and renamed with `.imported` added once the commit returns. So trusted
+and quarantined definitions, pending requests, partial votes and unused
+grants carry over, and a used grant does not come back. A copy into a
+scope that already holds pins or requests writes nothing and only renames
+the file, with a warning, so a file left behind cannot undo a decision
+made in the store since. A file that cannot be read stops the start and
+stays where it is.
+
+With `replication_keys` (`AUTHZ_MCP_REPLICATION_KEYS`, or `_FILE`) as
+well, the gateway is a leader: it serves the disk store at
+`/v1/replication` on its agent listener with the `replication.Server`
+serve and the gateway use, to callers presenting one of the keys. Keys
+are at least 16 characters, and need `data_dir`. Both members apply on
+restart. On SIGTERM the open streams are closed before the listeners
+drain. This is the leader half of MCP followers; a follower that serves
+calls from the copy and sends its writes to the leader is the next task.
+
+`TestDataDirMovesStateAndReplicates` starts a gateway on `state_dir`,
+then on a data directory with two keys. It checks that the files are moved
+and renamed, that the moved pins and request are served, that the stream
+refuses a missing or wrong key, and that a follower's copy holds the pins
+and the request. After a restart and a changed upstream definition, it
+checks that the quarantine is on the leader and in a new follower's copy.
+`TestDataDirKeepsWhatItHolds` covers a store that already holds pins and
+requests, `TestDataDirFailures` damaged files, and `pins.TestCopyTo*` and
+`approval.TestCopyTo*` the copies themselves.
+
 ## One binary (authz serve)
 
 grantd's packages moved to `internal/authz/{api,check,schema,store,token}`
@@ -3008,7 +3049,7 @@ a config it accepts is one `gateway.New` and `Apply` accept. A reload applies:
 
 The approval settings of the agents config, the listeners,
 `admin_token`, the policy path, `audit_log`, `audit_key`, `state_dir`,
-`allowed_origins`, `policy_poll`, TLS and drain are logged as applying on
+`data_dir`, `replication_keys`, `allowed_origins`, `policy_poll`, TLS and drain are logged as applying on
 restart. SIGHUP polls the files first, then reloads the policy as it always
 has. Under eight clients calling a tool as an agent that every version
 keeps, while agents are added and removed, signing keys rotate, the policy
