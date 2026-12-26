@@ -11,7 +11,10 @@
 // survive a restart, and a grant used up before a crash stays used up: the
 // record of its use is fsynced before Consume lets the call run. One made by
 // OpenStorage keeps the same state in a storage.MVCC instead, in the
-// approvals of one tenant or organization (see storage.go).
+// approvals of one tenant or organization (see storage.go). One made by
+// OpenFollower reads those approvals from a follower's copy of a leader's
+// MVCC and asks the leader to open requests and use grants (see
+// follower.go).
 //
 // A request can need more than one approval (Binding.Required): it stays
 // pending until that many distinct administrators have approved it, and a
@@ -35,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -201,6 +205,13 @@ type Store struct {
 	// dead holds the requests removed from memory (used, expired or
 	// replaced) whose rows are still in kv; the next commit deletes them.
 	dead map[string]struct{}
+
+	// follower is set on a follower's store (follower.go): its writes go
+	// to the leader. synced is the revision of kv's MVCC it has taken
+	// in, and applied is closed and replaced each time synced moves.
+	follower *FollowerOptions
+	synced   storage.Revision
+	applied  chan struct{}
 }
 
 // record is one change in the approval log: a request as it now stands
@@ -477,6 +488,9 @@ func (s *Store) sweepLocked(now time.Time) {
 // otherwise the existing pending request is returned (OutcomePending), or a
 // new one is opened (OutcomeOpened).
 func (s *Store) Begin(b Binding) (Request, Outcome, error) {
+	if s.follower != nil {
+		return s.beginOnLeader(b)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.cfg.Now()
@@ -559,6 +573,9 @@ func (s *Store) Wait(ctx context.Context, id string, maxWait time.Duration) Outc
 // With a log, the use is fsynced first. If that fails the grant is still
 // used up, without the call running: no crash can make it usable twice.
 func (s *Store) Consume(id string) bool {
+	if s.follower != nil {
+		return s.consumeOnLeader(id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[id]
@@ -589,6 +606,9 @@ func (s *Store) Decide(id string, approve bool, ttl time.Duration, note string) 
 // ErrAlreadyApproved). A denial while it is pending denies it, from any
 // approver, one who approved it earlier included.
 func (s *Store) DecideAs(id, by string, approve bool, ttl time.Duration, note string) (Request, error) {
+	if s.follower != nil {
+		return Request{}, ErrReadOnly
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.cfg.Now()

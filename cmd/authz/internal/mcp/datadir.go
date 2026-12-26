@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -170,32 +169,4 @@ func (ds *dataStore) close() error {
 // newReplicationServer serves m to followers presenting one of keys.
 func newReplicationServer(m storage.MVCC, keys []string, log *slog.Logger) (*replication.Server, error) {
 	return replication.NewServer(replication.ServerOptions{Source: m, Tokens: keys, Logger: log.With("component", "replication")})
-}
-
-// leaderHandler serves the replication stream at ReplicationPath in front
-// of the agent handler. The stream sets its own deadline for every write,
-// so the listener's write timeout does not cut it.
-func leaderHandler(agent http.Handler, repl *replication.Server) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == ReplicationPath {
-			repl.ServeHTTP(w, r)
-			return
-		}
-		agent.ServeHTTP(w, r)
-	})
-}
-
-// replicationProblems lists what is wrong with the replication settings,
-// each as the member it is about and a message.
-func replicationProblems(keys []string, dataDir string) [][2]string {
-	var out [][2]string
-	for i, k := range keys {
-		if len(k) < minReplicationKey {
-			out = append(out, [2]string{"replication_keys", fmt.Sprintf("key %d is %d characters; each key must be at least %d", i+1, len(k), minReplicationKey)})
-		}
-	}
-	if len(keys) > 0 && dataDir == "" {
-		out = append(out, [2]string{"replication_keys", "a leader serves the disk store holding its pins and approvals to followers; it needs data_dir"})
-	}
-	return out
 }

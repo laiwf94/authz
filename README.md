@@ -230,11 +230,17 @@ when given `AUTHZ_MCP_DATA_DIR` (`data_dir` in the `mcp` section). The
 first start moves `pins.json` and `approvals.wal` from the state directory
 into it and renames them with `.imported` added; static keys stay in the
 state directory. With `AUTHZ_MCP_REPLICATION_KEYS` as well, it serves that
-store at `/v1/replication` on its agent listener, the leader half of MCP
-followers.
+store at `/v1/replication` on its agent listener. A follower, given
+`AUTHZ_MCP_FOLLOW` (the leader's agent base URL) and the same key, keeps a
+copy of the leader's pins and approvals in memory and serves agents from
+it: a definition it has not seen, a call needing approval and the use of
+a grant go to the leader, so a request opened on one gateway is decided
+once, on the leader's admin API, and its grant runs one call wherever it
+lands. Rate limits and daily quotas are still counted per gateway.
 
 ```console
 $ AUTHZ_MCP_DATA_DIR=/var/lib/mcp AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp            # leader
+$ AUTHZ_MCP_FOLLOW=https://mcp.example.com AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp   # follower
 ```
 
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and

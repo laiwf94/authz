@@ -1391,8 +1391,7 @@ well, the gateway is a leader: it serves the disk store at
 serve and the gateway use, to callers presenting one of the keys. Keys
 are at least 16 characters, and need `data_dir`. Both members apply on
 restart. On SIGTERM the open streams are closed before the listeners
-drain. This is the leader half of MCP followers; a follower that serves
-calls from the copy and sends its writes to the leader is the next task.
+drain. Followers are described next.
 
 `TestDataDirMovesStateAndReplicates` starts a gateway on `state_dir`,
 then on a data directory with two keys. It checks that the files are moved
@@ -1403,6 +1402,73 @@ checks that the quarantine is on the leader and in a new follower's copy.
 `TestDataDirKeepsWhatItHolds` covers a store that already holds pins and
 requests, `TestDataDirFailures` damaged files, and `pins.TestCopyTo*` and
 `approval.TestCopyTo*` the copies themselves.
+
+### MCP followers
+
+`authz mcp` with `follow` (`AUTHZ_MCP_FOLLOW`), the agent base URL of an
+mcp leader, and `replication_keys`, whose first key it presents, is a
+follower (#95). It streams the leader's disk store into a copy in memory
+with `replication.Follower`, as the gateway's followers do, and opens the
+default tenant's pins and approvals in it with `pins.OpenFollower` and
+`approval.OpenFollower`. Every batch the stream applies is taken in by
+both stores' `Sync`, which reads the scope's change feed
+(`tenant.Store.Changes`) and reads the whole scope again after a
+checkpoint replaced the history. The follower writes nothing to its copy.
+
+Reads come from the copy; writes go to the leader, which makes them on its
+own stores, under their locks, and answers with its head:
+
+- **Pins.** `Observe` answers from the copy when the upstream serves the
+  trusted definition, or the one already quarantined, which is almost
+  every time. Anything else (a new name, a change, a return to the
+  trusted definition) is posted to `/v1/replication/pins/observe`. The
+  leader pins it on first use or quarantines the change, so a definition
+  one follower sees change is quarantined for every gateway. Definitions
+  travel as base64, so the hash is of the follower's bytes.
+- **Approvals.** `Begin` is posted to `/v1/replication/approvals/begin`,
+  so the leader's lock decides whether a call opens a request or finds
+  the one another gateway opened. `Wait` waits on the follower's copy: the
+  leader's decision arrives through the stream and wakes the call, and a
+  request the leader drops wakes it as pending. `Consume` is posted to
+  `/v1/replication/approvals/consume`, so a grant runs exactly one call
+  whichever gateways race for it. The leader's limits (`too_many`) come
+  back as `approval.ErrTooMany`; any other failure is
+  `approval.ErrUnavailable`, and the call is refused rather than run.
+- **Read your writes.** After each write the follower waits, up to two
+  seconds, until its copy has applied the leader's revision, so the
+  request it opened or the pin it wrote is there for `Wait`, `Get` and
+  `Trusted`. Past that it returns the leader's answer; a `Wait` on a
+  request the copy lacks answers pending, and the agent retries.
+- **Decisions.** Deciding a request and approving a definition are the
+  leader's. On a follower's admin API, `POST
+  /admin/approvals/{id}/approve|deny` and `POST
+  /admin/tools|prompts/{name}/approve` answer 409 with code `follower`,
+  and the stores refuse them with `ErrReadOnly`. Reads, explain, policy
+  reload, audit export and static keys stay each gateway's own.
+
+The write endpoints take POST with a replication key, like the stream.
+A follower needs `replication_keys` and no `data_dir`; `state_dir`, if
+set, holds only its static keys. A stream the leader refuses for good
+(a wrong key, a copy ahead of the leader) stops the follower, which exits
+with an error rather than serve a copy that no longer moves. Rate-limit
+buckets and daily quotas are still counted in each gateway's memory;
+sharing them through the leader is the next task.
+
+`pins.TestFollower*` and `approval.TestFollower*` run a leader's store and
+a follower's over one memory store: trust on first use and quarantine
+through the leader, approvals and denials waking waiters, two-person
+approvals, requests the leader drops, one grant raced through two
+followers, a leader that is down or a stream that is behind, reloads
+after compaction and damaged rows. `TestFollowerServesTheLeadersPinsAndApprovals`
+runs both gateways over HTTP: a call needing approval on the follower
+opens the request on the leader, the follower's admin API refuses to
+decide it, the leader's approval lets the follower's call run, and the
+grant is then used up on both. A definition changed while the follower
+was down is quarantined on the leader and lifted on the follower by an
+approval there. `TestLeaderWriteEndpoints`, `TestLeaderClientBadAnswers`,
+`TestFollowerSettings` and `TestStartFollower*` cover the endpoints'
+refusals, answers a follower cannot use, the settings and a leader whose
+store is not an mcp leader's.
 
 ## One binary (authz serve)
 

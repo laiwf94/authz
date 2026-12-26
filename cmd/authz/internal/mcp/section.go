@@ -78,6 +78,11 @@ type Settings struct {
 	// disk store to followers presenting one of them at
 	// /v1/replication on the agent listener.
 	ReplicationKeys pcfg.Secret `json:"replication_keys"`
+	// Follow is AUTHZ_MCP_FOLLOW: the agent base URL of a leader. The
+	// gateway is then its follower: it streams the leader's pins and
+	// approvals, presents the first of replication_keys, and sends its
+	// pins and approval requests to the leader (see follower.go).
+	Follow string `json:"follow"`
 	// SigningKeys is TOOLGATE_SIGNING_KEYS: kid=<64 hex>[,kid=<64 hex>...].
 	SigningKeys pcfg.Secret `json:"signing_keys"`
 	// KeysFile is TOOLGATE_KEYS_FILE: the process's ring file
@@ -209,7 +214,7 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 			c.Errorf(c.Field("data_dir"), "must not be state_dir: the disk store needs a directory of its own")
 		}
 	}
-	for _, p := range replicationProblems(splitList(s.ReplicationKeys.Value()), s.DataDir) {
+	for _, p := range replicationProblems(strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value()), s.DataDir) {
 		c.Errorf(c.Field(p[0]), "%s", p[1])
 	}
 	var keys map[string][]byte

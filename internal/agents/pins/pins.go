@@ -10,7 +10,9 @@
 // wal stream, one fsynced record per change and compacted into a snapshot
 // as it grows, so a restart does not reset trust; or, from OpenStorage, in
 // a storage.MVCC, one row per pin of a tenant or organization (see
-// storage.go).
+// storage.go). A follower's store, from OpenFollower, reads the pins of
+// a follower's copy of a leader's MVCC and sends its writes to the leader
+// (see follower.go).
 package pins
 
 import (
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
+	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/wal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -106,6 +109,13 @@ type Store struct {
 	// unsaved holds the pins whose last commit failed; the next commit
 	// writes them as memory holds them.
 	unsaved map[key]struct{}
+
+	// follower is set on a follower's store (follower.go): its writes go
+	// to the leader. synced is the revision of kv's MVCC it has taken
+	// in, and applied is closed and replaced each time synced moves.
+	follower *FollowerOptions
+	synced   storage.Revision
+	applied  chan struct{}
 }
 
 type key struct {
@@ -341,6 +351,9 @@ type View struct {
 // A failure to persist a new pin is returned, and the definition must then
 // not be used.
 func (v View) Observe(name string, canonical []byte) (trusted bool, newlyQuarantined bool, err error) {
+	if v.s.follower != nil {
+		return v.observeOnFollower(name, canonical)
+	}
 	s := v.s
 	h := Hash(canonical)
 	k := key{v.kind, name}
@@ -382,6 +395,9 @@ func (v View) Observe(name string, canonical []byte) (trusted bool, newlyQuarant
 // hash the administrator reviewed, so a definition that changed again in
 // the meantime is not approved by accident.
 func (v View) Approve(name, hash string) (Pin, error) {
+	if v.s.follower != nil {
+		return Pin{}, ErrReadOnly
+	}
 	s := v.s
 	s.mu.Lock()
 	defer s.mu.Unlock()

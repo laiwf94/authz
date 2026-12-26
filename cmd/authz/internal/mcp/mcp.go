@@ -56,6 +56,9 @@
 //	                          AUTHZ_MCP_REPLICATION_KEYS comma-separated keys of at least 16 characters (or _FILE): with
 //	                                                     AUTHZ_MCP_DATA_DIR, serve the disk store to followers presenting one
 //	                                                     at /v1/replication on the agent listener
+//	                          AUTHZ_MCP_FOLLOW           the agent base URL of such a leader: the gateway is its follower,
+//	                                                     serves agents from a copy of its pins and approvals and sends their
+//	                                                     writes to it, presenting the first replication key (see follower.go)
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
 //	TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list: agent tokens are
 //	                                                     signed and verified on its HS256 "agent" ring, which rotates on its own;
@@ -201,6 +204,12 @@ different values is an error:
                                                        with AUTHZ_MCP_DATA_DIR, serve the disk store to
                                                        followers presenting one at /v1/replication on
                                                        the agent listener
+                            AUTHZ_MCP_FOLLOW           the agent base URL of such a leader: follow it,
+                                                       serving agents from a copy of its pins and
+                                                       approvals, sending new pins, approval requests
+                                                       and grants used to it, and presenting the first
+                                                       replication key; decisions and tool approvals
+                                                       are refused on this admin API (409)
   TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,...] for signed agent tokens
   TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list:
                                                        agent tokens are signed and verified on its "agent"
@@ -364,6 +373,7 @@ type config struct {
 	stateDir        string
 	dataDir         string   // AUTHZ_MCP_DATA_DIR
 	replKeys        []string // AUTHZ_MCP_REPLICATION_KEYS
+	follow          string   // AUTHZ_MCP_FOLLOW: the leader's agent base URL; set on a follower
 	keys            map[string][]byte
 	activeKey       string
 	keysFile        string      // TOOLGATE_KEYS_FILE: agent tokens on its agent ring
@@ -529,11 +539,12 @@ func loadConfig(getenv func(string) string) (config, error) {
 	c.stateDir = getenv("TOOLGATE_STATE_DIR")
 	// New with the platform, so only under the AUTHZ_MCP_ names.
 	c.dataDir, c.replKeys = getenv(newPrefix+"DATA_DIR"), splitList(getenv(newPrefix+"REPLICATION_KEYS"))
+	c.follow = strings.TrimSpace(getenv(newPrefix + "FOLLOW"))
 	if c.dataDir != "" && c.stateDir != "" && filepath.Clean(c.dataDir) == filepath.Clean(c.stateDir) {
 		return c, errors.New(newPrefix + "DATA_DIR must not be TOOLGATE_STATE_DIR: the disk store needs a directory of its own")
 	}
-	if p := replicationProblems(c.replKeys, c.dataDir); len(p) > 0 {
-		return c, fmt.Errorf("%s%s: %s", newPrefix, strings.ToUpper(p[0][0]), strings.ReplaceAll(p[0][1], "data_dir", newPrefix+"DATA_DIR"))
+	if p := replicationProblems(c.follow, c.replKeys, c.dataDir); len(p) > 0 {
+		return c, fmt.Errorf("%s%s: %s", newPrefix, strings.ToUpper(p[0][0]), envNames(p[0][1]))
 	}
 	if c.keys, c.activeKey, err = parseKeys(getenv("TOOLGATE_SIGNING_KEYS")); err != nil {
 		return c, err
@@ -566,6 +577,16 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return c, err
 	}
 	return c, nil
+}
+
+// memberRe matches the section member names the replication problems
+// mention.
+var memberRe = regexp.MustCompile(`\b(data_dir|follow|replication_keys)\b`)
+
+// envNames spells the members a replication problem mentions as their
+// AUTHZ_MCP_ variables.
+func envNames(msg string) string {
+	return memberRe.ReplaceAllStringFunc(msg, func(m string) string { return newPrefix + strings.ToUpper(m) })
 }
 
 func readGatewayConfig(path string, getenv func(string) string) (*gateway.Config, error) {
@@ -716,10 +737,10 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		pinPath = filepath.Join(cfg.stateDir, "pins.json")
 		approvalPath = filepath.Join(cfg.stateDir, "approvals.wal")
 		staticPath = filepath.Join(cfg.stateDir, "static-keys.json")
-	} else if cfg.dataDir != "" {
-		// Nothing to warn about: the data directory keeps the pins and
-		// approvals, and static keys issued on the admin API are the
-		// only state kept in memory.
+	} else if cfg.dataDir != "" || cfg.follow != "" {
+		// Nothing to warn about: the data directory, or the leader,
+		// keeps the pins and approvals, and static keys issued on the
+		// admin API are the only state kept in memory.
 	} else if fm != nil {
 		log.Warn("$.mcp.state_dir not set; trusted tool definitions and approvals are kept in memory and reset on restart")
 	} else {
@@ -730,11 +751,23 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	var (
 		pinStore  *pins.Store
 		approvals *approval.Store
+		ds        *dataStore
 		repl      *replication.Server
+		follower  *followed
 	)
-	if cfg.dataDir != "" {
-		ds, err := openDataStore(cfg.dataDir, cfg.stateDir, gc.ApprovalStoreConfig(time.Now), log)
+	switch {
+	case cfg.follow != "":
+		// A follower's pins and approvals are its leader's, read from a
+		// copy of the leader's store; state_dir keeps only the static
+		// keys.
+		follower, err = startFollower(ctx, cfg.follow, cfg.replKeys[0], gc.ApprovalStoreConfig(time.Now), log)
 		if err != nil {
+			return err
+		}
+		defer follower.close()
+		pinStore, approvals, approvalPath = follower.pins, follower.approvals, ""
+	case cfg.dataDir != "":
+		if ds, err = openDataStore(cfg.dataDir, cfg.stateDir, gc.ApprovalStoreConfig(time.Now), log); err != nil {
 			return err
 		}
 		defer ds.close()
@@ -745,7 +778,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 			}
 			defer repl.Close()
 		}
-	} else {
+	default:
 		if pinStore, err = pins.Open(pinPath, nil); err != nil {
 			return err
 		}
@@ -793,13 +826,17 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	// plus an approval wait (60 s), a slot wait (1 s) and the call itself
 	// (120 s), at the configuration maximums.
 	lim := httpserver.Limits{WriteTimeout: 6 * time.Minute, MaxHeaderBytes: 32 << 10}
-	agent := gw.Handler()
-	if repl != nil {
-		agent = leaderHandler(agent, repl)
+	agent, admin := gw.Handler(), gw.AdminHandlerTokens(cfg.adminTokens())
+	var stopped <-chan struct{} // a follower's stream stopping
+	switch {
+	case repl != nil:
+		agent = leaderHandler(agent, repl, ds, log)
+	case follower != nil:
+		admin, stopped = followerAdmin(admin, follower.leader), follower.done()
 	}
 	g, err := h.Binder()(cfg.http,
 		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: agent, Limits: lim},
-		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: gw.AdminHandlerTokens(cfg.adminTokens()), Limits: lim,
+		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: admin, Limits: lim,
 			ReadyPath: "/readyz", Ready: gw.ReadyHandler()})
 	if err != nil {
 		return err
@@ -815,8 +852,11 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	n, head := auditLog.Head()
 	attrs := []any{"addr", addrs[0], "admin_addr", addrs[1],
 		"policy", pol.Current().Hash, "audit_records", n, "audit_head", head, "upstreams", len(gc.Upstreams), "issuers", len(gc.Issuers)}
-	if repl != nil {
+	switch {
+	case repl != nil:
 		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+	case follower != nil:
+		attrs = append(attrs, "role", "follower", "leader", follower.leader, "revision", uint64(follower.revision()))
 	}
 	log.Info("listening", attrs...)
 	if ready != nil {
@@ -867,6 +907,15 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	case err = <-done:
 		log.Info("shutting down")
 		return err
+	case <-stopped:
+		// The follower can no longer follow (the leader refused its
+		// key, or its copy is ahead of the leader's): it stops rather
+		// than serve a copy that no longer moves.
+		log.Error("replication stream stopped; shutting down", "leader", follower.leader, "error", fmt.Sprint(follower.err()))
+		gw.EndWaits()
+		stop()
+		<-done
+		return fmt.Errorf("following %s: %w", follower.leader, follower.err())
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
