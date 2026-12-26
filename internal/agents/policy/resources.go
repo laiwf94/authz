@@ -25,7 +25,7 @@ import (
 const MaxResourceURIBytes = 2048
 
 type uriPattern struct {
-	uri    string // with the scheme in lower case; "" with prefix is "*"
+	uri    string // its matchKey; "" with prefix is "*"
 	prefix bool
 }
 
@@ -33,8 +33,17 @@ type uriPattern struct {
 // match by prefix: 1 to 2048 bytes of UTF-8 starting with a scheme
 // ("file:", "db:"), with no spaces, control characters, backslashes or
 // fragment, valid percent-encoding, and no "." or ".." path segment
-// however often it is percent-encoded. Without the last rule a matcher for
+// however often it is percent-encoded. Without that rule a matcher for
 // file:///reports/ would also match file:///reports/../secrets.
+//
+// Nor may the path be spelled in a way that names another path to a
+// server that decodes or resolves it (#299): no encoded "/" ("%2F"), no
+// encoded "%" ("%2573" is "%73" decoded once and "s" twice), no empty
+// segment after the authority ("file:////secrets" is /secrets on Linux),
+// and a file URI written as file:///path, not as file:/path or
+// file://localhost/path (RFC 8089 makes all three the same file). Other
+// spellings of one URI, such as "%73" for "s" or "%c3%a9" for "é", are
+// accepted and matched as one by matchKey.
 func ValidResourceURI(uri string) error {
 	if uri == "" || len(uri) > MaxResourceURIBytes {
 		return fmt.Errorf("a resource URI must be 1 to %d bytes", MaxResourceURIBytes)
@@ -42,7 +51,8 @@ func ValidResourceURI(uri string) error {
 	if !utf8.ValidString(uri) {
 		return errors.New("a resource URI must be UTF-8")
 	}
-	if schemeEnd(uri) < 0 {
+	end := schemeEnd(uri)
+	if end < 0 {
 		return errors.New(`a resource URI must start with a scheme, such as "file:"`)
 	}
 	for i := 0; i < len(uri); i++ {
@@ -55,9 +65,17 @@ func ValidResourceURI(uri string) error {
 			return errors.New("a resource URI must not have a fragment")
 		}
 	}
-	path, _, _ := strings.Cut(uri[schemeEnd(uri)+1:], "?")
-	// Decode until nothing changes, so a server that decodes twice cannot
-	// be handed a dot segment either.
+	hier, _, _ := strings.Cut(uri[end+1:], "?")
+	if err := checkDotSegments(hier); err != nil {
+		return err
+	}
+	return checkOneSpelling(strings.ToLower(uri[:end]), hier)
+}
+
+// checkDotSegments refuses "." and ".." segments in path, decoding until
+// nothing changes, so a server that decodes twice cannot be handed a dot
+// segment either.
+func checkDotSegments(path string) error {
 	for range 4 {
 		if err := checkSegments(path); err != nil {
 			return err
@@ -90,6 +108,60 @@ func checkSegments(path string) error {
 	return nil
 }
 
+// checkOneSpelling refuses the spellings of a path that a server reads as
+// another path: hier is the URI after its scheme's ":", without the query,
+// and already known to have valid percent-encoding.
+func checkOneSpelling(scheme, hier string) error {
+	for i := 0; i+2 < len(hier); i++ {
+		if hier[i] != '%' {
+			continue
+		}
+		switch b := unhex(hier[i+1])<<4 | unhex(hier[i+2]); {
+		case b == '/':
+			return errors.New(`a resource URI must not encode "/" ("%2F")`)
+		case b == '%':
+			// "%2573" is "%73" decoded once and "s" twice, and so is
+			// "%25%37%33"; a "%" a single decoding leaves is no escape.
+			return errors.New(`a resource URI must not encode "%" ("%25") in its path`)
+		}
+	}
+	path := hier
+	authority, hasAuthority := "", false
+	if rest, ok := strings.CutPrefix(hier, "//"); ok {
+		hasAuthority = true
+		authority, path = rest, ""
+		if i := strings.IndexByte(rest, '/'); i >= 0 {
+			authority, path = rest[:i], rest[i:]
+		}
+	}
+	if strings.Contains(path, "//") {
+		return errors.New(`a resource URI must not have empty path segments ("//")`)
+	}
+	if scheme == "file" && hier != "" {
+		// "file:" alone is the start of a "file:*" matcher.
+		if !hasAuthority || strings.EqualFold(authority, "localhost") {
+			return errors.New("a file URI must be written file:///path (not file:/path or file://localhost/path)")
+		}
+	}
+	return nil
+}
+
+func ishex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10
+	}
+	return 0
+}
+
 // schemeEnd returns the index of the ':' that ends uri's scheme, or -1.
 func schemeEnd(uri string) int {
 	for i := 0; i < len(uri); i++ {
@@ -106,19 +178,67 @@ func schemeEnd(uri string) int {
 	return -1
 }
 
-// normURI puts the scheme of a valid URI in lower case, as schemes are
-// case-insensitive. It allocates only when the scheme has capitals.
-func normURI(uri string) string {
-	i := schemeEnd(uri)
-	if i < 0 {
+// pathRaw reports whether c may stand unescaped in a URI path (RFC 3986:
+// unreserved, sub-delims, ":" and "@"), so that "%XX" for it and c itself
+// are one URI to a server that decodes the path.
+func pathRaw(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-._~!$&'()*+,;=:@", c) >= 0
+}
+
+// matchKey is the form of a valid URI that resource matchers compare: the
+// scheme in lower case and, before any query, escapes of characters a path
+// may carry raw decoded, other escapes in upper case, and bytes outside
+// ASCII escaped. Two spellings of one URI that a server decoding its path
+// cannot tell apart ("%73ecrets" and "secrets", "%c3%a9" and "é") have
+// one key, so a deny matcher written either way catches both. The URI
+// sent upstream is unchanged. A URI that needs none of this, the usual
+// case, is returned as it is, or with only its scheme lowered.
+func matchKey(uri string) string {
+	end := schemeEnd(uri)
+	if end < 0 {
 		return uri
 	}
-	for j := 0; j < i; j++ {
+	q := strings.IndexByte(uri, '?')
+	if q < 0 {
+		q = len(uri)
+	}
+	plain := true
+	for i := end + 1; i < q && plain; i++ {
+		plain = uri[i] != '%' && uri[i] < 0x80
+	}
+	lower := false
+	for j := 0; j < end; j++ {
 		if c := uri[j]; c >= 'A' && c <= 'Z' {
-			return strings.ToLower(uri[:i]) + uri[i:]
+			lower = true
+			break
 		}
 	}
-	return uri
+	if plain {
+		if lower {
+			return strings.ToLower(uri[:end]) + uri[end:]
+		}
+		return uri
+	}
+	const upper = "0123456789ABCDEF"
+	b := make([]byte, 0, len(uri)+16)
+	b = append(b, strings.ToLower(uri[:end+1])...)
+	for i := end + 1; i < q; i++ {
+		switch c := uri[i]; {
+		case c == '%' && i+2 < len(uri) && ishex(uri[i+1]) && ishex(uri[i+2]):
+			d := unhex(uri[i+1])<<4 | unhex(uri[i+2])
+			if pathRaw(d) {
+				b = append(b, d)
+			} else {
+				b = append(b, '%', upper[d>>4], upper[d&15])
+			}
+			i += 2
+		case c >= 0x80:
+			b = append(b, '%', upper[c>>4], upper[c&15])
+		default:
+			b = append(b, c)
+		}
+	}
+	return string(append(b, uri[q:]...))
 }
 
 func compileResources(r *Rule, fr fileRule) error {
@@ -140,7 +260,7 @@ func compileResources(r *Rule, fr fileRule) error {
 		if err := ValidResourceURI(base); err != nil {
 			return fmt.Errorf("resource %q: %w", m, err)
 		}
-		r.resources = append(r.resources, uriPattern{uri: normURI(base), prefix: prefix})
+		r.resources = append(r.resources, uriPattern{uri: matchKey(base), prefix: prefix})
 	}
 	return nil
 }
@@ -202,7 +322,7 @@ func (p *Policy) DecideResource(now time.Time, s Subject, upstream, uri string) 
 	if ValidResourceURI(uri) != nil {
 		return Decision{RuleID: DefaultDenyID, Reason: "the resource URI is not valid"}
 	}
-	uri = normURI(uri)
+	uri = matchKey(uri)
 	in := condInput{now: now, s: s, up: upstream}
 	cands := p.candidates(upstream)
 	for _, i := range cands {
@@ -252,7 +372,7 @@ func (p *Policy) ResourceVisible(s Subject, upstream, uri string) bool {
 	if ValidResourceURI(uri) != nil {
 		return false
 	}
-	uri = normURI(uri)
+	uri = matchKey(uri)
 	visible := false
 	for _, i := range p.candidates(upstream) {
 		r := p.Rules[i]

@@ -179,6 +179,21 @@ to three times). `file:///reports/../secrets/db.txt` and
 `file:///reports/%252e%252e/secrets/db.txt` are refused with `-32602`
 before policy is asked; an upstream that lists such a URI has it left out.
 
+A deny matcher must also hold whatever spelling of a resource an upstream
+lists (#299). Spellings that a server decoding or resolving the path may
+read as another path are refused the same way: an encoded `/` (`%2F`), an
+encoded `%` (`%2573` is `s` to a server that decodes twice), an empty path
+segment after the authority (`file:////secrets` is `/secrets` on Linux), and
+a file URI written other than `file:///path`, since `file:/path` and
+`file://localhost/path` name the same file (RFC 8089). `file:` alone is
+still accepted, so `file:*` can be written. The other spellings of one URI
+are matched as one. Before any query, escapes of characters a path may carry raw (letters, digits,
+`-._~!$&'()*+,;=:@`) are decoded, other escapes are compared in upper case,
+and bytes outside ASCII are compared escaped. So `file:///%73ecrets/db.txt`
+and `file:///s%65crets/*` meet `file:///secrets/*` either way round, while
+`%53ecrets` is `Secrets`, another directory. The URI sent upstream is the
+one it listed.
+
 URIs are not namespaced as tool names are, since tool results and clients
 refer to them as the upstream wrote them. A read goes to the one upstream
 whose `resources/list` (cached and refreshed like its tools) has the URI.

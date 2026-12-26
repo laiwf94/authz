@@ -1,9 +1,12 @@
 package policy
 
 import (
+	"encoding/json"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestValidResourceURI(t *testing.T) {
@@ -189,6 +192,198 @@ func BenchmarkDecideResource(b *testing.B) {
 	for b.Loop() {
 		if !p.DecideResource(now, s, "docs", "file:///reports/2026/q1.txt").Allowed {
 			b.Fatal("denied")
+		}
+	}
+}
+
+// Spellings of one path that a server reads as another (#299).
+func TestValidResourceURIOneSpelling(t *testing.T) {
+	for _, ok := range []string{
+		"file:", "file://", "file:///", "file://server/share/a.txt", "file:///%73ecrets", "file:///a%20b",
+		"file:///r%C3%A9sum%C3%A9", "file:///r\u00e9sum\u00e9", "db://x/?q=100%25", "db://orders/42?q=a//b",
+		"urn:isbn:0451450523", "wiki://pages/home", "s3://bucket/a%2Bb",
+	} {
+		if err := ValidResourceURI(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, c := range []struct{ uri, why string }{
+		{"file:///secrets%2Fkey", `"/"`},
+		{"file:///secrets%2fkey", `"/"`},
+		{"file:/%2Fsecrets/key", `"/"`},
+		{"file:///%2573ecrets/key", `"%25"`},
+		{"file:///a%2541", `"%25"`},
+		{"file:///s%25a%61", `"%25"`},
+		{"file:////secrets/key", "empty path segments"},
+		{"file:///secrets//key", "empty path segments"},
+		{"db://orders//42", "empty path segments"},
+		{"db:a//b", "empty path segments"},
+		{"file:/secrets/key", "file:///path"},
+		{"file:secrets", "file:///path"},
+		{"file://localhost/secrets/key", "file:///path"},
+		{"FILE://LocalHost/secrets/key", "file:///path"},
+		{"file://localhost", "file:///path"},
+	} {
+		err := ValidResourceURI(c.uri)
+		if err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("%q: %v, want %q", c.uri, err, c.why)
+		}
+	}
+}
+
+func TestMatchKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"file:///a/b":               "file:///a/b",
+		"FILE:///a/b":               "file:///a/b",
+		"file:///%73ecrets/%7e%2D":  "file:///secrets/~-",
+		"file:///a%3a%40%2c%28%29":  "file:///a:@,()",
+		"file:///a%20b%3f%23%25%5b": "file:///a%20b%3F%23%25%5B",
+		"file:///r\u00e9sum\u00e9":  "file:///r%C3%A9sum%C3%A9",
+		"file:///r%c3%a9sum%C3%a9":  "file:///r%C3%A9sum%C3%A9",
+		"db://x/%61?q=%61&r=\u00e9": "db://x/a?q=%61&r=\u00e9",
+	} {
+		if got := matchKey(in); got != want {
+			t.Errorf("matchKey(%q) = %q, want %q", in, got, want)
+		}
+		if again := matchKey(matchKey(in)); again != matchKey(in) {
+			t.Errorf("matchKey is not idempotent on %q: %q", in, again)
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = matchKey("file:///reports/q1.txt") }); n != 0 {
+		t.Errorf("a plain URI's key allocates %v times", n)
+	}
+}
+
+// TestResourceAliases: with a deny matcher for one directory, every other
+// spelling of a path in it is either refused as invalid or denied by that
+// matcher, however the matcher itself is spelled (#299).
+func TestResourceAliases(t *testing.T) {
+	for _, matcher := range []string{"file:///secrets/*", "file:///%73ecrets/*", "FILE:///s%65crets/*"} {
+		p, err := Parse([]byte(`{"version":1,"rules":[
+ {"id":"no-secrets","effect":"deny","agents":["*"],"upstreams":["*"],"resources":["` + matcher + `"]},
+ {"id":"all","effect":"allow","agents":["*"],"upstreams":["*"],"resources":["*"]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, uri := range []string{
+			"file:///secrets/key", "file:///secrets%2Fkey", "file:///secrets%2fkey", "file:///%73ecrets/key",
+			"file://localhost/secrets/key", "file:////secrets/key", "file:/secrets/key",
+			"file://%2Fsecrets/key", "file:/%2Fsecrets/key", "FILE:///secrets/key", "file:///%2573ecrets/key",
+			"file:///secrets//key", "file:///secrets/%6b%65%79", "file:///%73%65%63%72%65%74%73/key",
+		} {
+			d := p.DecideResource(time.Now(), Subject{AgentID: "a"}, "u", uri)
+			if d.Allowed || d.RuleID != "no-secrets" && ValidResourceURI(uri) == nil {
+				t.Errorf("%s with %s: allowed %v by %s", uri, matcher, d.Allowed, d.RuleID)
+			}
+		}
+		// %53 is "S": another directory to a case-sensitive file system.
+		for _, uri := range []string{"file:///Secrets/key", "file:///%53ecrets/key"} {
+			if d := p.DecideResource(time.Now(), Subject{AgentID: "a"}, "u", uri); !d.Allowed {
+				t.Errorf("%s with %s: %s", uri, matcher, d.Reason)
+			}
+		}
+	}
+}
+
+// respell writes uri another way that a server decoding its path cannot
+// tell from it: some characters a path may carry raw percent-encoded, some
+// escapes' hex in the other case, some non-ASCII bytes escaped.
+func respell(r *rand.Rand, uri string) string {
+	end := schemeEnd(uri)
+	q := strings.IndexByte(uri, '?')
+	if q < 0 {
+		q = len(uri)
+	}
+	hexes := []string{"0123456789ABCDEF", "0123456789abcdef"}
+	var b strings.Builder
+	b.WriteString(uri[:end+1])
+	for i := end + 1; i < q; i++ {
+		c := uri[i]
+		h := hexes[r.IntN(2)]
+		switch {
+		case c == '%':
+			d := unhex(uri[i+1])<<4 | unhex(uri[i+2])
+			b.WriteByte('%')
+			b.WriteByte(h[d>>4])
+			b.WriteByte(h[d&15])
+			i += 2
+		case c >= 0x80:
+			// A character outside ASCII is escaped whole or not at all.
+			_, n := utf8.DecodeRuneInString(uri[i:])
+			escape := r.IntN(3) == 0
+			for _, c := range []byte(uri[i : i+n]) {
+				if escape {
+					b.WriteByte('%')
+					b.WriteByte(h[c>>4])
+					b.WriteByte(h[c&15])
+				} else {
+					b.WriteByte(c)
+				}
+			}
+			i += n - 1
+		case pathRaw(c) && r.IntN(3) == 0:
+			b.WriteByte('%')
+			b.WriteByte(h[c>>4])
+			b.WriteByte(h[c&15])
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteString(uri[q:])
+	return b.String()
+}
+
+// TestResourceRespellings decides random URIs and random re-spellings of
+// them under matchers built from the same pieces: a re-spelling is valid
+// exactly when the URI is, and is then decided the same way.
+func TestResourceRespellings(t *testing.T) {
+	pieces := []string{"/", "/", "a", "b", "s", "secrets", ".", "-", "~", ":", "@", "!", "(", "%20", "%3F", "%25", "%5B",
+		"\u00e9", "\u4e16", "+", ",", ";", "=", "%41", "%e9"}
+	r := rand.New(rand.NewPCG(299, 1))
+	gen := func(n int) string {
+		var b strings.Builder
+		for range r.IntN(n) + 1 {
+			b.WriteString(pieces[r.IntN(len(pieces))])
+		}
+		return b.String()
+	}
+	schemes := []string{"file://", "file:///", "db://h/", "x:"}
+	for round := range 2000 {
+		var matchers []string
+		for range 3 {
+			m := schemes[r.IntN(len(schemes))] + gen(3)
+			if ValidResourceURI(m) != nil {
+				continue
+			}
+			if r.IntN(2) == 0 {
+				m += "*"
+			}
+			matchers = append(matchers, respell(r, m))
+		}
+		if len(matchers) == 0 {
+			continue
+		}
+		src, _ := json.Marshal(matchers)
+		p, err := Parse([]byte(`{"version":1,"rules":[{"id":"d","effect":"deny","agents":["*"],"upstreams":["*"],"resources":` +
+			string(src) + `}, {"id":"all","effect":"allow","agents":["*"],"upstreams":["*"],"resources":["*"]}]}`))
+		if err != nil {
+			t.Fatalf("round %d: %s: %v", round, src, err)
+		}
+		for range 20 {
+			base := strings.TrimSuffix(matchers[r.IntN(len(matchers))], "*")
+			uri := base + gen(3)
+			if r.IntN(4) == 0 {
+				uri = schemes[r.IntN(len(schemes))] + gen(5)
+			}
+			alias := respell(r, uri)
+			if (ValidResourceURI(uri) == nil) != (ValidResourceURI(alias) == nil) {
+				t.Fatalf("%q valid %v, its re-spelling %q valid %v", uri, ValidResourceURI(uri), alias, ValidResourceURI(alias))
+			}
+			d1 := p.DecideResource(time.Now(), Subject{AgentID: "a"}, "u", uri)
+			d2 := p.DecideResource(time.Now(), Subject{AgentID: "a"}, "u", alias)
+			if d1.Allowed != d2.Allowed || d1.RuleID != d2.RuleID {
+				t.Fatalf("matchers %s: %q is %v by %s, its re-spelling %q %v by %s", src, uri, d1.Allowed, d1.RuleID, alias, d2.Allowed, d2.RuleID)
+			}
 		}
 	}
 }

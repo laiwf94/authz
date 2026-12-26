@@ -666,6 +666,18 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **Resource deny rules hold for every spelling of a URI** ([#299](https://github.com/laiwf94/authz/issues/299)).
+  A deny on `file:///secrets/*` used to let through other spellings of the
+  same file that an upstream listed: `file:///secrets%2Fkey`,
+  `file:///%73ecrets/key`, `file://localhost/secrets/key`,
+  `file:////secrets/key`, `file:/secrets/key`. Resource URIs, in matchers,
+  listings and reads, now refuse an encoded `/` or `%` in the path, empty
+  path segments after the authority, and file URIs not written
+  `file:///path`. Such a URI is left out of `resources/list`, a read of it
+  is `-32602`, and a policy with such a matcher no longer loads. Other
+  spellings are matched as one: escapes of characters a path may carry raw
+  are decoded, other escapes compare in upper case, and non-ASCII bytes
+  compare escaped. The URI sent upstream is unchanged.
 - **The audit argument key has an id, and digests are checked across its
   rotations** ([#102](https://github.com/laiwf94/authz/issues/102)).
   `TOOLGATE_AUDIT_KEY_ID` (or `AUTHZ_MCP_AUDIT_KEY_ID`, `$.mcp.audit_key_id`)
