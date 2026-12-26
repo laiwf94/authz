@@ -118,6 +118,20 @@ func (tx *Tx) Scan(sp storage.Space, prefix []string, fn func(parts []string, va
 // ScanRevision is Scan that also passes the revision that last wrote each
 // row: zero for a row the transaction itself wrote.
 func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []string, value []byte, rev storage.Revision) bool) error {
+	return tx.scan(sp, prefix, nil, fn)
+}
+
+// ScanAfter is Scan that starts after the rows whose next part, after
+// prefix, is after or sorts before it: a page of a listing resumes at
+// the first row past the last one the previous page returned, without
+// reading the rows before it.
+func (tx *Tx) ScanAfter(sp storage.Space, prefix []string, after string, fn func(parts []string, value []byte) bool) error {
+	return tx.scan(sp, prefix, &after, func(parts []string, value []byte, _ storage.Revision) bool {
+		return fn(parts, value)
+	})
+}
+
+func (tx *Tx) scan(sp storage.Space, prefix []string, after *string, fn func(parts []string, value []byte, rev storage.Revision) bool) error {
 	if tx.done {
 		return ErrFinished
 	}
@@ -133,6 +147,12 @@ func (tx *Tx) ScanRevision(sp storage.Space, prefix []string, fn func(parts []st
 		start = storage.AppendString(start, p)
 	}
 	rg := storage.Prefix(start)
+	if after != nil {
+		// Every key whose next part is after, with or without more
+		// parts, starts with start+after's encoding; the first key past
+		// them all is that prefix's end.
+		rg.Start = storage.PrefixEnd(storage.AppendString(bytes.Clone(start), *after))
+	}
 
 	// The transaction's own writes in the range, in key order, merged
 	// into the snapshot's rows.

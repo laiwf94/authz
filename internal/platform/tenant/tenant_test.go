@@ -1019,3 +1019,86 @@ func TestRaces(t *testing.T) {
 		}
 	}
 }
+
+// TestScanAfter checks that a scan resumes past a row and every row that
+// extends it, merges the transaction's own writes and deletes past that
+// point, stays inside its scope, and that after may sort between rows or
+// past the last.
+func TestScanAfter(t *testing.T) {
+	s := newStore(t, nil)
+	mustTenant(t, s, "acme", "acmf")
+	sc := tenant.In("acme")
+	if _, err := s.Update(sc, func(tx *tenant.Tx) error {
+		for _, parts := range [][]string{{"u", "a"}, {"u", "b"}, {"u", "b", "x"}, {"u", "b\x00"}, {"u", "c"}, {"u", "d"}, {"v", "a"}} {
+			if err := tx.Put(storage.SpaceSessions, []byte("1"), parts...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(tenant.In("acmf"), func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpaceSessions, []byte("1"), "u", "e")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(tx *tenant.Tx, after string) []string {
+		var got []string
+		if err := tx.ScanAfter(storage.SpaceSessions, []string{"u"}, after, func(p []string, _ []byte) bool {
+			got = append(got, strings.Join(p, "/"))
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if err := s.View(sc, func(tx *tenant.Tx) error {
+		for _, c := range []struct {
+			after string
+			want  []string
+		}{
+			{"", []string{"a", "b", "b/x", "b\x00", "c", "d"}},
+			{"a", []string{"b", "b/x", "b\x00", "c", "d"}},
+			{"b", []string{"b\x00", "c", "d"}},
+			{"bb", []string{"c", "d"}},
+			{"d", nil},
+			{"z", nil},
+		} {
+			if got := scan(tx, c.after); !slices.Equal(got, c.want) {
+				t.Errorf("ScanAfter(%q) = %q, want %q", c.after, got, c.want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(sc, func(tx *tenant.Tx) error {
+		if err := tx.Delete(storage.SpaceSessions, "u", "c"); err != nil {
+			return err
+		}
+		for _, k := range []string{"a0", "cc"} {
+			if err := tx.Put(storage.SpaceSessions, []byte("2"), "u", k); err != nil {
+				return err
+			}
+		}
+		if got, want := scan(tx, "b"), []string{"b\x00", "cc", "d"}; !slices.Equal(got, want) {
+			t.Errorf("ScanAfter(b) with own writes = %q, want %q", got, want)
+		}
+		if got, want := scan(tx, "a"), []string{"a0", "b", "b/x", "b\x00", "cc", "d"}; !slices.Equal(got, want) {
+			t.Errorf("ScanAfter(a) with own writes = %q, want %q", got, want)
+		}
+		var n int
+		if err := tx.ScanAfter(storage.SpaceSessions, []string{"u"}, "", func([]string, []byte) bool { n++; return n < 2 }); err != nil || n != 2 {
+			t.Errorf("stopping ScanAfter: n = %d, %v", n, err)
+		}
+		return errors.New("roll back")
+	}); err == nil {
+		t.Fatal("rolled-back update committed")
+	}
+	if err := s.View(sc, func(tx *tenant.Tx) error {
+		return tx.ScanAfter(storage.SpaceMeta, nil, "", func([]string, []byte) bool { return true })
+	}); !errors.Is(err, tenant.ErrInvalid) {
+		t.Errorf("ScanAfter of an unscoped space: %v", err)
+	}
+}
