@@ -22,7 +22,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -40,6 +39,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/laiwf94/authz/internal/agents/approval"
+	"github.com/laiwf94/authz/internal/agents/argmac"
 	"github.com/laiwf94/authz/internal/agents/guard"
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/identity"
@@ -84,8 +84,12 @@ type Options struct {
 	// admin API read and decide that scope's requests and no other's. Open
 	// it with Config.ApprovalStoreConfig to apply the configured approval
 	// settings. The caller owns it and closes it after the gateway.
-	Approvals      *approval.Store
-	AuditKey       []byte // HMAC key for argument digests in the audit log
+	Approvals *approval.Store
+	AuditKey  []byte // HMAC key for argument digests in the audit log
+	// AuditKeyID names AuditKey. When set, every record with an args_hmac
+	// also carries it as args_key, so a log written across a rotation of
+	// the key says which key each digest is under (argmac.Ring.Verify).
+	AuditKeyID     string
 	AllowedOrigins []string
 	Log            *slog.Logger
 	Metrics        *metrics.Registry
@@ -184,6 +188,11 @@ func New(opt Options) (*Gateway, error) {
 	}
 	if len(opt.AuditKey) < 32 {
 		return nil, errors.New("gateway: the audit key must be at least 32 bytes")
+	}
+	if opt.AuditKeyID != "" {
+		if err := argmac.CheckID(opt.AuditKeyID); err != nil {
+			return nil, fmt.Errorf("gateway: audit %v", err)
+		}
 	}
 	if opt.Log == nil {
 		opt.Log = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -692,13 +701,14 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		return nil, rpcErr(http.StatusBadRequest, jsonrpc.CodeInvalidParams, nil, "arguments cannot be encoded")
 	}
 	argsSum := sha256.Sum256(canonArgs)
-	mac := hmac.New(sha256.New, g.opt.AuditKey)
-	mac.Write(canonArgs)
 	p := g.opt.Policy.Current()
 	rec := callRecord{
 		"agent": id.AgentID, "owner": id.Owner, "auth": id.Method, "upstream": upName, "tool": toolName,
-		"args_hmac": hex.EncodeToString(mac.Sum(nil)), "args_preview": guard.Preview(args, PreviewChars),
+		"args_hmac": argmac.Sum(g.opt.AuditKey, canonArgs), "args_preview": guard.Preview(args, PreviewChars),
 		"policy": p.Hash, "protocol": c.Version,
+	}
+	if g.opt.AuditKeyID != "" {
+		rec["args_key"] = g.opt.AuditKeyID
 	}
 	if id.KeyID != "" {
 		rec["key_id"] = id.KeyID
@@ -998,6 +1008,9 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 		g.log.Info("approval requested", "approval_id", req.ID, "agent", id.AgentID, "tool", tool)
 		data := map[string]any{"approval_id": req.ID, "agent": id.AgentID,
 			"tool": tool, "rule_id": ruleID, "args_hmac": rec["args_hmac"], "args_preview": rec["args_preview"]}
+		if k, ok := rec["args_key"]; ok {
+			data["args_key"] = k
+		}
 		if req.ApprovalsRequired > 1 {
 			data["approvals_required"] = req.ApprovalsRequired
 		}

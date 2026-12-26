@@ -211,14 +211,16 @@ type OrgRequestRejected struct {
 
 // ToolCall is one stage of a tool call: refused, started or completed.
 type ToolCall struct {
-	Agent            string `json:"agent"`
-	Owner            string `json:"owner,omitempty"`
-	Auth             string `json:"auth"`
-	KeyID            string `json:"key_id,omitempty"`
-	RequestedTool    string `json:"requested_tool,omitempty"` // a refused name, cut short
-	Upstream         string `json:"upstream,omitempty"`
-	Tool             string `json:"tool,omitempty"`
-	ArgsHMAC         string `json:"args_hmac,omitempty"`
+	Agent         string `json:"agent"`
+	Owner         string `json:"owner,omitempty"`
+	Auth          string `json:"auth"`
+	KeyID         string `json:"key_id,omitempty"`
+	RequestedTool string `json:"requested_tool,omitempty"` // a refused name, cut short
+	Upstream      string `json:"upstream,omitempty"`
+	Tool          string `json:"tool,omitempty"`
+	ArgsHMAC      string `json:"args_hmac,omitempty"`
+	// ArgsKey names the key ArgsHMAC is under, when the gateway names it.
+	ArgsKey          string `json:"args_key,omitempty"`
 	ArgsPreview      string `json:"args_preview,omitempty"`
 	Policy           string `json:"policy,omitempty"`
 	Protocol         string `json:"protocol,omitempty"`
@@ -280,14 +282,16 @@ type ResourceRead struct {
 // PromptGet is one stage of a prompts/get: refused, started or completed.
 // Arguments are kept only as an HMAC, as a tool call's are.
 type PromptGet struct {
-	Agent            string `json:"agent"`
-	Owner            string `json:"owner,omitempty"`
-	Auth             string `json:"auth"`
-	KeyID            string `json:"key_id,omitempty"`
-	Upstream         string `json:"upstream,omitempty"`
-	Prompt           string `json:"prompt,omitempty"`
-	RequestedPrompt  string `json:"requested_prompt,omitempty"`
-	ArgsHMAC         string `json:"args_hmac,omitempty"`
+	Agent           string `json:"agent"`
+	Owner           string `json:"owner,omitempty"`
+	Auth            string `json:"auth"`
+	KeyID           string `json:"key_id,omitempty"`
+	Upstream        string `json:"upstream,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	RequestedPrompt string `json:"requested_prompt,omitempty"`
+	ArgsHMAC        string `json:"args_hmac,omitempty"`
+	// ArgsKey names the key ArgsHMAC is under, when the gateway names it.
+	ArgsKey          string `json:"args_key,omitempty"`
 	Policy           string `json:"policy,omitempty"`
 	Protocol         string `json:"protocol,omitempty"`
 	RuleID           string `json:"rule_id,omitempty"`
@@ -314,6 +318,7 @@ type ApprovalRequested struct {
 	Tool        string `json:"tool"`
 	RuleID      string `json:"rule_id,omitempty"`
 	ArgsHMAC    string `json:"args_hmac,omitempty"`
+	ArgsKey     string `json:"args_key,omitempty"`
 	ArgsPreview string `json:"args_preview,omitempty"`
 	// ApprovalsRequired is set when the call needs more than one approval.
 	ApprovalsRequired int    `json:"approvals_required,omitempty"`

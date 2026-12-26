@@ -732,7 +732,14 @@ The tests cut a log at every byte offset and flip every single byte.
 Raw argument values are never recorded. `args_hmac` is an
 HMAC-SHA256 under `TOOLGATE_AUDIT_KEY`, so the same arguments can be
 correlated across records but a short secret cannot be recovered by hashing
-guesses (which an unkeyed SHA-256 would allow). `args_preview` is at most 256
+guesses (which an unkeyed SHA-256 would allow). When the key is named
+(`TOOLGATE_AUDIT_KEY_ID`), each record also carries `args_key`, so a log
+written across rotations of the key says which key each digest is under.
+`authz mcp audit args` checks digests against given arguments under the
+current key and the keys in `TOOLGATE_AUDIT_PREVIOUS_KEYS`
+(internal/agents/argmac). A record that names its key is checked under that
+key only, so a key that was never given cannot be matched by accident, and
+an unnamed record from before ids existed is tried under each key. `args_preview` is at most 256
 characters, with values under sensitive-looking keys (`password`, `token`,
 `api_key`, ...) and every built-in credential shape replaced.
 

@@ -204,6 +204,46 @@ token presented after the end is a 401, counted in
 once the overlap is over. A token that leaked is not rotated with an
 overlap: replace it and leave the previous value unset.
 
+### The audit argument key
+
+`authz mcp` never writes a call's arguments to the audit log. Each record
+carries `args_hmac` instead: an HMAC-SHA256 of the arguments under
+`TOOLGATE_AUDIT_KEY`. Records with the same arguments have the same digest,
+and the values cannot be recovered from the log by guessing. Name the key
+with `TOOLGATE_AUDIT_KEY_ID` (or `AUTHZ_MCP_AUDIT_KEY_ID`,
+`$.mcp.audit_key_id`): 1 to 64 letters, digits, `.`, `_` or `-`, such as
+`2027-01`. Every record with a digest then also says which key it is under
+in `args_key`.
+
+To rotate the key, give it a new value and a new id, move the old one to
+`TOOLGATE_AUDIT_PREVIOUS_KEYS` as `id:<64 hex>` (comma or newline
+separated; `_FILE`, or `$.mcp.audit_previous_keys`), and restart. The
+gateway only digests with the current key. It checks the previous keys at
+start, and refuses a malformed list, a repeated id, the current id, or the
+current key under another name. There is no overlap to end: keep the
+previous keys for as long as you keep the records written under them.
+
+`authz mcp audit args ARGUMENTS FILE` reads the keys from the same
+variables. It prints, as JSON lines, every record whose digest is of
+ARGUMENTS under the current key or a previous one. ARGUMENTS is the
+arguments object the agent sent, `@file`, or `-` for standard input. The
+key order and white space do not matter. A call without arguments is `{}`.
+The chain is checked as the log is read, across its segments. For example,
+to find every call made with the arguments an incident names:
+
+```sh
+TOOLGATE_AUDIT_KEY_FILE=/run/secrets/mcp-audit-key TOOLGATE_AUDIT_KEY_ID=2027-02 \
+TOOLGATE_AUDIT_PREVIOUS_KEYS_FILE=/run/secrets/mcp-audit-previous-keys \
+  authz mcp audit args '{"path":"reports/q1.txt"}' /var/lib/authz/mcp-audit.log
+```
+
+The summary on standard error says how many digests matched under each
+key. Records written before the key had an id are tried under every key
+given. A record that names a key you did not give cannot be checked, so the
+summary counts those records and names the missing keys. It exits 0 when a
+record matches, 1 when none does or the chain is broken, and 2 on bad
+arguments or keys.
+
 ## Secrets in files
 
 Every secret can be kept out of the environment in a file, as container
@@ -215,7 +255,7 @@ spelling that names the file instead of holding the value:
 |---|---|
 | serve | `GRANTD_API_KEYS_FILE`, `GRANTD_TOKEN_KEY_FILE`, `GRANTD_REPLICATION_KEYS_FILE` |
 | gateway | `WICKET_ADMIN_TOKEN_FILE`, `WICKET_COOKIE_KEYS_FILE`, `WICKET_REPLICATION_KEYS_FILE` |
-| mcp | `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE`, `TOOLGATE_SIGNING_KEYS_FILE` (or `AUTHZ_MCP_…_FILE`) |
+| mcp | `TOOLGATE_ADMIN_TOKEN_FILE`, `TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE`, `TOOLGATE_AUDIT_KEY_FILE`, `TOOLGATE_AUDIT_PREVIOUS_KEYS_FILE`, `TOOLGATE_SIGNING_KEYS_FILE` (or `AUTHZ_MCP_…_FILE`) |
 | all | `AUTHZ_AUDIT_SIGNING_KEY_FILE`, `…_AUDIT_SHIP_SECRET_FILE`, `…_AUDIT_SHIP_PREVIOUS_SECRET_FILE`, and the `AUTHZ_<SECTION>_<MEMBER>_FILE` override of every secret member |
 
 Surrounding white space is trimmed, so a trailing newline does no harm; an

@@ -26,13 +26,15 @@ var gatewayEnv = []string{
 	"KEYS_FILE", "SIGNING_ROTATE_EVERY", "SIGNING_OVERLAP",
 	"ADMIN_TOKEN_FILE", "AUDIT_KEY_FILE", "SIGNING_KEYS_FILE",
 	"ADMIN_PREVIOUS_TOKEN", "ADMIN_PREVIOUS_TOKEN_FILE", "ADMIN_PREVIOUS_UNTIL",
+	"AUDIT_KEY_ID", "AUDIT_PREVIOUS_KEYS", "AUDIT_PREVIOUS_KEYS_FILE",
 }
 
 // secretEnv lists the gateway's secrets. Each may instead be read from the
 // file its _FILE variable names (TOOLGATE_ADMIN_TOKEN_FILE or
 // AUTHZ_MCP_ADMIN_TOKEN_FILE), as a mounted secret is, and that file must
 // pass pcfg.CheckSecretMode.
-var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "ADMIN_PREVIOUS_TOKEN", legacyPrefix + "AUDIT_KEY", legacyPrefix + "SIGNING_KEYS"}
+var secretEnv = []string{legacyPrefix + "ADMIN_TOKEN", legacyPrefix + "ADMIN_PREVIOUS_TOKEN", legacyPrefix + "AUDIT_KEY",
+	legacyPrefix + "AUDIT_PREVIOUS_KEYS", legacyPrefix + "SIGNING_KEYS"}
 
 // newSecretEnv lists the secrets new with the platform, which have only
 // their AUTHZ_MCP_ name and so only its _FILE spelling.

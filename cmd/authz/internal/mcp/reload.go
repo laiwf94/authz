@@ -87,6 +87,11 @@ func sectionConfig(s *Settings) (config, error) {
 	if c.auditKey, err = hex.DecodeString(s.AuditKey.Value()); err != nil || len(c.auditKey) != 32 {
 		return c, errors.New("$.mcp.audit_key must be 64 hex characters")
 	}
+	c.auditKeyID = s.AuditKeyID
+	if c.auditPrevious, err = auditKeys(c.auditKey, c.auditKeyID, s.AuditPreviousKeys.Value()); err != nil {
+		member, msg := auditKeyMember(err)
+		return c, fmt.Errorf("$.mcp.%s %s", member, msg)
+	}
 	if c.keys, c.activeKey, err = parseKeys(s.SigningKeys.Value()); err != nil {
 		return c, fmt.Errorf("$.mcp.signing_keys %s", strings.TrimPrefix(err.Error(), legacyPrefix+"SIGNING_KEYS "))
 	}
@@ -347,6 +352,7 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 		out = append(out, "audit_ship")
 	}
 	add(string(a.auditKey) != string(b.auditKey), "audit_key")
+	add(a.auditKeyID != b.auditKeyID, "audit_key_id")
 	add(a.stateDir != b.stateDir, "state_dir")
 	add(a.dataDir != b.dataDir, "data_dir")
 	add(!slices.Equal(a.replKeys, b.replKeys), "replication_keys")

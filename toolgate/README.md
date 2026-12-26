@@ -453,6 +453,11 @@ previous line and is fsynced before the call goes ahead (concurrent calls
 share an fsync). `authz mcp audit verify` finds any edit, deletion or
 reordering and names the line. Arguments are stored as an HMAC plus a redacted
 preview, never raw, and if the log can't be written the call is refused.
+Name the HMAC key with `TOOLGATE_AUDIT_KEY_ID` and each record says which key
+its `args_key` is; after a rotation, keep the old keys in
+`TOOLGATE_AUDIT_PREVIOUS_KEYS` and `authz mcp audit args '{"path":"a.txt"}'
+audit.jsonl` still finds every call made with those arguments
+(docs/OPERATIONS.md, "The audit argument key").
 
 toolgate speaks the current MCP revision (2026-07-28: stateless, `_meta` and
 header checks, `server/discover`) and the handshake revisions (2025-11-25,
@@ -873,11 +878,12 @@ and its commands are `authz mcp` and `authz mcpfake` in the one `authz`
 binary. Paths below are relative to the repository root:
 
 ```text
-cmd/authz/internal/mcp         `authz mcp`: gateway entry point, `audit verify`, `policy test`, `policy explain` and `token`
+cmd/authz/internal/mcp         `authz mcp`: gateway entry point, `audit verify`, `audit args`, `policy test`, `policy explain` and `token`
 cmd/authz/internal/mcpfake     `authz mcpfake`: a small MCP server to put behind the gateway
 internal/agents/gateway        the enforcement pipeline, upstream tool caching, admin API, configuration
 internal/agents/mcp            MCP over Streamable HTTP: dual-era server, client, header rules
 internal/agents/jsonrpc        strict JSON-RPC 2.0 decoding and encoding
+internal/agents/argmac         the audit log's argument digests: named keys, rotation and checking
 internal/agents/policy         policy parsing, evaluation, hot reload, test cases
 internal/agents/schema         the argument-constraint schema subset
 internal/agents/identity       static keys and signed tokens

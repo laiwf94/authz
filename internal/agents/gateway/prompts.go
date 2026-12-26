@@ -2,9 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/internal/agents/argmac"
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
@@ -266,9 +264,10 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	}
 	if len(args) > 0 {
 		canon, _ := jsonrpc.Canonical(args) // a map of strings always encodes
-		mac := hmac.New(sha256.New, g.opt.AuditKey)
-		mac.Write(canon)
-		rec["args_hmac"] = hex.EncodeToString(mac.Sum(nil))
+		rec["args_hmac"] = argmac.Sum(g.opt.AuditKey, canon)
+		if g.opt.AuditKeyID != "" {
+			rec["args_key"] = g.opt.AuditKeyID
+		}
 	}
 	d := p.DecidePrompt(start, subj, upName, promptName)
 	rec["rule_id"] = d.RuleID

@@ -5,6 +5,9 @@
 //	authz mcp [serve]                          run the gateway (configured from the environment)
 //	authz mcp serve -config FILE               run the gateway from the mcp section of the platform file
 //	authz mcp audit verify [-head HASH] FILE   check an audit log's hash chain
+//	authz mcp audit args [-count] [-read-only] ARGUMENTS FILE
+//	                                           list the records whose argument digest is of ARGUMENTS
+//	                                           under the audit key or a key it replaced
 //	authz mcp policy test [-v] POLICY CASES    check a policy against a file of expected decisions
 //	authz mcp policy explain [-json] POLICY CALL  explain how a policy decides the call a file describes
 //	authz mcp token new                        print a new static agent key and its SHA-256 for the config
@@ -42,6 +45,10 @@
 //	                                                     _PREVIOUS_SECRET, _CA_FILE, _PRIVATE_NETWORKS, _SINK
 //	                                                     and _INTERVAL as for authz serve's GRANTD_AUDIT_SHIP_
 //	TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters; keys the argument digests in the audit log (required)
+//	TOOLGATE_AUDIT_KEY_ID     AUTHZ_MCP_AUDIT_KEY_ID     the audit key's name, written as args_key beside each args_hmac
+//	                                                     (letters, digits, '.', '_', '-'; default none, no args_key)
+//	TOOLGATE_AUDIT_PREVIOUS_KEYS AUTHZ_MCP_AUDIT_PREVIOUS_KEYS  id:<64 hex>[,...], the audit keys the audit key
+//	                                                     replaced, kept for "audit args"; checked at start
 //	TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        directory for trusted tool definitions and approvals; empty keeps them in memory only
 //	                          AUTHZ_MCP_DATA_DIR         directory of a disk store holding the pins and approvals instead; the
 //	                                                     first start moves pins.json and approvals.wal from the state directory
@@ -65,12 +72,13 @@
 //	TOOLGATE_DRAIN_TIMEOUT    AUTHZ_MCP_DRAIN_TIMEOUT    how long in-flight calls may then finish (default 20s)
 //
 // The secrets, TOOLGATE_ADMIN_TOKEN, TOOLGATE_ADMIN_PREVIOUS_TOKEN,
-// TOOLGATE_AUDIT_KEY and TOOLGATE_SIGNING_KEYS, can instead be read from a
-// file named by the same variable with _FILE added
-// (TOOLGATE_ADMIN_TOKEN_FILE or AUTHZ_MCP_ADMIN_TOKEN_FILE,
-// TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE or AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE,
-// TOOLGATE_AUDIT_KEY_FILE or
-// AUTHZ_MCP_AUDIT_KEY_FILE, TOOLGATE_SIGNING_KEYS_FILE or
+// TOOLGATE_AUDIT_KEY, TOOLGATE_AUDIT_PREVIOUS_KEYS and
+// TOOLGATE_SIGNING_KEYS, can instead be read from a file named by the same
+// variable with _FILE added (TOOLGATE_ADMIN_TOKEN_FILE or
+// AUTHZ_MCP_ADMIN_TOKEN_FILE, TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE or
+// AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE, TOOLGATE_AUDIT_KEY_FILE or
+// AUTHZ_MCP_AUDIT_KEY_FILE, TOOLGATE_AUDIT_PREVIOUS_KEYS_FILE or
+// AUTHZ_MCP_AUDIT_PREVIOUS_KEYS_FILE, TOOLGATE_SIGNING_KEYS_FILE or
 // AUTHZ_MCP_SIGNING_KEYS_FILE, and AUTHZ_MCP_REPLICATION_KEYS_FILE), as a
 // mounted secret is. The file must be a
 // regular file that only its owner can change and that other users cannot
@@ -106,6 +114,7 @@ import (
 	"github.com/laiwf94/authz/cmd/authz/internal/auditcmd"
 	"github.com/laiwf94/authz/cmd/authz/internal/part"
 	"github.com/laiwf94/authz/internal/agents/approval"
+	"github.com/laiwf94/authz/internal/agents/argmac"
 	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/pins"
@@ -124,6 +133,7 @@ const Summary = "run the MCP gateway for AI agents, verify its audit log, test p
 const usage = `usage: authz mcp [serve]
        authz mcp serve -config file
        authz mcp audit verify [-head HASH] FILE
+       authz mcp audit args [-count] [-read-only] ARGUMENTS FILE
        authz mcp policy test [-v] POLICY CASES
        authz mcp policy explain [-json] POLICY CALL
        authz mcp token new | hash | mint -sub ID [-owner NAME] [-scope "a b"] [-ttl 15m]
@@ -178,6 +188,10 @@ different values is an error:
                             AUTHZ_MCP_AUDIT_SHIP_SINK  the sink's name in the position file (default "sink")
                             AUTHZ_MCP_AUDIT_SHIP_INTERVAL  how often new records are looked for (default 1s)
   TOOLGATE_AUDIT_KEY        AUTHZ_MCP_AUDIT_KEY        64 hex characters keying argument digests (required)
+  TOOLGATE_AUDIT_KEY_ID     AUTHZ_MCP_AUDIT_KEY_ID     the audit key's name, written as args_key beside
+                                                       every args_hmac (default none: no args_key)
+  TOOLGATE_AUDIT_PREVIOUS_KEYS  AUTHZ_MCP_AUDIT_PREVIOUS_KEYS  id:<64 hex>[,...], the audit keys the
+                                                       audit key replaced, kept for "audit args"
   TOOLGATE_STATE_DIR        AUTHZ_MCP_STATE_DIR        tool pins and approvals; empty keeps them in memory
                             AUTHZ_MCP_DATA_DIR         disk store holding the pins and approvals instead;
                                                        the first start moves pins.json and approvals.wal
@@ -214,6 +228,7 @@ is an error:
   TOOLGATE_ADMIN_TOKEN_FILE  AUTHZ_MCP_ADMIN_TOKEN_FILE
   TOOLGATE_ADMIN_PREVIOUS_TOKEN_FILE  AUTHZ_MCP_ADMIN_PREVIOUS_TOKEN_FILE
   TOOLGATE_AUDIT_KEY_FILE    AUTHZ_MCP_AUDIT_KEY_FILE
+  TOOLGATE_AUDIT_PREVIOUS_KEYS_FILE  AUTHZ_MCP_AUDIT_PREVIOUS_KEYS_FILE
   TOOLGATE_SIGNING_KEYS_FILE AUTHZ_MCP_SIGNING_KEYS_FILE
                              AUTHZ_MCP_REPLICATION_KEYS_FILE
 
@@ -225,7 +240,12 @@ SIGTERM drains requests and stops. Exit codes: 0 success, 1 failure (a failed
 verification or policy case, or a gateway that cannot start), 2 usage or
 unreadable input for "audit verify", "policy test" and "policy explain".
 "audit verify" checks a rotated log across its segments (FILE.<first record
-number> beside FILE). "policy explain" decides the call in CALL, a JSON file
+number> beside FILE). "audit args" prints, as JSON lines, the records whose
+args_hmac is of ARGUMENTS (a tool call's arguments as JSON, @PATH, or - for
+standard input) under TOOLGATE_AUDIT_KEY or one of
+TOOLGATE_AUDIT_PREVIOUS_KEYS, checking the chain as it reads; a record whose
+args_key names a key not given is counted, not checked. It exits 0 when a
+record matches and 1 when none does. "policy explain" decides the call in CALL, a JSON file
 of a subject, a call and optionally its time and check answers, and prints
 every rule it reached and what each found (-json: the same object as the
 admin API's POST /admin/explain gives for the policy); it exits 0 whatever
@@ -310,6 +330,8 @@ func cliAs(ctx context.Context, prog string, args []string, getenv func(string) 
 		err = run(ctx, getenv, stdout, ready)
 	case args[0] == "audit" && len(args) > 1 && args[1] == "verify":
 		return auditVerify(prog, args[2:], stdout, stderr)
+	case args[0] == "audit" && len(args) > 1 && args[1] == "args":
+		return auditArgs(prog, args[2:], getenv, stdin, stdout, stderr)
 	case args[0] == "policy" && len(args) > 1 && args[1] == "test":
 		return policyTest(prog, args[2:], stdout, stderr)
 	case args[0] == "policy" && len(args) > 1 && args[1] == "explain":
@@ -337,6 +359,8 @@ type config struct {
 	auditRot        audit.Rotation // AUTHZ_MCP_AUDIT_ROTATE_BYTES and _AGE
 	auditShip       part.AuditShip // AUTHZ_MCP_AUDIT_SHIP_*
 	auditKey        []byte
+	auditKeyID      string       // TOOLGATE_AUDIT_KEY_ID
+	auditPrevious   []argmac.Key // TOOLGATE_AUDIT_PREVIOUS_KEYS
 	stateDir        string
 	dataDir         string   // AUTHZ_MCP_DATA_DIR
 	replKeys        []string // AUTHZ_MCP_REPLICATION_KEYS
@@ -373,6 +397,33 @@ func previousAdminToken(current, previous, until string) (string, time.Time, err
 		return "", time.Time{}, fmt.Errorf("UNTIL %q is not an RFC 3339 time such as 2027-01-08T00:00:00Z", until)
 	}
 	return previous, t, nil
+}
+
+// auditKeys checks the audit key's id and the previous audit keys, given
+// as argmac.ParseKeys reads them, against the audit key. Each error starts
+// with the suffix of the variable it is about, KEY_ID or PREVIOUS_KEYS.
+func auditKeys(key []byte, id, previous string) ([]argmac.Key, error) {
+	if id != "" {
+		if err := argmac.CheckID(id); err != nil {
+			return nil, fmt.Errorf("KEY_ID: %v", err)
+		}
+	}
+	prev, err := argmac.ParseKeys(previous)
+	if err != nil {
+		return nil, fmt.Errorf("PREVIOUS_KEYS: %v", err)
+	}
+	if _, err := argmac.NewRing(argmac.Key{ID: id, Secret: key}, prev); err != nil {
+		return nil, fmt.Errorf("PREVIOUS_KEYS: %v", err)
+	}
+	return prev, nil
+}
+
+// auditKeyMember splits an error of auditKeys into the section member it
+// is about, audit_key_id or audit_previous_keys, and the rest of its
+// message.
+func auditKeyMember(err error) (string, string) {
+	suffix, msg, _ := strings.Cut(err.Error(), ": ")
+	return "audit_" + strings.ToLower(suffix), msg
 }
 
 // previousMember splits an error of previousAdminToken into the section
@@ -470,6 +521,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.auditKey, err = hex.DecodeString(ak); err != nil || len(c.auditKey) != 32 {
 		return c, errors.New("TOOLGATE_AUDIT_KEY must be 64 hex characters")
+	}
+	c.auditKeyID = getenv("TOOLGATE_AUDIT_KEY_ID")
+	if c.auditPrevious, err = auditKeys(c.auditKey, c.auditKeyID, getenv("TOOLGATE_AUDIT_PREVIOUS_KEYS")); err != nil {
+		return c, fmt.Errorf("TOOLGATE_AUDIT_%s", err)
 	}
 	c.stateDir = getenv("TOOLGATE_STATE_DIR")
 	// New with the platform, so only under the AUTHZ_MCP_ names.
@@ -715,7 +770,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	defer stopTelemetry()
 	cfg.http.Tracer = tracer
 	gw, err := gateway.New(gateway.Options{Config: gc, Auth: auth, Policy: pol, Audit: auditLog, Pins: pinStore,
-		ApprovalLog: approvalPath, Approvals: approvals, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
+		ApprovalLog: approvalPath, Approvals: approvals, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AuditKeyID: cfg.auditKeyID, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
 		Engine: h.Engine})
 	if err != nil {
 		return err

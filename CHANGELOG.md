@@ -666,6 +666,21 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **The audit argument key has an id, and digests are checked across its
+  rotations** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  `TOOLGATE_AUDIT_KEY_ID` (or `AUTHZ_MCP_AUDIT_KEY_ID`, `$.mcp.audit_key_id`)
+  names `TOOLGATE_AUDIT_KEY`, and every record with an `args_hmac`
+  (`tool_call`, `prompt_get`, `approval_requested`) then also carries
+  `args_key`, the key it is under. Without an id the records are unchanged.
+  `TOOLGATE_AUDIT_PREVIOUS_KEYS` (`id:<64 hex>[,...]`, or `_FILE`,
+  `$.mcp.audit_previous_keys`) keeps the keys it replaced, checked at start.
+  `authz mcp audit args ARGUMENTS FILE` prints the records whose digest is
+  of the given call arguments under the current key or a previous one,
+  checking the chain as it reads, so the calls made with given arguments
+  are found across a log written under several keys. Records written
+  before keys had ids are tried under every key. Records under a key that
+  is not given are counted and named, not checked. See docs/OPERATIONS.md,
+  "The audit argument key".
 - **Admin tokens and the audit signing key rotate with an overlap** ([#102](https://github.com/laiwf94/authz/issues/102)).
   `TOOLGATE_ADMIN_PREVIOUS_TOKEN` (or `_FILE`, `AUTHZ_MCP_` names,
   `$.mcp.admin_previous_token`) with `TOOLGATE_ADMIN_PREVIOUS_UNTIL` keeps

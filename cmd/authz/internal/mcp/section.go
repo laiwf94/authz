@@ -60,6 +60,13 @@ type Settings struct {
 	AuditShip part.ShipSettings `json:"audit_ship"`
 	// AuditKey is TOOLGATE_AUDIT_KEY.
 	AuditKey pcfg.Secret `json:"audit_key"`
+	// AuditKeyID is TOOLGATE_AUDIT_KEY_ID: the audit key's name, written
+	// as args_key beside every args_hmac. Empty writes no args_key.
+	AuditKeyID string `json:"audit_key_id"`
+	// AuditPreviousKeys is TOOLGATE_AUDIT_PREVIOUS_KEYS: the audit keys
+	// the audit key replaced, id:<64 hex>[,id:<64 hex>...], kept so that
+	// "authz mcp audit args" can check digests written under them.
+	AuditPreviousKeys pcfg.Secret `json:"audit_previous_keys"`
 	// StateDir is TOOLGATE_STATE_DIR.
 	StateDir string `json:"state_dir"`
 	// DataDir is AUTHZ_MCP_DATA_DIR: the directory of the disk store
@@ -181,6 +188,9 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 	} else if v := s.AuditKey.Value(); v != "" || blankSecret(s.AuditKey) {
 		if k, err := hex.DecodeString(v); err != nil || len(k) != 32 {
 			c.Errorf(c.Field("audit_key"), "must be 64 hex characters")
+		} else if _, err := auditKeys(k, s.AuditKeyID, s.AuditPreviousKeys.Value()); err != nil {
+			member, msg := auditKeyMember(err)
+			c.Errorf(c.Field(member), "%s", msg)
 		}
 	}
 	if s.StateDir != "" {
