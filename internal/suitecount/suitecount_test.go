@@ -253,3 +253,76 @@ func TestWicketBaseline(t *testing.T) {
 		t.Errorf("baseline suites = %v, want %v", counts, want)
 	}
 }
+
+// TestFailureOutput checks that a report shows the end of what each failed
+// test wrote, and a package's own output when it failed outside its tests
+// (a panic, a timeout or a build failure), but not the output of tests
+// that passed or of packages that passed.
+func TestFailureOutput(t *testing.T) {
+	long := strings.Repeat("x", 3*MaxFailureOutput)
+	in := `{"Action":"output","Package":"ex/a","Test":"TestOK","Output":"=== RUN   TestOK\n"}
+{"Action":"pass","Package":"ex/a","Test":"TestOK"}
+{"Action":"output","Package":"ex/a","Test":"TestFlaky","Output":"` + long + `\n"}
+{"Action":"output","Package":"ex/a","Test":"TestFlaky","Output":"    x_test.go:12: got 1, want 2\n"}
+{"Action":"output","Package":"ex/a","Test":"TestFlaky","Output":"--- FAIL: TestFlaky (0.00s)\n"}
+{"Action":"fail","Package":"ex/a","Test":"TestFlaky"}
+{"Action":"output","Package":"ex/a","Output":"FAIL\n"}
+{"Action":"fail","Package":"ex/a"}
+{"Action":"output","Package":"ex/b","Test":"TestHangs","Output":"=== RUN   TestHangs\n"}
+{"Action":"output","Package":"ex/b","Output":"panic: test timed out after 10m0s\n"}
+{"Action":"output","Package":"ex/b","Output":"\trunning tests:\n\t\tTestHangs (10m0s)\n"}
+{"Action":"fail","Package":"ex/b"}
+{"ImportPath":"ex/c","Action":"build-output","Output":"c.go:3:1: syntax error\n"}
+{"ImportPath":"ex/c","Action":"build-fail"}
+{"Action":"output","Package":"ex/d","Test":"TestQuiet","Output":"noise\n"}
+{"Action":"pass","Package":"ex/d","Test":"TestQuiet"}
+{"Action":"pass","Package":"ex/d"}
+`
+	run, err := Read(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range run.Failures {
+		got = append(got, f.Package+" "+f.Name)
+		if len(f.Output) > MaxFailureOutput {
+			t.Errorf("%s %s: %d bytes of output kept", f.Package, f.Name, len(f.Output))
+		}
+	}
+	if want := []string{"ex/a TestFlaky", "ex/b ", "ex/c "}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("failures %q, want %q", got, want)
+	}
+	if !strings.HasSuffix(run.Failures[0].Output, "x_test.go:12: got 1, want 2\n--- FAIL: TestFlaky (0.00s)\n") {
+		t.Errorf("TestFlaky's output ends %q", run.Failures[0].Output[len(run.Failures[0].Output)-100:])
+	}
+	if o := run.Failures[1].Output; !strings.Contains(o, "test timed out") || !strings.Contains(o, "TestHangs (10m0s)") {
+		t.Errorf("ex/b's output %q", o)
+	}
+
+	rep := Compare([]Case{{"ex/a", "TestOK"}}, run)
+	var b bytes.Buffer
+	rep.Write(&b, false)
+	out := b.String()
+	for _, want := range []string{
+		"FAIL package ex/a\n",
+		"--- FAIL ex/a TestFlaky\n    ",
+		"\n        x_test.go:12: got 1, want 2\n    --- FAIL: TestFlaky (0.00s)\n",
+		"--- FAIL ex/b (package)\n    panic: test timed out after 10m0s\n",
+		"--- FAIL ex/c (package)\n    c.go:3:1: syntax error\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "noise") || strings.Contains(out, "=== RUN   TestOK") || strings.Contains(out, "\n    FAIL\n") {
+		t.Errorf("report shows output of what passed, or of a package that failed through a test:\n%s", out)
+	}
+
+	// Only failures of the packages the report counts as failed are shown.
+	rep = Compare(nil, &Run{Cases: map[Case]Status{}, Failures: []Failure{{Case{"ex/z", "TestX"}, "boom\n"}}})
+	b.Reset()
+	rep.Write(&b, false)
+	if strings.Contains(b.String(), "boom") {
+		t.Errorf("failure of a package not failed:\n%s", b.String())
+	}
+}
