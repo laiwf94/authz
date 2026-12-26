@@ -19,6 +19,7 @@ import (
 	"github.com/laiwf94/authz/internal/agents/fakeserver"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
 	"github.com/laiwf94/authz/internal/agents/mcp"
+	"github.com/laiwf94/authz/internal/platform/audit"
 )
 
 // The protocol matrix: every method the gateway gained for resources,
@@ -154,10 +155,30 @@ func newProtoEnv(t *testing.T, transport string, mis fakeserver.Misbehaviour, ti
 }
 
 // upstreamOps counts the requests the gateway sent on to "up": each is
-// audited as started before it is sent.
+// audited as started before it is sent. It is polled while calls are
+// being audited, so it reads only complete lines: a last line without its
+// newline is a record still being written, counted on the next poll
+// (#298).
 func (e *protoEnv) upstreamOps() int {
+	e.t.Helper()
+	data, err := os.ReadFile(e.auditPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if i := strings.LastIndexByte(string(data), '\n'); i >= 0 {
+		data = data[:i+1]
+	} else {
+		data = nil
+	}
 	n := 0
-	for _, rec := range e.auditRecords() {
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec audit.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			e.t.Fatalf("audit line %q: %v", line, err)
+		}
 		var d struct{ Upstream, Stage string }
 		if json.Unmarshal(rec.Data, &d) == nil && d.Upstream == "up" && d.Stage == "started" {
 			n++
