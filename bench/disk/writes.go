@@ -189,7 +189,8 @@ func writesStep(ctx context.Context, dir, storage string, writers int, opts Writ
 // writeLoop runs writers clients in a closed loop for warmup and then
 // duration, each touching relationships of its own, and returns how many
 // writes were acknowledged in all, the histogram of the timed ones and how
-// long the timed window lasted. Any failed write stops the loop.
+// long the timed window lasted, which is longer than duration when no
+// write had finished by then. Any failed write stops the loop.
 func (c *client) writeLoop(ctx context.Context, writers int, warmup, duration time.Duration) (int64, *hdr.Histogram, time.Duration, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -198,6 +199,7 @@ func (c *client) writeLoop(ctx context.Context, writers int, warmup, duration ti
 		mu      sync.Mutex
 		first   error
 		acked   atomic.Int64
+		counted atomic.Int64
 		timed   atomic.Bool
 		stopped atomic.Bool
 	)
@@ -233,6 +235,7 @@ func (c *client) writeLoop(ctx context.Context, writers int, warmup, duration ti
 				// over the window is the writes the window completed.
 				if rec && !stopped.Load() {
 					own.Record(d)
+					counted.Add(1)
 				}
 			}
 			mu.Lock()
@@ -256,7 +259,14 @@ func (c *client) writeLoop(ctx context.Context, writers int, warmup, duration ti
 	if wait(warmup) {
 		timed.Store(true)
 		t0 := time.Now()
-		wait(duration)
+		if wait(duration) {
+			// On a disk slower than the window no write may finish in it.
+			// Keep timing until one has, so the step reports a rate and
+			// latencies from the time it really took, for at most the
+			// longest latency the histogram holds.
+			for counted.Load() == 0 && time.Since(t0) < time.Minute && wait(5*time.Millisecond) {
+			}
+		}
 		elapsed = time.Since(t0)
 	}
 	stopped.Store(true)

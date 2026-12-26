@@ -37,6 +37,7 @@ func TestMain(m *testing.M) {
 //	forget   a restart opens one revision behind the head
 //	refuse   the first relationship write is refused with 503
 //	badstop  SIGTERM exits 1
+//	slow     every relationship write takes 150 ms
 //
 // lose and refuse act on the first write, which every step makes, so a
 // runner too slow for many writes in the window still sees them (#291).
@@ -77,6 +78,9 @@ func fakeServe(mode string) {
 	}))
 	mux.HandleFunc("POST /v1/relationships/write", auth(func(w http.ResponseWriter, r *http.Request) {
 		writes++
+		if mode == "slow" {
+			time.Sleep(150 * time.Millisecond)
+		}
 		switch {
 		case writes == 1 && mode == "refuse":
 			http.Error(w, `{"error":{"code":"unavailable"}}`, http.StatusServiceUnavailable)
@@ -218,5 +222,23 @@ func TestWritesEndToEnd(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(dir); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+// A window shorter than one write still times a write: the step keeps
+// timing until one finishes, and says how long that took (#294).
+func TestWritesWindowOutlastsSlowWrites(t *testing.T) {
+	r, err := Writes(context.Background(), t.TempDir(), WritesOptions{Binary: fakeBinary(t, "slow"),
+		Storages: []string{"disk"}, Writers: []int{1, 4}, Duration: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Steps) != 2 {
+		t.Fatalf("steps %+v", r.Steps)
+	}
+	for _, s := range r.Steps {
+		if s.Writes < 1 || s.PerSecond <= 0 || s.Latency.P50 < float64(100*time.Millisecond) || s.Restarted != s.Revision {
+			t.Errorf("step %+v", s)
+		}
 	}
 }
