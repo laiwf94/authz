@@ -295,7 +295,16 @@ Two keywords cover the most common tool argument risks:
   the URI grammar of RFC 3986, appendix A, neither using `path`, `net/url` or
   `net`. The schema must compile exactly the entries the oracle accepts and
   allow exactly the arguments it allows; every disagreement found so far is a
-  regression case in `TestDifferentialRegressions`.
+  regression case in `TestDifferentialRegressions`. Two generated tests run
+  the same comparison on every test run, 200,000 inputs each, from pieces
+  that make parsers disagree. Raise the count for a longer campaign with
+  `-differential.rounds`. `TestDifferentialEdges` covers what random joins
+  rarely reach: each length and count limit, 253- and 254-byte names, and
+  host forms Go's URL parser reads its own way. Breaking any of 16 checks in
+  the schema by hand (a port with a leading zero, a dot after an address, an
+  IPv4 address in brackets, a lone `[` after the host, the `..` and
+  backslash refusals, the prefix boundary and others) fails at least one of
+  these tests.
 
 The policy file is re-read every 2 s by default and applied
 when its contents change (comparing a hash of the bytes, not size and mtime,

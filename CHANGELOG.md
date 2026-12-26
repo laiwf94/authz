@@ -730,6 +730,13 @@ link the roadmap issue they come from.
     and `[::ffff:10.0.0.1]` matches `10.0.0.1`.
   - The attack corpus has 88 cases; the decimal and octal metadata
     addresses are now stopped as invalid hosts, before the allow-list.
+  - A longer campaign found no further disagreement: each fuzzer for
+    6 minutes (15 and 17 million inputs) and each generated test over 20 million
+    inputs. The generators now also produce bracketed entries, zones,
+    IPvFuture hosts, escaped dots, signed and doubled ports and trailing dots
+    after addresses. `TestDifferentialEdges` checks every length and count
+    limit. A mutation check showed the generated tests missed three wrong
+    rules before this change and miss none now.
 - **Signed release checksums and `authz verify-release`** ([#102](https://github.com/laiwf94/authz/issues/102)).
   A release's `SHA256SUMS` is signed with Ed25519 in minisign's format
   (`SHA256SUMS.minisig`, over the file's BLAKE2b-512 digest), with a

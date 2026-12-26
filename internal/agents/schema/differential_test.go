@@ -10,11 +10,20 @@ package schema
 // every test run covers them too.
 
 import (
+	"flag"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// differentialRounds is how many generated inputs each of
+// TestPathPrefixDifferential and TestAllowedHostsDifferential compares. A
+// longer campaign than CI's runs with
+//
+//	go test ./internal/agents/schema -run Differential -differential.rounds 20000000
+var differentialRounds = flag.Int("differential.rounds", 200_000, "inputs each generated differential test compares")
 
 // ---- The oracles against hand-checked answers ------------------------------
 
@@ -244,7 +253,7 @@ func compareHosts(entries []string, candidates ...string) string {
 // The pieces inputs are built from: separators, dot segments, look-alikes,
 // control bytes and invalid UTF-8.
 var pathPieces = []string{"/", "/", "/", "a", "b", "srv", "data", ".", "..", "...", ".a", "//", "\\", "\x00", "\t", "\x7f",
-	"\u00e9", "\uff0e", "\u2215", "\xff", "-", " ", "%2e", "~"}
+	"\u00e9", "\uff0e", "\u2215", "\xff", "-", " ", "%2e", "~", "%2f", "%", ":", "?", "#", "\u0085", "\u200b", "\ufeff"}
 
 func randomPath(r *rand.Rand, n int) string {
 	var b strings.Builder
@@ -256,7 +265,7 @@ func randomPath(r *rand.Rand, n int) string {
 
 func TestPathPrefixDifferential(t *testing.T) {
 	r := rand.New(rand.NewPCG(102, 2))
-	for i := range 200_000 {
+	for i := range *differentialRounds {
 		entries := make([]string, r.IntN(3)+1)
 		for j := range entries {
 			entries[j] = randomPath(r, 5)
@@ -270,7 +279,12 @@ func TestPathPrefixDifferential(t *testing.T) {
 
 var hostPieces = []string{"a", "b", "example", "com", "org", ".", ".", "-", "0", "1", "127", "255", "256", "0x", "7f", "f",
 	"xn--", "_", "*.", "[", "]", ":", ":", "::", "ffff", "@", "%", "%2e", "%41", "%zz", "/", "?", "#", "\\", " ",
-	"80", "443", "8443", "0443", "65536", "A", "E", "v1", "\u00e9", "|", "{", "!", "$", "'", "~"}
+	"80", "443", "8443", "0443", "65536", "A", "E", "v1", "\u00e9", "|", "{", "!", "$", "'", "~",
+	// Whole forms that are rare as random joins: IPv4 and IPv6 literals,
+	// IPv4-mapped and IPv4-compatible addresses, a zone, IPvFuture, escapes
+	// of a dot, of "%" and of non-ASCII bytes, a sign, and a localhost name.
+	"1.2.3.4", "[::1]", "[::ffff:1.2.3.4]", "::1.2.3.4", "fe80::1", "%25", "%25eth0", "v1.x", "%2E", "%c3%a9", "+",
+	"localhost", "0x7f", "127.0.0.1", "[", "]:"}
 
 func randomHostish(r *rand.Rand, n int) string {
 	var b strings.Builder
@@ -280,14 +294,22 @@ func randomHostish(r *rand.Rand, n int) string {
 	return b.String()
 }
 
-var schemes = []string{"http://", "https://", "HTTP://", "hTTps://", "ftp://", "http:/", "http:", "//", ""}
+var schemes = []string{"http://", "https://", "HTTP://", "hTTps://", "ftp://", "http:/", "http:", "//", "", "http:///",
+	"file://", "http+s://", "https:\\\\", "http://@", "http://u:p@"}
+
+var urlTails = []string{"", "/", "/x", "/?q", "/#f", ":443/", ":80", ":", ":0", ":65535", ":+80", ":80:80", "?", "#",
+	"/a/../b", "/%2e%2e/", "#x#y", "?%", "/[x]", "@b/", ".", "./", ".:80/", "/[", "?]", "#["}
 
 func TestAllowedHostsDifferential(t *testing.T) {
 	r := rand.New(rand.NewPCG(102, 3))
-	for i := range 200_000 {
+	for i := range *differentialRounds {
 		entries := make([]string, r.IntN(3)+1)
 		for j := range entries {
 			entries[j] = randomHostish(r, 4)
+			if r.IntN(4) == 0 {
+				// A bracketed entry, which only an IPv6 address may be.
+				entries[j] = "[" + randomHostish(r, 2) + "]" + []string{"", ":80", ":", ":0443"}[r.IntN(4)]
+			}
 		}
 		host := randomHostish(r, 5)
 		if r.IntN(3) == 0 {
@@ -297,7 +319,7 @@ func TestAllowedHostsDifferential(t *testing.T) {
 				host = randomHostish(r, 2) + "." + host
 			}
 		}
-		u := schemes[r.IntN(len(schemes))] + host + []string{"", "/", "/x", "/?q", "/#f", ":443/", ":80"}[r.IntN(7)]
+		u := schemes[r.IntN(len(schemes))] + host + urlTails[r.IntN(len(urlTails))]
 		if msg := compareHosts(entries, u, "http://"+host, "https://"+host+"/"); msg != "" {
 			t.Fatalf("input %d: %s", i, msg)
 		}
@@ -405,6 +427,75 @@ func TestDifferentialRegressions(t *testing.T) {
 	for _, v := range []string{`"."`, `"//"`} {
 		if err := check(t, p, v); err == nil {
 			t.Errorf("%s allowed", v)
+		}
+	}
+}
+
+// TestDifferentialEdges compares the schema with the oracles where random
+// joins rarely reach: every length and count limit from one below to one
+// above, names of 253 and 254 bytes with and without the root's dot, and
+// host forms Go's URL parser reads in its own way (brackets around a name or
+// an IPv4 address, IPvFuture, zones, escaped dots, ports after a bracket).
+// None of them disagrees; the test keeps it that way.
+func TestDifferentialEdges(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	n253 := label + "." + label + "." + label + "." + strings.Repeat("b", 61)
+	n254 := n253 + "c"
+	if len(n253) != 253 {
+		t.Fatalf("n253 is %d bytes", len(n253))
+	}
+	for _, e := range [][]string{{n253}, {n254}, {"*." + n253}, {"*." + n254}, {n253 + ":80"}, {n253 + "."}} {
+		if msg := compareHosts(e, "http://"+n253, "http://"+n253+".", "http://"+n254, "http://x."+n253,
+			"http://"+n253+"./", "http://"+n253+":80/"); msg != "" {
+			t.Error(msg)
+		}
+	}
+	base := "http://a.com/"
+	for _, n := range []int{MaxURLBytes - 1, MaxURLBytes, MaxURLBytes + 1} {
+		if msg := compareHosts([]string{"a.com"}, base+strings.Repeat("x", n-len(base))); msg != "" {
+			t.Error(msg)
+		}
+	}
+	for _, n := range []int{MaxPathBytes - 1, MaxPathBytes, MaxPathBytes + 1} {
+		p := "/" + strings.Repeat("x", n-1)
+		if msg := comparePaths([]string{p}, p, "/"+strings.Repeat("x", n-2)+"/"); msg != "" {
+			t.Error(msg)
+		}
+		if msg := comparePaths([]string{p[:n-1] + "/"}, p[:n-1]+"/y", p); msg != "" {
+			t.Error(msg)
+		}
+		if msg := comparePaths([]string{"/"}, p, p+"/y"); msg != "" {
+			t.Error(msg)
+		}
+	}
+	for _, k := range []int{MaxPrefixes, MaxPrefixes + 1} {
+		if msg := comparePaths(slices.Repeat([]string{"/a"}, k), "/a"); msg != "" {
+			t.Error(msg)
+		}
+	}
+	for _, k := range []int{MaxHosts, MaxHosts + 1} {
+		if msg := compareHosts(slices.Repeat([]string{"a.com"}, k), "http://a.com"); msg != "" {
+			t.Error(msg)
+		}
+	}
+	for _, c := range []struct {
+		entries []string
+		urls    []string
+	}{
+		{[]string{"v1.x"}, []string{"http://[v1.x]/", "http://v1.x/"}},
+		{[]string{"a.com"}, []string{"http://[a.com]/", "http://[a.com]:80/", "http://a.com]/", "http://[]a.com/",
+			"http://a.com%2e/", "http://a%2ecom/", "http://a.com:80]/", "http://a.com:/", "http://a.com?x", "http://a.com#",
+			"http://a.com:80#", "http://a.com/a;b", "http://a.com/%2F", "https://a.com/'", "http://a.com/a[b",
+			"http://a.com:443:443", "http://a.com:44a", "http://a.com:+80", "http://a.com\\@b.com/"}},
+		{[]string{"1.2.3.4"}, []string{"http://[1.2.3.4]/", "http://[1.2.3.4]:80/", "http://[::ffff:1.2.3.4]/",
+			"http://[::1.2.3.4]/", "http://01.2.3.4/", "http://1.2.3.4.5/", "http://0x1.2.3.4/"}},
+		{[]string{"::ffff:1.2.3.4"}, []string{"http://[::ffff:1.2.3.4]/", "http://1.2.3.4/", "http://[::FFFF:0102:0304]/"}},
+		{[]string{"::1", "[fe80::1]:8080"}, []string{"http://[::1%25x]/", "http://[::1]:/", "http://[fe80::1%25eth0]:8080/",
+			"http://[fe80::1]:8080/", "http://[fe80:0::1]:8080", "http://[fe80::1]/"}},
+		{[]string{"1:2:3:4:5:6:7::"}, []string{"http://[1:2:3:4:5:6:7:0]/", "http://[1:2:3:4:5:6:7::]/", "http://[1:2:3:4:5:6:7:8::]/"}},
+	} {
+		if msg := compareHosts(c.entries, c.urls...); msg != "" {
+			t.Error(msg)
 		}
 	}
 }
