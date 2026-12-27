@@ -100,7 +100,19 @@ type Config struct {
 	// answered 307 with Location set to the same path on Leader, the
 	// leader's base URL, and code "follower", for the client to send it
 	// there. /readyz and /healthz say role "follower" and name the leader.
+	//
+	// Reads on a follower are token-aware: a read whose consistency token,
+	// or a watch whose after token, is newer than the revision the follower
+	// has applied waits up to FollowerWait for the replication stream to
+	// reach it, and is then answered by the follower or, if the stream did
+	// not get there in time, answered 307 to the same path on Leader with
+	// code "follower_behind". A fully_consistent read is redirected at once,
+	// since only the leader knows its newest revision.
 	Leader string
+	// FollowerWait is how long a follower holds a read for a newer
+	// revision before redirecting it. 0 means DefaultFollowerWait and a
+	// negative value redirects at once. It is not used on a leader.
+	FollowerWait time.Duration
 }
 
 // Server is the HTTP API.
@@ -120,6 +132,9 @@ type Server struct {
 	timeout time.Duration
 	leader  string
 	mux     *http.ServeMux
+	// followWait is how long a follower holds a read for a newer revision;
+	// 0 or less redirects it at once.
+	followWait time.Duration
 
 	snapMu   sync.Mutex
 	snapRev  store.Revision
@@ -164,6 +179,12 @@ func New(cfg Config) (*Server, error) {
 	if s.timeout <= 0 {
 		s.timeout = DefaultTimeout
 	}
+	switch s.followWait = cfg.FollowerWait; {
+	case s.followWait == 0:
+		s.followWait = DefaultFollowerWait
+	case s.followWait < 0:
+		s.followWait = 0
+	}
 	eng, err := engine.New(engine.Options{Store: cfg.Store, Tokens: cfg.Tokens, CacheSize: cfg.CacheSize,
 		Snapshot: s.quantizedHead, Metrics: s.m, StageTiming: cfg.StageTiming})
 	if err != nil {
@@ -179,14 +200,14 @@ func New(cfg Config) (*Server, error) {
 	s.route("GET /v1/schema", s.getSchema, true)
 	s.route("PUT /v1/schema", s.leaderOnly(s.putSchema), true)
 	s.route("POST /v1/relationships/write", s.leaderOnly(s.write), true)
-	s.route("POST /v1/relationships/read", s.read, true)
+	s.route("POST /v1/relationships/read", s.followerRead(s.read), true)
 	s.route("POST /v1/relationships/delete", s.leaderOnly(s.deleteByFilter), true)
-	s.route("POST /v1/check", s.check, true)
-	s.route("POST /v1/check/bulk", s.checkBulk, true)
-	s.route("POST /v1/lookup/resources", s.lookup, true)
-	s.route("POST /v1/expand", s.expand, true)
-	s.route("POST /v1/lookup/subjects", s.lookupSubjects, true)
-	s.route("POST /v1/watch", s.watch, true)
+	s.route("POST /v1/check", s.followerRead(s.check), true)
+	s.route("POST /v1/check/bulk", s.followerRead(s.checkBulk), true)
+	s.route("POST /v1/lookup/resources", s.followerRead(s.lookup), true)
+	s.route("POST /v1/expand", s.followerRead(s.expand), true)
+	s.route("POST /v1/lookup/subjects", s.followerRead(s.lookupSubjects), true)
+	s.route("POST /v1/watch", s.followerRead(s.watch), true)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {
 		return &apiError{http.StatusNotFound, "not_found", "no such endpoint"}
 	}, false)

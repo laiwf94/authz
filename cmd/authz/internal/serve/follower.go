@@ -88,6 +88,19 @@ func replicationProblems(follow string, keys []string, storageKind, dataDir stri
 	return out
 }
 
+// MaxFollowWait is the longest follow_wait: a read held longer would
+// outlast most clients' own deadlines.
+const MaxFollowWait = time.Minute
+
+// followerWait is api.Config.FollowerWait for a follow_wait of d, where
+// 0 means redirect at once.
+func followerWait(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
+}
+
 // checkLeaderURL accepts an http or https base URL with a host and no
 // query or fragment.
 func checkLeaderURL(v string) error {

@@ -1328,6 +1328,39 @@ follower within the window (no checkpoint), behind it (a checkpoint into
 a new copy) and after it (the restored copy); and
 `serve.TestFollowerOnDisk` does the same over HTTP.
 
+**Token-aware reads on followers.** A client that writes to the leader and
+reads from a follower passes the write's token, and the follower may not
+have applied it yet. Refusing such a read, as a leader refuses a token
+from the future, would make every read-your-writes client handle an error
+that is only lag. Answering it at the follower's revision would break the
+token's promise. So the API wraps each read on a follower
+(`api.Server.followerRead`): a read whose `at_least_as_fresh` or
+`at_exact_snapshot` token, or a watch whose `after` token, names a
+revision past the follower's head waits on the store's head
+(`store.WaitForRevision`, woken by every `Sync`) for up to `follow_wait`
+(500ms by default), and is then answered by the follower as any read at
+an applied revision. If the stream does not get there in time, the read
+gets `307` to the same path and query on the leader with code
+`follower_behind`, the follower's revision in the message, and the client
+sends the same body there. A `fully_consistent` read is redirected at
+once: only the leader knows its newest revision. The wrapper reads only
+`consistency` and `after` from the body and leaves the rest to the
+handler, so a body or token the follower cannot use is refused exactly as
+on a leader. A token signed with another key is refused, not redirected.
+A client that gives up during the wait ends it. The wrapper runs after
+the key check, so an unauthenticated read neither waits nor learns the
+leader. `grantd_follower_token_reads_total{outcome}` counts reads that
+caught up and reads that were redirected, and
+`grantd_follower_read_wait_seconds` times the waits. In-process callers of
+the engine are not wrapped, since they share the follower's store and
+have no leader to be sent to. `api.TestFollowerTokenReadWaitsForStream`
+holds each kind of read until a pump brings the token's revision;
+`TestFollowerTokenReadRedirects` lets the wait run out and follows the
+redirect to the leader's answer; `TestFollowerReadsWithoutWait` covers
+the reads answered or refused at once; and `serve.TestFollower` reads
+each new write's token on a streaming follower and sees a read past the
+head redirected once the leader is gone.
+
 ### Gateway followers
 
 A forward-auth replica answers `/auth` beside the proxy from the leader's

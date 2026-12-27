@@ -22,6 +22,10 @@ grantd_check_dispatches_total 17
 # HELP grantd_follower_redirects_total Writes a follower redirected to its leader.
 # TYPE grantd_follower_redirects_total counter
 grantd_follower_redirects_total 4
+# HELP grantd_follower_token_reads_total Token-aware reads on a follower: caught_up waited for the stream, redirected went to the leader.
+# TYPE grantd_follower_token_reads_total counter
+grantd_follower_token_reads_total{outcome="caught_up"} 6
+grantd_follower_token_reads_total{outcome="redirected"} 1
 # HELP grantd_http_requests_total HTTP requests.
 # TYPE grantd_http_requests_total counter
 grantd_http_requests_total{route="/metrics",code="200"} 30
@@ -255,6 +259,22 @@ grantd_check_duration_seconds_bucket{le="2.5"} 3
 grantd_check_duration_seconds_bucket{le="+Inf"} 4
 grantd_check_duration_seconds_sum 3.00216
 grantd_check_duration_seconds_count 4
+# HELP grantd_follower_read_wait_seconds How long a follower held a read for a newer revision.
+# TYPE grantd_follower_read_wait_seconds histogram
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.001"} 0
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.005"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.01"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.025"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.05"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.1"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.25"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="0.5"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="1"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="2.5"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="5"} 1
+grantd_follower_read_wait_seconds_bucket{outcome="caught_up",le="+Inf"} 1
+grantd_follower_read_wait_seconds_sum{outcome="caught_up"} 0.003
+grantd_follower_read_wait_seconds_count{outcome="caught_up"} 1
 # HELP grantd_http_request_duration_seconds HTTP request latency.
 # TYPE grantd_http_request_duration_seconds histogram
 grantd_http_request_duration_seconds_bucket{route="/metrics",le="0.00005"} 0

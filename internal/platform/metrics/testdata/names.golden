@@ -30,7 +30,9 @@ grantd_check_cache_hits_total counter
 grantd_check_caveats_total counter
 grantd_check_dispatches_total counter
 grantd_check_duration_seconds histogram
+grantd_follower_read_wait_seconds histogram outcome
 grantd_follower_redirects_total counter
+grantd_follower_token_reads_total counter outcome
 grantd_head_revision gauge
 grantd_http_request_duration_seconds histogram route
 grantd_http_requests_total counter code route

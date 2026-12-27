@@ -188,7 +188,11 @@ those keys in `GRANTD_REPLICATION_KEYS` and the leader's
 from a checkpoint if it is behind the leader's retention window, and then
 streams every write. It answers checks, lookups, reads and watch from the
 copy at any revision it has applied, and accepts the leader's consistency
-tokens. Every write is answered `307` with `Location` set to the same path
+tokens. A read whose token is newer than the follower's revision waits up
+to `GRANTD_FOLLOW_WAIT` (default 500ms, `0s` to skip the wait) for the
+stream to bring it. If the stream does not, the read is answered `307`
+with code `follower_behind` and `Location` set to the same path on the
+leader. A `fully_consistent` read goes to the leader at once. Every write is answered `307` with `Location` set to the same path
 on the leader. `/readyz` reports `"role": "follower"`, the leader and the
 revision the follower has applied. The follower starts listening once it
 has caught up with the leader's head. It stops if the leader refuses its
@@ -196,7 +200,7 @@ key. With `GRANTD_STORAGE=disk` and a `GRANTD_DATA_DIR` of its own, the
 follower keeps its copy there instead of in memory, so a restart streams
 on from where the copy stopped and downloads a checkpoint only if the
 leader has moved past its retention window in the meantime. In the
-configuration file these are `follow` and `replication_keys` in `serve`.
+configuration file these are `follow`, `follow_wait` and `replication_keys` in `serve`.
 
 ```console
 $ GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz GRANTD_TOKEN_KEY=$TK \
@@ -857,7 +861,8 @@ Errors look like `{"error":{"code":"invalid_argument","message":"...","request_i
 with stable codes: `invalid_argument` 400, `unauthenticated` 401, `already_exists` 409,
 `snapshot_expired` 410, `failed_precondition` 412, `idempotency_key_reused` 422, `resource_exhausted` 422 (429 with
 `Retry-After` when an API key's rate limit or the write queue, `GRANTD_MAX_PENDING_WRITES`,
-is full), `no_schema` 424, `unavailable` 503, `deadline_exceeded` 504.
+is full), `no_schema` 424, `unavailable` 503, `deadline_exceeded` 504. A follower answers
+writes `307` with code `follower`, and reads it cannot serve `307` with code `follower_behind`.
 
 ## Correctness
 

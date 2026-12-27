@@ -52,6 +52,13 @@
 //	GRANTD_DRAIN_DELAY after SIGTERM, how long /readyz answers 503 while requests are
 //	                   still accepted (default 0s)
 //	GRANTD_DRAIN_TIMEOUT how long in-flight requests may finish after that (default 20s)
+//	GRANTD_FOLLOW      the leader's base URL: this server is its read-only follower
+//	GRANTD_REPLICATION_KEYS  bearer keys followers present at /v1/replication;
+//	                   on a follower the first is the one it presents
+//	GRANTD_FOLLOW_WAIT on a follower, how long a read whose consistency token is
+//	                   newer than the follower's revision waits for the stream
+//	                   before it is redirected to the leader (default 500ms, at
+//	                   most 1m; 0s redirects at once)
 //
 // GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can instead
 // be read from the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE
@@ -167,6 +174,13 @@ Without a file, configuration comes from the environment, as grantd's did:
   GRANTD_DRAIN_DELAY    after SIGTERM, how long /readyz answers 503 while requests
                         are still accepted (default 0s)
   GRANTD_DRAIN_TIMEOUT  how long in-flight requests may then finish (default 20s)
+  GRANTD_FOLLOW      the leader's base URL: this server is its read-only follower
+  GRANTD_REPLICATION_KEYS  bearer keys followers present at /v1/replication;
+                     on a follower the first is the one it presents
+  GRANTD_FOLLOW_WAIT on a follower, how long a read whose consistency token is
+                     newer than the follower's revision waits for the stream
+                     before it is redirected to the leader (default 500ms, at
+                     most 1m; 0s redirects at once)
 
 GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can be read from
 the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE or
@@ -266,12 +280,13 @@ type config struct {
 	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
 	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
 	follow      string             // GRANTD_FOLLOW: the leader's base URL; set on a follower
+	followWait  time.Duration      // GRANTD_FOLLOW_WAIT; 0 redirects a read for a newer revision at once
 	replKeys    []string           // GRANTD_REPLICATION_KEYS
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: ":8080", storage: StorageLog, cacheSize: 100_000, retention: store.DefaultRetention, tokenPolicy: DefaultTokenPolicy,
-		maxPending: api.DefaultMaxPendingWrites}
+		maxPending: api.DefaultMaxPendingWrites, followWait: api.DefaultFollowerWait}
 	// Each secret may be read from the file its _FILE variable names.
 	getenv, err := pcfg.SecretFileEnv(getenv, "GRANTD_API_KEYS", "GRANTD_TOKEN_KEY", "GRANTD_REPLICATION_KEYS")
 	if err != nil {
@@ -388,6 +403,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return c, err
 	}
 	c.follow = strings.TrimSpace(getenv("GRANTD_FOLLOW"))
+	if v := getenv("GRANTD_FOLLOW_WAIT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 || d > MaxFollowWait {
+			return c, fmt.Errorf("GRANTD_FOLLOW_WAIT must be a duration from 0s to %v", MaxFollowWait)
+		}
+		c.followWait = d
+	}
 	c.replKeys = splitList(getenv("GRANTD_REPLICATION_KEYS"))
 	for _, p := range replicationProblems(c.follow, c.replKeys, c.storage, c.dataDir, c.tokenKey != nil, c.keysFile, false) {
 		return c, fmt.Errorf("%s: %s", envNames[p.field], p.msg)
@@ -678,7 +700,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
 		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit,
-		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow)})
+		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow), FollowerWait: followerWait(cfg.followWait)})
 	if err != nil {
 		return err
 	}

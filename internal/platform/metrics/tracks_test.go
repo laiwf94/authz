@@ -26,6 +26,10 @@ func registerTracks(r *Registry) {
 	r.Counter("grantd_rate_limited_total", "", "Requests refused by the per-key rate limit.").Add(1)
 	r.Counter("grantd_write_rejected_total", "", "Writes refused because the write queue was full.").Add(2)
 	r.Counter("grantd_follower_redirects_total", "", "Writes a follower redirected to its leader.").Add(4)
+	r.Counter("grantd_follower_token_reads_total", `outcome="caught_up"`, "Token-aware reads on a follower: caught_up waited for the stream, redirected went to the leader.").Add(6)
+	r.Counter("grantd_follower_token_reads_total", `outcome="redirected"`, "Token-aware reads on a follower: caught_up waited for the stream, redirected went to the leader.").Add(1)
+	r.HistogramBuckets("grantd_follower_read_wait_seconds", `outcome="caught_up"`, "How long a follower held a read for a newer revision.",
+		[]float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}).Observe(3 * ms)
 	h := r.Histogram("grantd_check_duration_seconds", "", "Time to evaluate one check.")
 	for _, d := range []time.Duration{40 * time.Microsecond, 120 * time.Microsecond, 2 * ms, 3 * time.Second} {
 		h.Observe(d)

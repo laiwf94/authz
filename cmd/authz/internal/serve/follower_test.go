@@ -3,18 +3,24 @@ package serve
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authz/api"
+	"github.com/laiwf94/authz/internal/authz/store"
+	"github.com/laiwf94/authz/internal/authz/token"
 	pcfg "github.com/laiwf94/authz/internal/platform/config"
 )
 
@@ -96,6 +102,38 @@ func waitRevision(t *testing.T, addr, rev string) map[string]any {
 	}
 }
 
+// metric is the value of one series on addr's /metrics, or "" if it is
+// not there.
+func metric(t *testing.T, addr, series string) string {
+	t.Helper()
+	req, _ := http.NewRequest("GET", "http://"+addr+"/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+storageKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, series+" "); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// newerToken is a consistency token for rev signed with the test's token
+// key, as the leader would issue once it reached rev.
+func newerToken(t *testing.T, rev store.Revision) string {
+	t.Helper()
+	k, _ := hex.DecodeString(key)
+	tok, err := token.NewIssuer(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok.Encode(rev)
+}
+
 func written(t *testing.T, addr, body string) string {
 	t.Helper()
 	code, out := call(t, addr, "POST", "/v1/relationships/write", body)
@@ -172,8 +210,20 @@ definition doc {
 	if !check(follower, "doc:d3 view user:u3", fmt.Sprintf(`,"consistency":{"mode":"at_least_as_fresh","token":%q}`, unban)) {
 		t.Error("the unban did not reach the follower")
 	}
-	if !check(follower, "doc:n39 view user:x", `,"consistency":{"mode":"fully_consistent"}`) {
+	if !check(follower, "doc:n39 view user:x", fmt.Sprintf(`,"consistency":{"mode":"at_least_as_fresh","token":%q}`, unban)) {
 		t.Error("a streamed write is missing on the follower")
+	}
+	// A read with the token of a write the follower may not have yet waits
+	// for the stream to bring it, and is answered by the follower.
+	for i := range 20 {
+		tok := written(t, leader, fmt.Sprintf(`{"updates":[{"op":"touch","relationship":"doc:w%d#viewer@user:y"}]}`, i))
+		if !check(follower, fmt.Sprintf("doc:w%d view user:y", i), fmt.Sprintf(`,"consistency":{"mode":"at_least_as_fresh","token":%q}`, tok)) {
+			t.Fatalf("doc:w%d: the follower answered before it had the write", i)
+		}
+	}
+	waitRevision(t, follower, "363")
+	if got := metric(t, follower, `grantd_follower_token_reads_total{outcome="redirected"}`); got != "" && got != "0" {
+		t.Errorf("token reads redirected to a leader that is streaming: %s", got)
 	}
 	if code, out := call(t, follower, "GET", "/v1/schema", ""); code != 200 || !strings.Contains(fmt.Sprint(out["schema"]), "banned") {
 		t.Fatalf("schema on the follower: %d %v", code, out)
@@ -201,10 +251,26 @@ definition doc {
 			t.Errorf("%s %s on the follower: %d %q %s", w.method, w.path, resp.StatusCode, resp.Header.Get("Location"), b)
 		}
 	}
-	// Without a key the follower says nothing about its leader.
-	req, _ := http.NewRequest("POST", "http://"+follower+"/v1/relationships/write", strings.NewReader(`{}`))
+	// A fully_consistent read needs the leader's newest revision, so it is
+	// redirected there too, with the same path and body.
+	req, _ := http.NewRequest("POST", "http://"+follower+"/v1/check?explain=0",
+		strings.NewReader(`{"resource":"doc:d3","permission":"view","subject":"user:u3","consistency":{"mode":"fully_consistent"}}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+storageKey)
 	resp, err := noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect || resp.Header.Get("Location") != "http://"+leader+"/v1/check?explain=0" ||
+		!strings.Contains(string(b), `"code":"follower_behind"`) {
+		t.Errorf("fully_consistent check on the follower: %d %q %s", resp.StatusCode, resp.Header.Get("Location"), b)
+	}
+	// Without a key the follower says nothing about its leader.
+	req, _ = http.NewRequest("POST", "http://"+follower+"/v1/relationships/write", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = noFollow.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +278,7 @@ definition doc {
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Location") != "" {
 		t.Errorf("unauthenticated write on the follower: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	if _, h := call(t, follower, "GET", "/readyz", ""); h["revision"] != "343" {
+	if _, h := call(t, follower, "GET", "/readyz", ""); h["revision"] != "363" {
 		t.Fatalf("a redirected write moved the follower to %v", h["revision"])
 	}
 	// The follower serves no replication stream of its own.
@@ -232,6 +298,27 @@ definition doc {
 			t.Fatalf("the follower did not notice its leader stop:\n%s", flogs.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	// With the leader gone, a read with a token past the follower's
+	// revision waits out GRANTD_FOLLOW_WAIT (500ms by default) and is then
+	// sent to the leader.
+	future := newerToken(t, 364)
+	start = time.Now()
+	req, _ = http.NewRequest("POST", "http://"+follower+"/v1/check",
+		strings.NewReader(fmt.Sprintf(`{"resource":"doc:d3","permission":"view","subject":"user:u3","consistency":{"mode":"at_least_as_fresh","token":%q}}`, future)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+storageKey)
+	if resp, err = noFollow.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if d := time.Since(start); d < 500*time.Millisecond || d > 5*time.Second {
+		t.Errorf("redirected after %v, want about the 500ms wait", d)
+	}
+	if resp.StatusCode != http.StatusTemporaryRedirect || resp.Header.Get("Location") != "http://"+leader+"/v1/check" ||
+		!strings.Contains(string(b), `"code":"follower_behind"`) || !strings.Contains(string(b), "applied revision 363") {
+		t.Errorf("read past the follower: %d %q %s", resp.StatusCode, resp.Header.Get("Location"), b)
 	}
 	logs := stopFollower()
 	for _, want := range []string{`"msg":"restored a checkpoint from the leader"`, `"msg":"caught up with the leader"`,
@@ -445,5 +532,120 @@ func TestFollowerOnDisk(t *testing.T) {
 		"GRANTD_DATA_DIR": dir, "GRANTD_STORAGE": "disk"}), io.Discard, nil)
 	if err == nil || !strings.Contains(err.Error(), "holds a follower's copy") {
 		t.Fatalf("a leader on a follower's copy: %v", err)
+	}
+}
+
+// GRANTD_FOLLOW_WAIT and follow_wait set how long a follower holds a read
+// for a newer revision: 500ms by default, 0s to redirect at once, at most
+// 1m.
+func TestFollowWaitConfig(t *testing.T) {
+	base := func(kv ...string) map[string]string {
+		e := map[string]string{"GRANTD_API_KEYS": storageKey, "GRANTD_TOKEN_KEY": key,
+			"GRANTD_FOLLOW": "http://leader:8080", "GRANTD_REPLICATION_KEYS": replKey}
+		for i := 0; i < len(kv); i += 2 {
+			e[kv[i]] = kv[i+1]
+		}
+		return e
+	}
+	for _, c := range []struct {
+		env  map[string]string
+		want time.Duration
+	}{
+		{base(), api.DefaultFollowerWait},
+		{base("GRANTD_FOLLOW_WAIT", "2s"), 2 * time.Second},
+		{base("GRANTD_FOLLOW_WAIT", "0s"), 0},
+		{base("GRANTD_FOLLOW_WAIT", "1m"), time.Minute},
+	} {
+		cfg, err := loadConfig(env(c.env))
+		if err != nil || cfg.followWait != c.want {
+			t.Errorf("%v: %v %v, want %v", c.env["GRANTD_FOLLOW_WAIT"], cfg.followWait, err, c.want)
+		}
+	}
+	for _, v := range []string{"-1s", "61s", "soon", "5"} {
+		e := base("GRANTD_FOLLOW_WAIT", v)
+		const want = "GRANTD_FOLLOW_WAIT must be a duration from 0s to 1m0s"
+		if _, err := loadConfig(env(e)); err == nil || err.Error() != want {
+			t.Errorf("%q: err = %v", v, err)
+		}
+		if errs := Check(env(e)); len(errs) != 1 || errs[0].Error() != want {
+			t.Errorf("Check %q: %v", v, errs)
+		}
+	}
+	// The API's wait: 0s is a redirect at once, which the API spells as
+	// a negative wait.
+	if followerWait(0) >= 0 || followerWait(time.Second) != time.Second {
+		t.Errorf("followerWait: %v %v", followerWait(0), followerWait(time.Second))
+	}
+
+	sc := pcfg.MustSchema(Section())
+	const follow = `"follow": "http://leader:8080"`
+	for doc, want := range map[string]string{
+		`{` + follow + `}`:                             "",
+		`{` + follow + `, "follow_wait": "0s"}`:        "",
+		`{` + follow + `, "follow_wait": "1m"}`:        "",
+		`{` + follow + `, "follow_wait": "-1s"}`:       "$.serve.follow_wait:",
+		`{` + follow + `, "follow_wait": "90s"}`:       "$.serve.follow_wait: must be from 0s to 1m0s",
+		`{` + follow + `, "follow_wait": "sometimes"}`: "$.serve.follow_wait:",
+	} {
+		r := sc.Check([]byte(`{"version": 1, "serve": `+doc+`}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "AUTHZ_SERVE_REPLICATION_KEYS=" + replKey, "AUTHZ_SERVE_TOKEN_KEY=" + key})
+		if got := fmt.Sprint(r.Problems.Err()); (want == "" && got != "<nil>") || (want != "" && !strings.HasPrefix(got, want)) {
+			t.Errorf("%s: %s, want %q", doc, got, want)
+		}
+	}
+	// The section starts the server as the variable with the same value does.
+	for doc, v := range map[string]string{`{` + follow + `}`: "", `{` + follow + `, "follow_wait": "3s"}`: "3s", `{` + follow + `, "follow_wait": "0s"}`: "0s"} {
+		r := sc.Check([]byte(`{"version": 1, "serve": `+doc+`}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "AUTHZ_SERVE_REPLICATION_KEYS=" + replKey, "AUTHZ_SERVE_TOKEN_KEY=" + key})
+		got, err := settingsConfig(pcfg.Get[Settings](r.Config, SectionName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := loadConfig(env(map[string]string{"GRANTD_API_KEYS": sectionKey, "GRANTD_TOKEN_KEY": key, "GRANTD_FOLLOW": "http://leader:8080",
+			"GRANTD_REPLICATION_KEYS": replKey, "GRANTD_FOLLOW_WAIT": v}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.followWait != want.followWait {
+			t.Errorf("%s: file %v, vars %v", doc, got.followWait, want.followWait)
+		}
+	}
+
+	a := config{followWait: time.Second}
+	b := a
+	b.followWait = 0
+	if got := restartOnly(a, b); !reflect.DeepEqual(got, []string{"follow_wait"}) {
+		t.Fatalf("restartOnly: %q", got)
+	}
+}
+
+// TestFollowWaitZero: with GRANTD_FOLLOW_WAIT=0s a follower redirects a
+// read for a revision it has not applied at once.
+func TestFollowWaitZero(t *testing.T) {
+	leader, stopLeader := serveDisk(t, t.TempDir(), map[string]string{"GRANTD_REPLICATION_KEYS": replKey})
+	defer stopLeader()
+	sb, _ := json.Marshal(map[string]string{"schema": "definition user {}\ndefinition doc { relation viewer: user\n permission view = viewer }"})
+	if code, out := call(t, leader, "PUT", "/v1/schema", string(sb)); code != 200 {
+		t.Fatalf("schema: %d %v", code, out)
+	}
+	follower, _, stopFollower := serveFollower(t, leader, map[string]string{"GRANTD_FOLLOW_WAIT": "0s"})
+	defer stopFollower()
+	_, h := call(t, follower, "GET", "/readyz", "")
+	head, _ := strconv.ParseUint(fmt.Sprint(h["revision"]), 10, 64)
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest("POST", "http://"+follower+"/v1/watch", strings.NewReader(fmt.Sprintf(`{"after":%q}`, newerToken(t, store.Revision(head+50)))))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+storageKey)
+	start := time.Now()
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect || resp.Header.Get("Location") != "http://"+leader+"/v1/watch" ||
+		!strings.Contains(string(b), `"code":"follower_behind"`) {
+		t.Errorf("watch past the follower: %d %q %s", resp.StatusCode, resp.Header.Get("Location"), b)
+	}
+	if d := time.Since(start); d > 400*time.Millisecond {
+		t.Errorf("redirected after %v with a wait of 0s", d)
 	}
 }
