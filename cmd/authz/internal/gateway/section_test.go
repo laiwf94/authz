@@ -302,3 +302,49 @@ func TestSectionWarnings(t *testing.T) {
 		t.Fatalf("problems: %v", r.Problems)
 	}
 }
+
+// TestSectionProviderDurations reads the durations nested in wicket's
+// members, which the section's schema once took for whole numbers (#301).
+func TestSectionProviderDurations(t *testing.T) {
+	getenv := env(map[string]string{"CORP_SECRET": "s"})
+	members := `"public_url": "https://auth.example.com",
+    "providers": [{"id": "corp", "type": "oidc", "issuer": "https://idp.example.com",
+      "client_id": "c", "client_secret_env": "CORP_SECRET",
+      "revalidate": {"interval": "5m", "on_failure": "grace", "grace": "1h"},
+      "introspection": {"cache_ttl": "30s"}}],
+    "apps": [{"id": "app", "hosts": ["app.example.com"], "providers": ["corp"], "allow": {"any_user": true}}]`
+	doc := `{"version": 1, "gateway": {"cookie_keys": {"env": "CK"}, ` + members + `}}`
+	r := gatewaySchema(t, check.Options{Getenv: getenv}).Check([]byte(doc), []string{"CK=" + cookieKey})
+	if len(r.Problems) != 0 {
+		t.Fatalf("problems: %v", r.Problems)
+	}
+	s := pcfg.Get[Settings](r.Config, SectionName)
+	rv := s.Providers[0].Revalidate
+	if time.Duration(rv.Interval) != 5*time.Minute || time.Duration(rv.Grace) != time.Hour ||
+		time.Duration(s.Providers[0].Introspection.CacheTTL) != 30*time.Second {
+		t.Fatalf("provider durations %+v %+v", rv, s.Providers[0].Introspection)
+	}
+	fromSection, err := config.Parse(s.File(), getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromFile, err := config.Parse([]byte("{"+members+"}"), getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fromSection, fromFile) {
+		t.Fatalf("section:\n%+v\nfile:\n%+v", fromSection.Providers, fromFile.Providers)
+	}
+
+	// A duration that is not one is still refused, at its place.
+	bad := strings.Replace(doc, `"interval": "5m"`, `"interval": 300`, 1)
+	r = gatewaySchema(t, check.Options{Getenv: getenv}).Check([]byte(bad), []string{"CK=" + cookieKey})
+	if len(r.Problems) == 0 || !strings.Contains(r.Problems[0].Message, "duration string") {
+		t.Fatalf("problems %v", r.Problems)
+	}
+	for _, p := range r.Problems {
+		if p.Path != "$.gateway.providers[0].revalidate.interval" {
+			t.Fatalf("problem %v elsewhere", p)
+		}
+	}
+}

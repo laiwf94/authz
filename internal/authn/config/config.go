@@ -5,7 +5,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +21,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/policy"
 	"github.com/laiwf94/authz/internal/authn/redirect"
 	"github.com/laiwf94/authz/internal/authn/saml"
+	pcfg "github.com/laiwf94/authz/internal/platform/config"
 	"github.com/laiwf94/authz/internal/platform/jose"
 )
 
@@ -53,29 +53,12 @@ const (
 
 var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
-// Duration is a time.Duration written as a Go duration string ("8h").
-type Duration time.Duration
-
-// UnmarshalJSON parses "90s", "8h" and so on.
-func (d *Duration) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return errors.New(`durations are strings like "90s" or "8h"`)
-	}
-	v, err := time.ParseDuration(s)
-	if err != nil || v < 0 {
-		return fmt.Errorf("invalid duration %q", s)
-	}
-	*d = Duration(v)
-	return nil
-}
-
-// MarshalJSON writes the duration as UnmarshalJSON reads it ("5m0s"), so a
-// document that embeds a provider (the gateway section of the one
-// configuration file) round-trips.
-func (d Duration) MarshalJSON() ([]byte, error) {
-	return json.Marshal(time.Duration(d).String())
-}
+// Duration is a time.Duration written as a Go duration string ("8h"). It
+// is the platform configuration's duration, so the members of this file
+// that hold one (provider revalidation and introspection settings among
+// them) read the same in the gateway section of the one configuration
+// file, whose schema knows that type and no other.
+type Duration = pcfg.Duration
 
 // Config is the whole file.
 type Config struct {
