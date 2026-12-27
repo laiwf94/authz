@@ -666,6 +666,20 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **The attack corpus is published, with a threat model linked to every
+  case, and releases are verified on clean machines** ([#102](https://github.com/laiwf94/authz/issues/102)).
+  [docs/ATTACKS.md](docs/ATTACKS.md) lists all 90 cases by class with the
+  surface, the attack, the control that stops it (and the file that
+  implements it) and its threat; docs/DESIGN.md has one threat model for
+  the product, 13 threats each linking to their cases. Both are written
+  from `test/attacks` and checked in CI, which also holds every case to
+  exactly one threat. `scripts/verify-release-clean.sh` checks a downloaded
+  release as a new user would: digests with the system's tool, the
+  signature with minisign, the machine's own binary running
+  `authz verify-release` from an empty directory, and damaged copies
+  refused. The release workflow runs it on fresh Linux, macOS and Windows
+  runners on every change, and a tag is published only after all three
+  pass. See docs/OPERATIONS.md, "Checking a release on a clean machine".
 - **Resource deny rules hold for every spelling of a URI** ([#299](https://github.com/laiwf94/authz/issues/299)).
   A deny on `file:///secrets/*` used to let through other spellings of the
   same file that an upstream listed: `file:///secrets%2Fkey`,
@@ -740,7 +754,7 @@ link the roadmap issue they come from.
   - Entries take `[IPv6]` without a port and refuse an IPv4 address in
     brackets, and addresses compare as addresses: `[0:0::1]` matches `::1`
     and `[::ffff:10.0.0.1]` matches `10.0.0.1`.
-  - The attack corpus has 88 cases; the decimal and octal metadata
+  - The attack corpus had 88 cases then; the decimal and octal metadata
     addresses are now stopped as invalid hosts, before the allow-list.
   - A longer campaign found no further disagreement: each fuzzer for
     6 minutes (15 and 17 million inputs) and each generated test over 20 million

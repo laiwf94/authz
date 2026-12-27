@@ -866,6 +866,8 @@ is full), `no_schema` 424, `unavailable` 503, `deadline_exceeded` 504.
 | Parsers | Go fuzzing of the schema and relationship parsers: anything that parses must round-trip through its canonical form. |
 | API | Every endpoint and error code over real HTTP, including read-your-writes under concurrent writers, auth, body limits and the watch long-poll. |
 | Concurrency | The whole suite runs under the race detector in CI. |
+| Attacks | An attack corpus (SSRF, path traversal, encoding, Unicode, tool poisoning, rug pulls, session hijack, login CSRF, token confusion, open redirects) runs against sign-in, checks and tool calls over HTTP in CI, each naming the control that stops it: [docs/ATTACKS.md](docs/ATTACKS.md), linked from the [threat model](docs/DESIGN.md#threat-model). Path and host decisions are fuzzed against independent canonicalisers. |
+| Releases | Builds are reproducible byte for byte, `SHA256SUMS` is signed, and every change's release is verified on clean Linux, macOS and Windows machines by the binary for each ([docs/OPERATIONS.md](docs/OPERATIONS.md#releases)). |
 | Compatibility | `authz serve` replays grantd's recorded end-to-end transcript and restarts on grantd's data directory; every grantd test moved with only its imports and package clause changed (`scripts/testbody-diff.sh`). |
 
 ```console
@@ -940,6 +942,8 @@ cmd/authz/internal/runcmd   authz run: serve, gateway and mcp in one process, on
 cmd/authz/internal/part     what a serving subcommand takes from its process: listeners, registry, log name, the engine
 cmd/authz-release           builds the release archives, SPDX bills of materials and SHA256SUMS, twice, byte for byte, and signs SHA256SUMS; keygen makes the signing key
 cmd/authz/internal/verifyrelease authz verify-release: a download's signature, every file's digest and each binary against its bill of materials
+test/attacks                the attack corpus: every case run against the real component, the report in docs/ATTACKS.md and the threat model's links
+scripts/verify-release-clean.sh checks a downloaded release as a new user would, on a machine with nothing from the build
 internal/platform/release   reproducible archives, SPDX 2.3 from Go build information, checksums, minisign-format Ed25519 signatures (with BLAKE2b) and release verification
 internal/authz/schema       schema language: lexer, parser, validation, canonical printer
 internal/authz/store        multi-version relationship store and write-ahead log

@@ -1,7 +1,8 @@
 # Releases (#102). On every change it is a dry run of the release: the
 # binaries for every platform built twice and compared byte for byte, their
 # SPDX bills of materials and SHA256SUMS signed with Ed25519 (minisign's
-# format) and checked by authz verify-release, and the multi-arch image built
+# format) and checked by authz verify-release, then checked again on clean
+# Linux, macOS and Windows machines, and the multi-arch image built
 # from those binaries and checked like the root image. On a tag v* the same files
 # are attested (SLSA build provenance for every file in SHA256SUMS, an SPDX
 # attestation for each archive), the image is pushed with its own
@@ -87,6 +88,14 @@ jobs:
           else
             go run ./cmd/authz-release keygen -out "$RUNNER_TEMP/release"
           fi
+      # The run's public key, for the clean machines below (a tag's keys are
+      # the committed ones).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.ref_type != 'tag'
+        with:
+          name: release-key
+          path: ${{ runner.temp }}/release.pub
+          if-no-files-found: error
       # cmd/authz-release builds every platform with -trimpath, then again
       # from a worktree of the commit at another path with an empty build
       # cache, fails unless both are identical byte for byte, and signs
@@ -123,6 +132,62 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+
+  # The release checked the way a new user checks a download, on fresh
+  # Linux, macOS and Windows machines that have nothing from the build: no
+  # Go build, no cache, only the uploaded files, the public keys and
+  # scripts/verify-release-clean.sh. Each verifies every digest with the
+  # system's own tool, the signature with minisign (Linux), and the whole
+  # release with the authz binary for that machine unpacked from its
+  # archive (the keys built into it for a tag), then checks that a changed
+  # archive, a changed SHA256SUMS, the wrong version and a missing
+  # signature are each refused.
+  clean-machine:
+    needs: binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.binaries.outputs.version }}
+    steps:
+      # Windows runners turn LF into CRLF on checkout, which bash refuses.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/verify-release-clean.sh
+            internal/platform/release/keys/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: github.ref_type != 'tag'
+        with:
+          name: release-key
+          path: release-key
+      - name: Install minisign
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+      - name: Verify the release
+        shell: bash
+        env:
+          REQUIRE_MINISIGN: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            AUTHZ_BUILTIN_KEYS=1 bash scripts/verify-release-clean.sh dist "$VERSION" internal/platform/release/keys/*.pub
+          else
+            bash scripts/verify-release-clean.sh dist "$VERSION" release-key/release.pub
+          fi
 
   image:
     needs: binaries
@@ -235,7 +300,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [vulnerabilities, binaries, image, attest-sbom]
+    needs: [vulnerabilities, binaries, clean-machine, image, attest-sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

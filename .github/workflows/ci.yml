@@ -162,9 +162,12 @@ jobs:
       # tool poisoning, rug pulls, session hijack, login CSRF and token
       # confusion against sign-in, checks and tool calls, each case run
       # against the real component and logged with the control that
-      # stopped it; test/attacks. It also runs once in the Test step.
+      # stopped it; test/attacks. It also runs once in the Test step. The
+      # published report (docs/ATTACKS.md) and the threat model in
+      # docs/DESIGN.md, whose rows link to the cases, must be what the
+      # corpus gives.
       - name: Attack corpus
-        run: go test -race -count=1 -v -run '^(TestAttackCorpus|TestCorpusComplete|TestControlsExist)$' ./test/attacks
+        run: go test -race -count=1 -v -run '^(TestAttackCorpus|TestCorpusComplete|TestControlsExist|TestThreatsCoverCorpus|TestAttackDocs|TestAttackDocLinks)$' ./test/attacks
       # Every _test.go file of the three pre-merge trees must have moved with
       # only its import block and package clause changed, apart from the
       # lines listed in scripts/testbody-allow.txt, and every package must

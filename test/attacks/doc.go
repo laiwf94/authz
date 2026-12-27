@@ -12,4 +12,11 @@
 //	go test -v -run TestAttackCorpus ./test/attacks
 //
 // to see every case with the control that stopped it.
+//
+// report_test.go publishes the corpus: docs/ATTACKS.md lists every case
+// and control, and the threat model in docs/DESIGN.md links each threat to
+// its cases. Both are written from these tables, and TestAttackDocs fails
+// when either is out of date; rewrite them with
+//
+//	go test ./test/attacks -run TestAttackDocs -update
 package attacks

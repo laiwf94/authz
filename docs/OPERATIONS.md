@@ -355,6 +355,34 @@ $ gh attestation verify authz_v1.2.3_linux_amd64.tar.gz --repo laiwf94/authz
 $ gh attestation verify oci://ghcr.io/laiwf94/authz:v1.2.3 --repo laiwf94/authz
 ```
 
+### Checking a release on a clean machine
+
+`scripts/verify-release-clean.sh DIST VERSION KEY.pub...` does all of
+that on one machine, as a new user would: it needs only the downloaded
+files, the public keys, a shell and `tar` (and minisign, if installed). It
+checks every digest with the system's own `sha256sum` or `shasum`, the
+signature with minisign and the trusted comment's release, then unpacks
+the authz binary for the machine it runs on into an empty directory and
+runs `authz version` and `authz verify-release -version VERSION` from an
+empty directory with an empty `HOME` (with `AUTHZ_BUILTIN_KEYS=1`, against
+the keys built into the binary instead of `-key`). Last, it damages copies
+of the release (one byte added to an archive, one digest changed in
+`SHA256SUMS`, the signature removed) and asks for another version, and
+fails unless each is refused with exit 1 and the reason.
+
+```console
+$ scripts/verify-release-clean.sh ~/Downloads/authz v1.2.3 internal/platform/release/keys/*.pub
+...
+OK: authz v1.2.3 verified on a clean darwin/arm64 machine
+```
+
+The release workflow's `clean-machine` job runs it on every change, on
+fresh Linux (with minisign required), macOS and Windows runners that check
+out only the script and the keys and build nothing: they take the files
+the build job uploaded, and its public key (for a tag, the committed keys
+and the binary's built-in ones). A tag is published only once all three
+pass.
+
 The release public keys are the `*.pub` files in
 `internal/platform/release/keys`, built into every authz. Releases are
 signed only once a key is there: a tag fails in CI unless the repository
