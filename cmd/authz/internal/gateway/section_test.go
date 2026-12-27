@@ -348,3 +348,47 @@ func TestSectionProviderDurations(t *testing.T) {
 		}
 	}
 }
+
+// TestSectionPasswords carries the passwords section into wicket's file,
+// and reports its problems at their place in the section.
+func TestSectionPasswords(t *testing.T) {
+	getenv := env(map[string]string{"CORP_SECRET": "s"})
+	passwords := `"passwords": {"breach": {"url": "https://api.pwnedpasswords.com/range/", "min_count": 3, "timeout": "1s", "on_error": "refuse"}},`
+	doc := `{"version": 1, "gateway": {"cookie_keys": {"env": "CK"}, ` + passwords + wicketDoc + `}}`
+	r := gatewaySchema(t, check.Options{Getenv: getenv}).Check([]byte(doc), []string{"CK=" + cookieKey})
+	if len(r.Problems) != 0 {
+		t.Fatalf("problems: %v", r.Problems)
+	}
+	s := pcfg.Get[Settings](r.Config, SectionName)
+	fromSection, err := config.Parse(s.File(), getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromFile, err := config.Parse([]byte("{"+passwords+wicketDoc+"}"), getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := fromSection.Passwords.Breach
+	if !reflect.DeepEqual(fromSection, fromFile) || !b.Enabled() || b.MinCount != 3 || b.OnError != config.BreachRefuse {
+		t.Fatalf("section:\n%+v\nfile:\n%+v", fromSection.Passwords, fromFile.Passwords)
+	}
+
+	// Without the section the file has none, and the check is off.
+	r = gatewaySchema(t, check.Options{Getenv: getenv}).Check([]byte(`{"version": 1, "gateway": {"cookie_keys": {"env": "CK"}, `+wicketDoc+`}}`), []string{"CK=" + cookieKey})
+	s = pcfg.Get[Settings](r.Config, SectionName)
+	if bytes.Contains(s.File(), []byte("passwords")) {
+		t.Fatalf("file without a passwords section: %s", s.File())
+	}
+
+	bad := `{"version": 1, "gateway": {"cookie_keys": {"env": "CK"}, "passwords": {"breach": {"url": "http://pwned.example/range/"}}, ` + wicketDoc + `}}`
+	r = gatewaySchema(t, check.Options{Getenv: getenv}).Check([]byte(bad), []string{"CK=" + cookieKey})
+	found := false
+	for _, p := range r.Problems {
+		if p.Path == "$.gateway.passwords.breach.url" && strings.Contains(p.Message, "https") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("problems %v lack $.gateway.passwords.breach.url", r.Problems)
+	}
+}

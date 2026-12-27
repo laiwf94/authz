@@ -129,6 +129,7 @@ type Settings struct {
 	Providers        []config.Provider `json:"providers"`
 	Apps             []config.App      `json:"apps"`
 	Tenancy          config.Tenancy    `json:"tenancy"`
+	Passwords        config.Passwords  `json:"passwords"`
 }
 
 // SessionTimeouts is wicket's "session" member.
@@ -146,7 +147,7 @@ func (s *Settings) File() []byte {
 		Session:   s.Session,
 		ClockSkew: s.ClockSkew, RedirectHosts: s.RedirectHosts, UpstreamTokenTTL: s.UpstreamTokenTTL,
 		Providers: s.Providers, Apps: s.Apps,
-	}.withTenancy(s.Tenancy))
+	}.withTenancy(s.Tenancy).withPasswords(s.Passwords))
 	if err != nil {
 		panic("gateway: encoding the wicket document: " + err.Error())
 	}
@@ -164,12 +165,21 @@ type wicketFile struct {
 	Providers        []config.Provider `json:"providers,omitempty"`
 	Apps             []config.App      `json:"apps,omitempty"`
 	Tenancy          *config.Tenancy   `json:"tenancy,omitempty"`
+	Passwords        *config.Passwords `json:"passwords,omitempty"`
 }
 
 // withTenancy is f with the tenancy section, when it is set.
 func (f wicketFile) withTenancy(t config.Tenancy) wicketFile {
 	if t.Enabled() {
 		f.Tenancy = &t
+	}
+	return f
+}
+
+// withPasswords is f with the passwords section, when any of it is set.
+func (f wicketFile) withPasswords(p config.Passwords) wicketFile {
+	if p != (config.Passwords{}) {
+		f.Passwords = &p
 	}
 	return f
 }

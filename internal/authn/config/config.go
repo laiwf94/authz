@@ -72,6 +72,8 @@ type Config struct {
 	Apps             []App      `json:"apps"`
 	// Tenancy serves the gateway per tenant; see Tenancy.
 	Tenancy Tenancy `json:"tenancy"`
+	// Passwords configures directory users' passwords; see Passwords.
+	Passwords Passwords `json:"passwords"`
 
 	// Filled in by Load.
 	Public *url.URL `json:"-"`
@@ -592,6 +594,7 @@ func (c *Config) validate(getenv func(string) string, pc *Result) {
 	}
 
 	c.validateTenancy(pc)
+	c.validatePasswords(pc)
 	providers := c.validateProviders(getenv, pc)
 	used, appHostsOK := c.validateApps(providers, pc)
 	for i, p := range c.Providers {
