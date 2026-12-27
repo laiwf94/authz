@@ -460,14 +460,19 @@ func (w *authzIsoWorld) lookupResources(t *testing.T, x, y byte) {
 	i := pick(x, len(w.models))
 	m := w.models[i]
 	_, user := w.pickIn(y, usersOf)
-	code, out := w.do(t, i, false, "POST", "/v1/lookup/resources", map[string]any{"resource_type": "doc", "permission": "view",
-		"subject": "user:" + user, "consistency": fullyConsistent, "limit": 1000})
 	var got struct {
 		IDs []string `json:"resource_ids"`
 	}
-	if code != http.StatusOK || json.Unmarshal(out, &got) != nil {
-		t.Fatalf("lookup for user:%s in %s: %d %s", user, authzIsoScopes[i], code, out)
-	}
+	w.pages(t, i, "/v1/lookup/resources", map[string]any{"resource_type": "doc", "permission": "view",
+		"subject": "user:" + user, "consistency": fullyConsistent, "limit": 1000}, func(code int, out []byte) {
+		var page struct {
+			IDs []string `json:"resource_ids"`
+		}
+		if code != http.StatusOK || json.Unmarshal(out, &page) != nil {
+			t.Fatalf("lookup for user:%s in %s: %d %s", user, authzIsoScopes[i], code, out)
+		}
+		got.IDs = append(got.IDs, page.IDs...)
+	})
 	var want []string
 	for _, d := range m.docs {
 		if m.views(d, user) {
@@ -487,16 +492,20 @@ func (w *authzIsoWorld) lookupSubjects(t *testing.T, x, y byte) {
 	i := pick(x, len(w.models))
 	m := w.models[i]
 	_, doc := w.pickIn(y, docsOf)
-	code, out := w.do(t, i, false, "POST", "/v1/lookup/subjects", map[string]any{"resource": "doc:" + doc, "permission": "view",
-		"subject_type": "user", "consistency": fullyConsistent, "limit": 1000})
-	var got struct {
+	type subjects struct {
 		Subjects []struct {
 			Subject string `json:"subject"`
 		} `json:"subjects"`
 	}
-	if code != http.StatusOK || json.Unmarshal(out, &got) != nil {
-		t.Fatalf("subjects of doc:%s in %s: %d %s", doc, authzIsoScopes[i], code, out)
-	}
+	var got subjects
+	w.pages(t, i, "/v1/lookup/subjects", map[string]any{"resource": "doc:" + doc, "permission": "view",
+		"subject_type": "user", "consistency": fullyConsistent, "limit": 1000}, func(code int, out []byte) {
+		var page subjects
+		if code != http.StatusOK || json.Unmarshal(out, &page) != nil {
+			t.Fatalf("subjects of doc:%s in %s: %d %s", doc, authzIsoScopes[i], code, out)
+		}
+		got.Subjects = append(got.Subjects, page.Subjects...)
+	})
 	var subs, want []string
 	for _, s := range got.Subjects {
 		subs = append(subs, s.Subject)
@@ -567,15 +576,19 @@ func (w *authzIsoWorld) read(t *testing.T, x, y byte) {
 		_, doc := w.pickIn(y>>2, docsOf)
 		filter["resource_id"], prefix = doc, "doc:"+doc+"#"
 	}
-	code, out := w.do(t, i, false, "POST", "/v1/relationships/read", map[string]any{"filter": filter,
-		"consistency": fullyConsistent, "limit": 1000})
 	var got struct {
 		Relationships []string `json:"relationships"`
-		Cursor        string   `json:"cursor"`
 	}
-	if code != http.StatusOK || json.Unmarshal(out, &got) != nil || got.Cursor != "" {
-		t.Fatalf("read %v in %s: %d %s", filter, authzIsoScopes[i], code, out)
-	}
+	w.pages(t, i, "/v1/relationships/read", map[string]any{"filter": filter,
+		"consistency": fullyConsistent, "limit": 1000}, func(code int, out []byte) {
+		var page struct {
+			Relationships []string `json:"relationships"`
+		}
+		if code != http.StatusOK || json.Unmarshal(out, &page) != nil {
+			t.Fatalf("read %v in %s: %d %s", filter, authzIsoScopes[i], code, out)
+		}
+		got.Relationships = append(got.Relationships, page.Relationships...)
+	})
 	var want []string
 	for _, r := range m.rels {
 		if strings.HasPrefix(r, prefix) {
@@ -672,6 +685,26 @@ func (w *authzIsoWorld) step(t *testing.T, op, x, y byte) {
 const authzIsoOps = 13
 
 // run makes the calls data encodes, three bytes each.
+// pages posts body to path in scope i and hands each page of the answer
+// to page, following the cursor until the last page: the world grows
+// across a fuzz worker's inputs, so a scope can hold more than one page.
+func (w *authzIsoWorld) pages(t *testing.T, i int, path string, body map[string]any, page func(code int, out []byte)) {
+	for n := 0; ; n++ {
+		if n == 1000 {
+			t.Fatalf("%s in %s: more than %d pages", path, authzIsoScopes[i], n)
+		}
+		code, out := w.do(t, i, false, "POST", path, body)
+		page(code, out)
+		var c struct {
+			Cursor string `json:"cursor"`
+		}
+		if json.Unmarshal(out, &c) != nil || c.Cursor == "" {
+			return
+		}
+		body["cursor"] = c.Cursor
+	}
+}
+
 func (w *authzIsoWorld) run(t *testing.T, data []byte) {
 	w.tb.set(t)
 	defer w.tb.set(nil)
