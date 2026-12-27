@@ -806,7 +806,23 @@ responses (the gateway sends no requests); `Origin`, when present, must be in
 `TOOLGATE_ALLOWED_ORIGINS` or the request is 403 (DNS-rebinding protection);
 `Accept` must allow JSON; the body is capped at 1 MiB before it is read;
 nesting is capped at 64; invalid UTF-8 and duplicate object keys are parse
-errors. GET is 405, since the gateway offers no standalone stream.
+errors; only JSON whitespace may surround the message; and member names are
+case-sensitive, so a body carrying `Method` or `ID` beside the real member is
+refused with `-32600` rather than read one way here and another upstream.
+GET is 405, since the gateway offers no standalone stream.
+
+Messages are read by a streaming decoder (`internal/agents/jsonrpc/decode.go`):
+one pass over the bytes checks the grammar, the depth and duplicate keys at
+every level (pairwise up to 16 keys an object, then a map), and keeps the
+id, params and result as slices of the body, so no value is built for them.
+Its state comes from a pool, so reading an owned body costs one allocation,
+the message; `Decode` copies the kept slices into one more buffer for
+callers that reuse theirs. Known method names are interned. The encoding/json
+decoder it replaced is kept as a test reference, and
+`FuzzDecodeMatchesReference` requires the two to accept, refuse (same code,
+same id) and read every body alike. On a 4-vCPU runner a `tools/call` body
+went from 6.5 µs and 91 allocations to 0.63 µs and 1, a 4 KB result from
+18.8 µs and 62 allocations to 3.1 µs and 1 (`BenchmarkDecode`).
 
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs

@@ -421,7 +421,7 @@ func (c *Client) post(ctx context.Context, method string, params map[string]any,
 			return nil, resp.StatusCode, resp.Header, ErrResponseTooLarge
 		}
 		var derr *jsonrpc.Error
-		msg, _, derr = jsonrpc.Decode(data)
+		msg, _, derr = jsonrpc.DecodeOwned(data) // data is this response's own
 		if derr != nil {
 			if resp.StatusCode != http.StatusOK {
 				return nil, resp.StatusCode, resp.Header, fmt.Errorf("upstream answered HTTP %d", resp.StatusCode)
@@ -461,7 +461,7 @@ func readSSE(r io.Reader, id json.RawMessage, limit int64, onNote func(method st
 		if data.Len() == 0 {
 			return nil, false
 		}
-		msg, _, err := jsonrpc.Decode([]byte(data.String()))
+		msg, _, err := jsonrpc.DecodeOwned([]byte(data.String())) // a fresh copy of the event
 		if err == nil && msg.Kind == jsonrpc.KindNotification {
 			onNote(msg.Method)
 		}

@@ -264,7 +264,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, nil, jsonrpc.NewError(jsonrpc.CodeParseError, "could not read the body"))
 		return
 	}
-	msg, id, rpcErr := jsonrpc.Decode(body)
+	msg, id, rpcErr := jsonrpc.DecodeOwned(body) // body is this request's own
 	if rpcErr != nil {
 		s.writeError(w, http.StatusBadRequest, id, rpcErr)
 		return
