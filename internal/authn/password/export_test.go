@@ -1,0 +1,24 @@
+package password
+
+import "github.com/laiwf94/authz/internal/platform/tenant"
+
+// NewCheapStore is NewStore with the tenant parameter floors lowered to
+// the 8 KiB per thread argon2 itself needs, so tests hash quickly.
+func NewCheapStore(ts *tenant.Store, o Options) (*Store, error) { return newStore(ts, o, 8, 1) }
+
+// SetBeforeRehash makes Verify call fn between computing a new hash and
+// storing it.
+func SetBeforeRehash(s *Store, fn func()) { s.beforeRehash = fn }
+
+// HoldSlots takes every hashing slot and returns the function that gives
+// them back.
+func HoldSlots(s *Store) func() {
+	for range cap(s.sem) {
+		s.sem <- struct{}{}
+	}
+	return func() {
+		for range cap(s.sem) {
+			<-s.sem
+		}
+	}
+}

@@ -18,9 +18,10 @@ reachable through net/http (#276).
 |---|---|---|---|---|
 | github.com/beevik/etree | v1.8.1 | SAML (internal/authn/saml, internal/authn/fakeidp) | wicket, carried in week 1 | none planned |
 | github.com/russellhaering/goxmldsig | v1.6.1 | SAML signature verification and signing (same packages) | wicket, carried in week 1 | none planned |
+| golang.org/x/crypto | v0.62.0 | Password hashing: argon2id, and checking imported bcrypt and scrypt hashes (internal/authn/password) | authn week 8 (#94) | none planned; SSH certificates join it in authn week 51 |
 
 grantd (now the module root) and toolgate brought no third-party
-requirements. The two requirements above are wicket's, at the versions
+requirements. The first two requirements above are wicket's, at the versions
 wicket pinned; wicket's third, github.com/jonboulle/clockwork, is indirect
 since week 2 (below), and `go.sum` is wicket's `go.sum` unchanged.
 
@@ -38,6 +39,22 @@ Confinement: imported only by the SAML packages. Documents reach it through
 `parseStrict` (internal/authn/saml/xml.go), which first bounds size and
 depth and rejects DTDs and entity declarations, so etree never sees an
 input the strict parser has not accepted.
+
+### golang.org/x/crypto
+
+The Go project's supplementary cryptography module, added in authn week 8
+(#94) for the directory's passwords. New passwords are hashed with argon2id
+(RFC 9106), the algorithm NIST SP 800-63B and OWASP recommend for stored
+passwords, and the standard library has no argon2. Users brought from
+another system arrive with bcrypt and scrypt hashes, which the standard
+library cannot check either; they are checked once at sign-in and replaced
+by argon2id. PBKDF2 comes from the standard library's crypto/pbkdf2, not
+from this module.
+
+Confinement: imported only by internal/authn/password, which uses its
+argon2, bcrypt and scrypt packages (and, through them, blake2b, blowfish
+and x/crypto's own pbkdf2). Every imported hash is parsed and its cost
+bounded before any of them sees it.
 
 ### github.com/russellhaering/goxmldsig
 
@@ -75,6 +92,13 @@ root package, which is where its signature verification lives, so the
 requirement stays as goxmldsig's and goes when goxmldsig drops it or the
 SAML packages stop importing it. It is compiled into the binary only
 through goxmldsig.
+
+### golang.org/x/sys
+
+v0.51.0, `// indirect`: golang.org/x/crypto's blake2b, which argon2 is
+built on, reads CPU features through golang.org/x/sys/cpu to choose its
+assembly. Only that package is compiled in; it goes when x/crypto drops
+it.
 
 ### Test-only modules
 

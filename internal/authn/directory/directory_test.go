@@ -1099,3 +1099,43 @@ func TestCorruptRows(t *testing.T) {
 		t.Errorf("x1's members after deleting x2: %v", ms)
 	}
 }
+
+// TestHasUser reads users in a caller's transaction, and DeleteUser
+// takes the user's password row with it.
+func TestHasUser(t *testing.T) {
+	e := newEnv(t, nil)
+	e.user(t, "acme", directory.User{ID: "alice", Username: "alice"})
+	has := func(tn, id string) bool {
+		t.Helper()
+		var ok bool
+		if err := e.ts.View(tenant.In(tn), func(tx *tenant.Tx) (err error) {
+			ok, err = directory.HasUser(tx, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if !has("acme", "alice") || has("acme", "bob") || has("globex", "alice") {
+		t.Error("HasUser")
+	}
+	if _, err := e.ts.Update(tenant.In("acme"), func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpaceDirectory, []byte("{}"), directory.PasswordRow, "alice")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.DeleteUser("acme", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ts.View(tenant.In("acme"), func(tx *tenant.Tx) error {
+		if _, ok, err := tx.Get(storage.SpaceDirectory, directory.PasswordRow, "alice"); err != nil || ok {
+			t.Errorf("password row after DeleteUser: %v, %v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has("acme", "alice") {
+		t.Error("deleted user still there")
+	}
+}

@@ -38,6 +38,7 @@ TARGETS=(
   "./internal/authn/saml FuzzParseDuration 10s"
   "./internal/authn/config FuzzCheck 20s"
   "./internal/authn/policy FuzzMatch 20s"
+  "./internal/authn/password FuzzParse 20s"
   "./internal/authn/policy FuzzGlob 10s"
   "./internal/authn/server FuzzBearerCredential 10s"
   "./internal/authn/server FuzzForwardedThumbprint 10s"

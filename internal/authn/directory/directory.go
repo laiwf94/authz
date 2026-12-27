@@ -11,7 +11,8 @@
 // compared in lower case, and lookups by either go through an index row
 // written in the same commit as the user, so two users can never hold one
 // name. Passwords and other credentials are not kept here: they are rows
-// of their own, keyed by the user's ID.
+// of their own, keyed by the user's ID (PasswordRow, written by
+// internal/authn/password), and deleting a user deletes its password.
 //
 // A group holds users and other groups. Membership through nested groups
 // is transitive: a user in group A, which is a member of group B, is in B
@@ -39,6 +40,8 @@
 //	"o" kind id group     -> empty: the same membership, by member
 //	"s" kind              -> the kind's attribute schema, as JSON
 //	"x"                   -> the tenant's nesting generation
+//	"p" id                -> the user's password (internal/authn/password)
+//	"q"                   -> the tenant's password parameters (same)
 //
 // where kind is "user" or "group".
 package directory
@@ -112,6 +115,21 @@ const (
 	rowNest   = "x"
 	idSize    = 16
 )
+
+// Rows of storage.SpaceDirectory that internal/authn/password keeps: a
+// user's password, keyed by user ID, and the tenant's hash parameters.
+const (
+	PasswordRow       = "p"
+	PasswordParamsRow = "q"
+)
+
+// HasUser reports whether user id exists, read in tx: a package that
+// keeps rows keyed by user ID checks the user in the same transaction
+// it writes them.
+func HasUser(tx *tenant.Tx, id string) (bool, error) {
+	_, ok, err := tx.Get(storage.SpaceDirectory, rowUser, id)
+	return ok, err
+}
 
 // Errors returned by the package, wrapped with detail. Errors of the
 // tenant registry (tenant.ErrNotFound and tenant.ErrDisabled for a
@@ -571,8 +589,8 @@ func (d *Directory) UpdateUser(tenantID, id string, fn func(*User) error) (User,
 }
 
 // DeleteUser removes tenantID's user id, its username and email address
-// (free for another user from then on) and its group memberships, or
-// returns an error wrapping ErrNotFound.
+// (free for another user from then on), its group memberships and its
+// password, or returns an error wrapping ErrNotFound.
 func (d *Directory) DeleteUser(tenantID, id string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -602,6 +620,9 @@ func (d *Directory) DeleteUser(tenantID, id string) error {
 			if err := tx.Delete(storage.SpaceDirectory, rowEmail, u.Email); err != nil {
 				return err
 			}
+		}
+		if err := tx.Delete(storage.SpaceDirectory, PasswordRow, id); err != nil {
+			return err
 		}
 		return tx.Delete(storage.SpaceDirectory, rowUser, id)
 	})
