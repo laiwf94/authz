@@ -58,7 +58,8 @@
 //	                                                     at /v1/replication on the agent listener
 //	                          AUTHZ_MCP_FOLLOW           the agent base URL of such a leader: the gateway is its follower,
 //	                                                     serves agents from a copy of its pins and approvals and sends their
-//	                                                     writes to it, presenting the first replication key (see follower.go)
+//	                                                     writes to it, presenting the first replication key, and counts
+//	                                                     rate limits and quotas on it (see follower.go and limits.go)
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
 //	TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list: agent tokens are
 //	                                                     signed and verified on its HS256 "agent" ring, which rotates on its own;
@@ -802,9 +803,13 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	}
 	defer stopTelemetry()
 	cfg.http.Tracer = tracer
+	var counters func(gateway.Counters) gateway.Counters // a follower counts limits through its leader
+	if follower != nil {
+		counters = follower.counters(reg, log)
+	}
 	gw, err := gateway.New(gateway.Options{Config: gc, Auth: auth, Policy: pol, Audit: auditLog, Pins: pinStore,
 		ApprovalLog: approvalPath, Approvals: approvals, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AuditKeyID: cfg.auditKeyID, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
-		Engine: h.Engine})
+		Engine: h.Engine, Counters: counters})
 	if err != nil {
 		return err
 	}
@@ -830,7 +835,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	var stopped <-chan struct{} // a follower's stream stopping
 	switch {
 	case repl != nil:
-		agent = leaderHandler(agent, repl, ds, log)
+		agent = leaderHandler(agent, repl, ds, gw.LocalCounters(), log)
 	case follower != nil:
 		admin, stopped = followerAdmin(admin, follower.leader), follower.done()
 	}

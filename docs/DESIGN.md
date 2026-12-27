@@ -1498,6 +1498,24 @@ own stores, under their locks, and answers with its head:
   request it opened or the pin it wrote is there for `Wait`, `Get` and
   `Trusted`. Past that it returns the leader's answer; a `Wait` on a
   request the copy lacks answers pending, and the agent retries.
+- **Limits.** Rate buckets and daily quotas, the agents' and the tool
+  rules' own, are counted on the leader. The gateway counts through
+  `gateway.Counters`: the agent's bucket when a request is authenticated,
+  the tool's and the rule's buckets in one batch, and the agent's and the
+  rule's daily quotas in another once the call is approved. A follower
+  posts each batch to `/v1/replication/limits/take`, where the leader
+  counts it in the same counts its own calls use and answers with the
+  take refused, if any, and the wait; a call counted and then not made is
+  given back at `/v1/replication/limits/refund`. Takes that cannot refuse
+  (a limit that is not set) are not sent, so a gateway without limits
+  never asks. The leader is given 500 ms: a leader that does not answer,
+  or answers what the follower cannot use, does not stop calls; the
+  follower counts in its own memory meanwhile, so the limit holds per
+  gateway until the leader answers again, and says so once in its log and
+  in `toolgate_shared_limits_fallbacks_total`. The counts live in the
+  leader's memory, as they did in each gateway's, so `GET /admin/limits`
+  on the leader shows every gateway's calls and a leader restart starts
+  them again.
 - **Decisions.** Deciding a request and approving a definition are the
   leader's. On a follower's admin API, `POST
   /admin/approvals/{id}/approve|deny` and `POST
@@ -1509,9 +1527,7 @@ The write endpoints take POST with a replication key, like the stream.
 A follower needs `replication_keys` and no `data_dir`; `state_dir`, if
 set, holds only its static keys. A stream the leader refuses for good
 (a wrong key, a copy ahead of the leader) stops the follower, which exits
-with an error rather than serve a copy that no longer moves. Rate-limit
-buckets and daily quotas are still counted in each gateway's memory;
-sharing them through the leader is the next task.
+with an error rather than serve a copy that no longer moves.
 
 `pins.TestFollower*` and `approval.TestFollower*` run a leader's store and
 a follower's over one memory store: trust on first use and quarantine
@@ -1527,7 +1543,14 @@ was down is quarantined on the leader and lifted on the follower by an
 approval there. `TestLeaderWriteEndpoints`, `TestLeaderClientBadAnswers`,
 `TestFollowerSettings` and `TestStartFollower*` cover the endpoints'
 refusals, answers a follower cannot use, the settings and a leader whose
-store is not an mcp leader's.
+store is not an mcp leader's. `TestFollowersShareLimits` runs a rule's
+rate and an agent's daily quota out across a leader and a follower
+together, reads the follower's calls in the leader's `/admin/limits`, and
+stops the leader to see the follower count on its own;
+`TestSharedCounters` and `TestLeaderLimitsEndpoints` cover what is sent,
+every answer the follower falls back on, the refunds and the leader's
+refusals, and `gateway.TestCallsCountThroughCounters` which take each
+refusal names.
 
 ## One binary (authz serve)
 

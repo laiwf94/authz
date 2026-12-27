@@ -281,14 +281,15 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	}
 	rec["decision"] = "allow"
 	lim := g.limitsFor(id.AgentID)
-	if ok, wait := g.limiter.Take(platformlimit.Key("prompt", id.AgentID, upName), lim.tool()); !ok {
+	if refused, wait := g.take(ctx, Take{Kind: TakeRate, Key: platformlimit.Key("prompt", id.AgentID, upName), Rate: lim.tool()}); refused >= 0 {
 		g.count("toolgate_rate_limited_total", `scope="prompt"`, "Requests refused by a rate limit.")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited, map[string]any{"scope": "prompt", "retry_after_ms": wait.Milliseconds()},
 			"rate limit exceeded for prompts of %s", upName)
 		e.RetryAfter = wait
 		return refuse("rate_limited", e)
 	}
-	if ok, wait := g.quota.Take(id.AgentID, lim.DailyQuota); !ok {
+	quota := Take{Kind: TakeQuota, Key: id.AgentID, Limit: lim.DailyQuota}
+	if refused, wait := g.take(ctx, quota); refused >= 0 {
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeQuotaExceeded, map[string]any{"limit": lim.DailyQuota},
 			"daily quota of %d calls is used up", lim.DailyQuota)
 		e.RetryAfter = wait
@@ -296,7 +297,7 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	}
 	rec["stage"] = "started"
 	if err := g.audit(ctx, "prompt_get", rec); err != nil {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so prompts are refused")
 	}
@@ -310,7 +311,7 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 		g.count("toolgate_prompt_gets_total", metrics.Labels("upstream", upName, "prompt", promptName, "outcome", outcome), "Prompt gets by outcome.")
 	}
 	if !u.sem.Acquire(ctx, slotWait) {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		finish("upstream_busy", nil)
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeUpstreamBusy, nil, "upstream %s is at its concurrency limit", upName)
 		e.RetryAfter = time.Second
@@ -319,7 +320,7 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	defer u.sem.Release()
 	bt, ok, retry := u.br.allow()
 	if !ok {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		finish("upstream_open", nil)
 		return nil, breakerOpenErr(upName, retry)
 	}

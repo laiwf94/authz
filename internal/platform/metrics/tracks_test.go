@@ -114,6 +114,7 @@ func registerTracks(r *Registry) {
 		r.Counter("toolgate_relationship_checks_total", `result="`+res+`"`, "Relationship checks made by tool rules, by result.").Inc()
 	}
 	r.Counter("toolgate_rule_limit_refusals_total", `rule_id="search-cap",limit="rate"`, "Calls refused by a tool rule's own rate limit or daily quota, by rule.").Inc()
+	r.Counter("toolgate_shared_limits_fallbacks_total", `op="take"`, "Batches of rate-limit and quota takes a follower counted in its own memory because its leader did not answer.").Add(2)
 	r.Counter("toolgate_admin_refusals_total", `route="/admin/approvals/{id}/approve"`, "Admin API requests refused for a missing role.").Inc()
 	r.Counter("toolgate_admin_previous_token_total", `admin="carol"`, "Admin API requests authenticated by an administrator's previous token during its rotation overlap.").Inc()
 	r.Counter("toolgate_admin_expired_token_total", `admin="carol"`, "Admin API requests refused because they carried an administrator's previous token after its overlap ended.").Inc()

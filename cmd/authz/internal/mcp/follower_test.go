@@ -210,7 +210,7 @@ func TestLeaderWriteEndpoints(t *testing.T) {
 		_, _ = b.ReadFrom(resp.Body)
 		return resp.StatusCode, b.String()
 	}
-	for _, path := range []string{ApprovalsBeginPath, ApprovalsConsumePath, PinsObservePath} {
+	for _, path := range []string{ApprovalsBeginPath, ApprovalsConsumePath, PinsObservePath, LimitsTakePath, LimitsRefundPath} {
 		if code, _ := post(path, "", "{}"); code != http.StatusUnauthorized {
 			t.Errorf("%s without a key: %d", path, code)
 		}
@@ -390,7 +390,7 @@ func TestStartFollowerOverOtherStores(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(leaderHandler(http.NotFoundHandler(), repl, nil, log))
+		srv := httptest.NewServer(leaderHandler(http.NotFoundHandler(), repl, nil, nil, log))
 		t.Cleanup(func() { repl.Close(); srv.Close() })
 		return srv.URL
 	}

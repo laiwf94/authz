@@ -108,7 +108,7 @@ func (g *Gateway) scanRuleLimits(p *policy.Policy, list bool, rule, agent string
 		}
 		return s
 	}
-	g.limiter.Range(func(key string, debt time.Duration) bool {
+	g.local.limiter.Range(func(key string, debt time.Duration) bool {
 		rl, a := find(key)
 		if rl == nil || rl.lim.Rate.Unlimited() {
 			return true
@@ -122,7 +122,7 @@ func (g *Gateway) scanRuleLimits(p *policy.Policy, list bool, rule, agent string
 		}
 		return true
 	})
-	g.ruleQuota.Range(func(key string, n int, end time.Time) bool {
+	g.local.daily.Range(func(key string, n int, end time.Time) bool {
 		rl, a := find(key)
 		if rl == nil || rl.lim.Daily <= 0 {
 			return true

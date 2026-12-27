@@ -545,8 +545,8 @@ func runProperty(t *testing.T, rng *rand.Rand, calls int, brk *breakage) (mismat
 	e.clk.mu.Unlock()
 	// The limiters measure from the clock as it was when they were made,
 	// which was before it was set back to start.
-	e.gw.limiter = ratelimit.NewLimiter(e.gw.now)
-	e.gw.ruleQuota = platformlimit.NewDaily(platformlimit.Options{Now: e.gw.now})
+	e.gw.local.limiter = ratelimit.NewLimiter(e.gw.now)
+	e.gw.local.daily = platformlimit.NewDaily(platformlimit.Options{Now: e.gw.now})
 	filler := false
 	install := func() string {
 		r, _ := served(rules)
@@ -693,8 +693,8 @@ var propBreakages = []breakage{
 		return rs, changed
 	}},
 	{name: "rule counts dropped on reload", reloaded: func(g *Gateway) {
-		g.limiter = ratelimit.NewLimiter(g.now)
-		g.ruleQuota = platformlimit.NewDaily(platformlimit.Options{Now: g.now})
+		g.local.limiter = ratelimit.NewLimiter(g.now)
+		g.local.daily = platformlimit.NewDaily(platformlimit.Options{Now: g.now})
 	}},
 	{name: "deny patterns matched as a whole string", rules: func(rs []propRule) ([]propRule, bool) {
 		changed := false

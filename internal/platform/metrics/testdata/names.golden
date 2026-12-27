@@ -65,6 +65,7 @@ toolgate_rule_limit_daily_used gauge rule_id
 toolgate_rule_limit_exhausted gauge limit rule_id
 toolgate_rule_limit_refusals_total counter limit rule_id
 toolgate_sessions_open gauge
+toolgate_shared_limits_fallbacks_total counter op
 toolgate_stdio_exits_total counter upstream
 toolgate_tool_calls_total counter outcome tool upstream
 toolgate_tools_quarantined gauge

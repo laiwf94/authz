@@ -162,14 +162,14 @@ func TestRuleQuotaRefund(t *testing.T) {
 	}
 	d := e.gw.opt.Policy.Current().Evaluate(policy.Subject{AgentID: "alice-bot"}, "fake", "echo", nil)
 	key := d.Limits.Key("alice-bot")
-	if n, _ := e.gw.ruleQuota.Used(key); n != 1 {
+	if n, _ := e.gw.local.daily.Used(key); n != 1 {
 		t.Fatalf("used %d", n)
 	}
 	e.auditLog.Close()
 	if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "x"}); r.errCode() != mcp.CodeAuditUnavailable {
 		t.Fatal(r.raw)
 	}
-	if n, _ := e.gw.ruleQuota.Used(key); n != 1 {
+	if n, _ := e.gw.local.daily.Used(key); n != 1 {
 		t.Fatalf("after a refused call: used %d, want 1", n)
 	}
 }

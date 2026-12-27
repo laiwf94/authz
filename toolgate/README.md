@@ -170,7 +170,10 @@ left, or the quota used up), `toolgate_rule_limit_daily_used` (all agents'
 calls today) and the counter `toolgate_rule_limit_refusals_total`. They are
 read from the limiters when scraped, which costs about 2 ms for 10,000
 agents under a rule (`BenchmarkRuleLimitsScan`), and nothing on the call
-path.
+path. Under `authz mcp` with followers, every gateway's calls are counted
+on the leader, so its `/admin/limits` and gauges cover them all; a
+follower counts in its own memory only while its leader does not answer,
+which `toolgate_shared_limits_fallbacks_total` counts on the follower.
 
 Decisions are made at the gateway's clock. A case file gives a call case
 its time as `"now": "2026-12-05T10:00:00+01:00"` and the subject its

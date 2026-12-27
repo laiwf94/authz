@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -100,6 +101,11 @@ type Options struct {
 	// revokes keys in, merged with the configured agents' keys; nil keeps
 	// one in memory, lost on restart.
 	StaticKeys *keys.StaticStore
+	// Counters, when set, is given the gateway's own counts in memory and
+	// returns the Counters its rate buckets and daily quotas are counted
+	// in: a follower of an mcp leader counts through the leader, falling
+	// back to the counts given. nil counts in memory.
+	Counters func(local Counters) Counters
 	// Engine returns the authorization engine that rules with a
 	// relationship check ask, in process (part.Host.Engine under authz
 	// run). It is called during a call that reaches such a rule; nil, or
@@ -109,16 +115,18 @@ type Options struct {
 
 // Gateway serves agents over MCP and administrators over the admin API.
 type Gateway struct {
-	opt       Options
-	cfg       *Config
-	log       *slog.Logger
-	m         *metrics.Registry
-	stages    gatewayStages
-	now       func() time.Time
-	agents    atomic.Pointer[agentSet]
-	limiter   *ratelimit.Limiter
-	quota     *ratelimit.Quota
-	ruleQuota *platformlimit.Daily // daily limits of tool rules
+	opt    Options
+	cfg    *Config
+	log    *slog.Logger
+	m      *metrics.Registry
+	stages gatewayStages
+	now    func() time.Time
+	agents atomic.Pointer[agentSet]
+	// local holds the rate buckets, the agents' daily quotas and the tool
+	// rules' daily quotas counted in this process; counters is where
+	// calls are counted, local itself unless Options.Counters replaced it.
+	local     *LocalCounters
+	counters  Counters
 	approvals *approval.Store
 	// ownApprovals is set when the gateway opened approvals itself and
 	// so closes it; a store given in Options.Approvals is the caller's.
@@ -234,13 +242,14 @@ func New(opt Options) (*Gateway, error) {
 		opt.StaticKeys, _ = keys.OpenStatic("") // in memory: can't fail
 	}
 	g := &Gateway{opt: opt, cfg: c, log: opt.Log, m: opt.Metrics, now: opt.Now, static: opt.StaticKeys,
-		limiter:   ratelimit.NewLimiter(opt.Now),
-		quota:     ratelimit.NewQuota(opt.Now),
-		ruleQuota: platformlimit.NewDaily(platformlimit.Options{Now: opt.Now}),
+		local:     NewLocalCounters(opt.Now),
 		approvals: approvals, ownApprovals: ownApprovals,
 	}
 	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
 		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
+	if opt.Counters != nil {
+		g.counters = opt.Counters(g.local)
+	}
 	g.waits, g.endWaits = context.WithCancel(context.Background())
 	g.bgCtx, g.bgCancel = context.WithCancel(context.Background())
 	g.listDelay, g.listGap = listChangeDelay, listChangeGap
@@ -407,6 +416,30 @@ func (g *Gateway) limitsFor(agent string) Limits { return g.agents.Load().limits
 
 func (g *Gateway) count(name, labels, help string) { g.m.Counter(name, labels, help).Inc() }
 
+// take counts takes where the gateway counts calls (Counters.Take).
+// Counters other than the gateway's own are given a copy, so the caller's
+// takes stay on its stack and counting in memory allocates nothing.
+func (g *Gateway) take(ctx context.Context, takes ...Take) (int, time.Duration) {
+	if g.counters != nil {
+		return g.counters.Take(ctx, slices.Clone(takes)...)
+	}
+	return g.local.Take(ctx, takes...)
+}
+
+// refund gives back daily takes where the gateway counts calls.
+func (g *Gateway) refund(ctx context.Context, takes ...Take) {
+	if g.counters != nil {
+		g.counters.Refund(ctx, slices.Clone(takes)...)
+		return
+	}
+	g.local.Refund(ctx, takes...)
+}
+
+// LocalCounters returns the counts this gateway keeps in memory. A
+// leader counts its followers' calls in them, so its limits hold for
+// every gateway.
+func (g *Gateway) LocalCounters() *LocalCounters { return g.local }
+
 // Authenticate implements mcp.Handler: it checks the credential and the
 // agent's overall request rate.
 func (g *Gateway) Authenticate(r *http.Request) (any, string, error) {
@@ -433,7 +466,8 @@ func (g *Gateway) Authenticate(r *http.Request) (any, string, error) {
 		}
 		return nil, "", e
 	}
-	if ok, wait := g.limiter.Take(platformlimit.Key("agent", id.AgentID), set.limitsFor(id.AgentID).agent()); !ok {
+	if refused, wait := g.take(r.Context(), Take{Kind: TakeRate, Key: platformlimit.Key("agent", id.AgentID),
+		Rate: set.limitsFor(id.AgentID).agent()}); refused >= 0 {
 		g.count("toolgate_rate_limited_total", `scope="agent"`, "Requests refused by a rate limit.")
 		return nil, "", &mcp.Error{RPC: jsonrpc.NewError(mcp.CodeRateLimited, "rate limit exceeded for agent %s", id.AgentID).
 			WithData(map[string]any{"scope": "agent", "retry_after_ms": wait.Milliseconds()}),
@@ -787,27 +821,30 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		return refuse("invalid_arguments", rpcErr(http.StatusBadRequest, jsonrpc.CodeInvalidParams, nil, "%v", err))
 	}
 
-	if ok, wait := g.limiter.Take(platformlimit.Key("tool", id.AgentID, name), lim.tool()); !ok {
+	// The tool's bucket, then the allowing rule's own limits, counted per
+	// agent and rule. The key names the limits, so a reload that keeps
+	// them keeps the counts.
+	ruleKey := ""
+	rates := []Take{{Kind: TakeRate, Key: platformlimit.Key("tool", id.AgentID, name), Rate: lim.tool()}}
+	if d.Limits != nil {
+		ruleKey = d.Limits.Key(id.AgentID)
+		rates = append(rates, Take{Kind: TakeRate, Key: ruleKey, Rate: d.Limits.Rate})
+	}
+	switch refused, wait := g.take(ctx, rates...); refused {
+	case 0:
 		g.count("toolgate_rate_limited_total", `scope="tool"`, "Requests refused by a rate limit.")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited, map[string]any{"scope": "tool", "retry_after_ms": wait.Milliseconds()},
 			"rate limit exceeded for %s", name)
 		e.RetryAfter = wait
 		return refuse("rate_limited", e)
-	}
-	// The allowing rule's own limits, counted per agent and rule. The key
-	// names the limits, so a reload that keeps them keeps the counts.
-	ruleKey := ""
-	if d.Limits != nil {
-		ruleKey = d.Limits.Key(id.AgentID)
-		if ok, wait := g.limiter.Take(ruleKey, d.Limits.Rate); !ok {
-			g.count("toolgate_rate_limited_total", `scope="rule"`, "Requests refused by a rate limit.")
-			g.count("toolgate_rule_limit_refusals_total", metrics.Labels("rule_id", d.RuleID, "limit", "rate"), ruleRefusalsHelp)
-			e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited,
-				map[string]any{"scope": "rule", "rule_id": d.RuleID, "retry_after_ms": wait.Milliseconds()},
-				"rate limit of rule %s exceeded for %s", d.RuleID, name)
-			e.RetryAfter = wait
-			return refuse("rate_limited", e)
-		}
+	case 1:
+		g.count("toolgate_rate_limited_total", `scope="rule"`, "Requests refused by a rate limit.")
+		g.count("toolgate_rule_limit_refusals_total", metrics.Labels("rule_id", d.RuleID, "limit", "rate"), ruleRefusalsHelp)
+		e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited,
+			map[string]any{"scope": "rule", "rule_id": d.RuleID, "retry_after_ms": wait.Milliseconds()},
+			"rate limit of rule %s exceeded for %s", d.RuleID, name)
+		e.RetryAfter = wait
+		return refuse("rate_limited", e)
 	}
 
 	approvalID := ""
@@ -834,30 +871,30 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		}
 	}
 
-	if ok, wait := g.quota.Take(id.AgentID, lim.DailyQuota); !ok {
+	// The agent's daily quota and the rule's: a call the rule's quota
+	// refuses is given back to the agent's.
+	quotas := []Take{{Kind: TakeQuota, Key: id.AgentID, Limit: lim.DailyQuota}}
+	if d.Limits != nil && d.Limits.Daily > 0 {
+		quotas = append(quotas, Take{Kind: TakeDaily, Key: ruleKey, Limit: d.Limits.Daily, Zone: d.Limits.Zone})
+	}
+	switch refused, wait := g.take(ctx, quotas...); refused {
+	case 0:
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeQuotaExceeded, map[string]any{"limit": lim.DailyQuota},
 			"daily quota of %d calls is used up", lim.DailyQuota)
 		e.RetryAfter = wait
 		return refuse("quota_exceeded", e)
+	case 1:
+		g.count("toolgate_rule_limit_refusals_total", metrics.Labels("rule_id", d.RuleID, "limit", "daily"), ruleRefusalsHelp)
+		e := rpcErr(http.StatusTooManyRequests, mcp.CodeQuotaExceeded,
+			map[string]any{"limit": d.Limits.Daily, "rule_id": d.RuleID},
+			"daily quota of %d calls under rule %s is used up", d.Limits.Daily, d.RuleID)
+		e.RetryAfter = wait
+		return refuse("quota_exceeded", e)
 	}
-	if d.Limits != nil && d.Limits.Daily > 0 {
-		if ok, wait := g.ruleQuota.Take(ruleKey, d.Limits.Daily, d.Limits.Zone); !ok {
-			g.quota.Refund(id.AgentID)
-			g.count("toolgate_rule_limit_refusals_total", metrics.Labels("rule_id", d.RuleID, "limit", "daily"), ruleRefusalsHelp)
-			e := rpcErr(http.StatusTooManyRequests, mcp.CodeQuotaExceeded,
-				map[string]any{"limit": d.Limits.Daily, "rule_id": d.RuleID},
-				"daily quota of %d calls under rule %s is used up", d.Limits.Daily, d.RuleID)
-			e.RetryAfter = wait
-			return refuse("quota_exceeded", e)
-		}
-	}
-	// refund gives back the quotas of a call that was counted and not made.
-	refund := func() {
-		g.quota.Refund(id.AgentID)
-		if d.Limits != nil && d.Limits.Daily > 0 {
-			g.ruleQuota.Refund(ruleKey)
-		}
-	}
+	// refund gives back the quotas of a call that was counted and not
+	// made. It outlives the request's context, which may be what ended
+	// the call.
+	refund := func() { g.refund(context.WithoutCancel(ctx), quotas...) }
 
 	rec["stage"] = "started"
 	if err := g.audit(ctx, "tool_call", rec); err != nil {

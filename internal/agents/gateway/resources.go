@@ -270,14 +270,15 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	}
 	rec["decision"] = "allow"
 	lim := g.limitsFor(id.AgentID)
-	if ok, wait := g.limiter.Take(platformlimit.Key("resource", id.AgentID, upName), lim.tool()); !ok {
+	if refused, wait := g.take(ctx, Take{Kind: TakeRate, Key: platformlimit.Key("resource", id.AgentID, upName), Rate: lim.tool()}); refused >= 0 {
 		g.count("toolgate_rate_limited_total", `scope="resource"`, "Requests refused by a rate limit.")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited, map[string]any{"scope": "resource", "retry_after_ms": wait.Milliseconds()},
 			"rate limit exceeded for resources of %s", upName)
 		e.RetryAfter = wait
 		return refuse("rate_limited", e)
 	}
-	if ok, wait := g.quota.Take(id.AgentID, lim.DailyQuota); !ok {
+	quota := Take{Kind: TakeQuota, Key: id.AgentID, Limit: lim.DailyQuota}
+	if refused, wait := g.take(ctx, quota); refused >= 0 {
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeQuotaExceeded, map[string]any{"limit": lim.DailyQuota},
 			"daily quota of %d calls is used up", lim.DailyQuota)
 		e.RetryAfter = wait
@@ -285,7 +286,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	}
 	rec["stage"] = "started"
 	if err := g.audit(ctx, "resource_read", rec); err != nil {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so reads are refused")
 	}
@@ -299,7 +300,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 		g.count("toolgate_resource_reads_total", metrics.Labels("upstream", upName, "outcome", outcome), "Resource reads by outcome.")
 	}
 	if !u.sem.Acquire(ctx, slotWait) {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		finish("upstream_busy", nil)
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeUpstreamBusy, nil, "upstream %s is at its concurrency limit", upName)
 		e.RetryAfter = time.Second
@@ -308,7 +309,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	defer u.sem.Release()
 	bt, ok, retry := u.br.allow()
 	if !ok {
-		g.quota.Refund(id.AgentID)
+		g.refund(context.WithoutCancel(ctx), quota)
 		finish("upstream_open", nil)
 		return nil, breakerOpenErr(upName, retry)
 	}

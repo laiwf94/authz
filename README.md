@@ -236,7 +236,9 @@ copy of the leader's pins and approvals in memory and serves agents from
 it: a definition it has not seen, a call needing approval and the use of
 a grant go to the leader, so a request opened on one gateway is decided
 once, on the leader's admin API, and its grant runs one call wherever it
-lands. Rate limits and daily quotas are still counted per gateway.
+lands. Rate limits and daily quotas (the agents' and the tool rules') are
+counted on the leader, so a limit holds across every gateway; a follower
+whose leader does not answer counts in its own memory until it does.
 
 ```console
 $ AUTHZ_MCP_DATA_DIR=/var/lib/mcp AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp            # leader

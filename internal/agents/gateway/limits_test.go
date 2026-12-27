@@ -273,9 +273,9 @@ func BenchmarkRuleLimitsScan(b *testing.B) {
 	lim := p.Rules[0].Limits()
 	for i := range 10_000 {
 		agent := "agent-" + strconv.Itoa(i)
-		e.gw.limiter.Take(lim.Key(agent), lim.Rate)
-		e.gw.ruleQuota.Take(lim.Key(agent), lim.Daily, lim.Zone)
-		e.gw.limiter.Take(platformlimit.Key("tool", agent, "fake.echo"), platformlimit.Limit{Rate: 1, Burst: 3})
+		e.gw.local.limiter.Take(lim.Key(agent), lim.Rate)
+		e.gw.local.daily.Take(lim.Key(agent), lim.Daily, lim.Zone)
+		e.gw.local.limiter.Take(platformlimit.Key("tool", agent, "fake.echo"), platformlimit.Limit{Rate: 1, Burst: 3})
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

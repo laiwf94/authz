@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/agents/approval"
+	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/pins"
 	"github.com/laiwf94/authz/internal/platform/replication"
@@ -48,9 +49,9 @@ import (
 // Each endpoint takes POST with one of the replication keys as the bearer
 // token.
 //
-// Rate limits and daily quotas stay per gateway, counted in each
-// process's memory; agent keys issued on the admin API (static-keys.json
-// in state_dir) are each gateway's own as well.
+// Rate limits and daily quotas are counted on the leader for every
+// gateway (LimitsTakePath, limits.go). Agent keys issued on the admin API
+// (static-keys.json in state_dir) are each gateway's own.
 
 // Where a leader takes its followers' writes.
 const (
@@ -128,12 +129,13 @@ const codeTooMany = "too_many"
 // leaderHandler serves the replication stream and the followers' writes
 // in front of the agent handler. The stream sets its own deadline for
 // every write, so the listener's write timeout does not cut it.
-func leaderHandler(agent http.Handler, repl *replication.Server, ds *dataStore, log *slog.Logger) http.Handler {
+func leaderHandler(agent http.Handler, repl *replication.Server, ds *dataStore, counters gateway.Counters, log *slog.Logger) http.Handler {
+	z := &zones{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ReplicationPath:
 			repl.ServeHTTP(w, r)
-		case ApprovalsBeginPath, ApprovalsConsumePath, PinsObservePath:
+		case ApprovalsBeginPath, ApprovalsConsumePath, PinsObservePath, LimitsTakePath, LimitsRefundPath:
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
 				replError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
@@ -142,6 +144,10 @@ func leaderHandler(agent http.Handler, repl *replication.Server, ds *dataStore, 
 			if !repl.Authorized(r) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="replication"`)
 				replError(w, http.StatusUnauthorized, "unauthorized", "missing or unknown replication key")
+				return
+			}
+			if r.URL.Path == LimitsTakePath || r.URL.Path == LimitsRefundPath {
+				leaderLimits(w, r, counters, z)
 				return
 			}
 			leaderWrite(w, r, ds, log)
@@ -300,6 +306,7 @@ func (c *leaderClient) Observe(ctx context.Context, kind pins.Kind, name string,
 // approvals.
 type followed struct {
 	leader    string
+	client    *leaderClient // the follower's writes and limits, sent to the leader
 	run       *replication.Running
 	pins      *pins.Store
 	approvals *approval.Store
@@ -381,6 +388,7 @@ func startFollower(ctx context.Context, follow, key string, acfg approval.Config
 		return fail(fmt.Errorf("the leader's store has not been opened by authz mcp with data_dir: %w", err))
 	}
 	lc := &leaderClient{base: fl.leader, key: key, client: &http.Client{Timeout: approval.DefaultLeaderTimeout}}
+	fl.client = lc
 	if fl.pins, err = pins.OpenFollower(ts, scope, pins.FollowerOptions{Leader: lc}); err != nil {
 		return fail(err)
 	}
