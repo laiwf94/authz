@@ -75,13 +75,27 @@ type breakerTicket struct {
 	probe bool
 }
 
+// breakerChange is a change of state waiting to be reported to onChange.
+type breakerChange struct {
+	from, to breakerState
+	failures int
+	openFor  time.Duration
+}
+
 // breaker is one upstream's circuit breaker. Its clock is the gateway's.
 type breaker struct {
 	now       func() time.Time
 	threshold int
 	base, max time.Duration
-	// onChange is called, without the lock, after each change of state.
+	// onChange is called, without mu held, once for each change of state,
+	// in the order the changes happened.
 	onChange func(from, to breakerState, failures int, openFor time.Duration)
+
+	// Changes are queued under mu and delivered under notifyMu, which
+	// whoever delivers holds while it drains the queue, so a change that
+	// happened later is never reported before one that happened earlier.
+	notifyMu sync.Mutex
+	pending  []breakerChange
 
 	mu        sync.Mutex
 	state     breakerState
@@ -124,9 +138,9 @@ func (b *breaker) allow() (t breakerTicket, ok bool, retry time.Duration) {
 		b.setLocked(breakerHalfOpen)
 		b.probing, b.probeAt = true, now
 		t = breakerTicket{gen: b.gen, probe: true}
-		failures, openFor := b.failures, b.openFor
+		b.queueLocked(from)
 		b.mu.Unlock()
-		b.changed(from, breakerHalfOpen, failures, openFor)
+		b.deliver()
 		return t, true, 0
 	default: // half-open
 		if b.probing && now.Sub(b.probeAt) < probeHold {
@@ -179,11 +193,11 @@ func (b *breaker) done(t breakerTicket, r breakerResult) {
 			b.openLocked()
 		}
 	}
-	to, failures, openFor := b.state, b.failures, b.openFor
-	b.mu.Unlock()
-	if to != from {
-		b.changed(from, to, failures, openFor)
+	if b.state != from {
+		b.queueLocked(from)
 	}
+	b.mu.Unlock()
+	b.deliver()
 }
 
 func (b *breaker) openLocked() {
@@ -197,9 +211,28 @@ func (b *breaker) setLocked(s breakerState) {
 	b.gen++
 }
 
-func (b *breaker) changed(from, to breakerState, failures int, openFor time.Duration) {
+// queueLocked records that the state changed from from to the current one.
+func (b *breaker) queueLocked(from breakerState) {
 	if b.onChange != nil {
-		b.onChange(from, to, failures, openFor)
+		b.pending = append(b.pending, breakerChange{from, b.state, b.failures, b.openFor})
+	}
+}
+
+// deliver reports the queued changes to onChange in order. It runs without
+// mu held, so a slow observer never blocks allow and done.
+func (b *breaker) deliver() {
+	b.notifyMu.Lock()
+	defer b.notifyMu.Unlock()
+	for {
+		b.mu.Lock()
+		if len(b.pending) == 0 {
+			b.mu.Unlock()
+			return
+		}
+		c := b.pending[0]
+		b.pending = b.pending[1:]
+		b.mu.Unlock()
+		b.onChange(c.from, c.to, c.failures, c.openFor)
 	}
 }
 

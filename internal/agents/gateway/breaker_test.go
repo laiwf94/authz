@@ -202,6 +202,62 @@ func TestBreakerStaleResults(t *testing.T) {
 	}
 }
 
+// A change of state is reported after the one before it even when the
+// observer is slow: the later change waits for the earlier to be delivered.
+func TestBreakerReportsChangesInOrder(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var seen []breakerState
+	b := newBreaker(clk.now, BreakerConfig{FailureThreshold: 1, OpenSeconds: 1, MaxOpenSeconds: 4},
+		func(from, to breakerState, failures int, openFor time.Duration) {
+			mu.Lock()
+			first := len(seen) == 0
+			seen = append(seen, to)
+			mu.Unlock()
+			if first {
+				close(entered)
+				<-release
+			}
+		})
+	tk, ok, _ := b.allow()
+	if !ok {
+		t.Fatal("a closed breaker refused a request")
+	}
+	opened := make(chan struct{})
+	go func() {
+		b.done(tk, resultFailure)
+		close(opened)
+	}()
+	<-entered // the opening is being reported, and the observer is held
+
+	clk.add(2 * time.Second)
+	probed := make(chan struct{})
+	go func() {
+		if _, ok, _ := b.allow(); !ok {
+			t.Error("the probe was refused after the open time")
+		}
+		close(probed)
+	}()
+	select {
+	case <-probed:
+		t.Fatal("the half-open change was reported while the opening was still being delivered")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if b.current() != breakerHalfOpen {
+		t.Fatalf("state %s, want half_open: the state must not wait for the observer", b.current())
+	}
+	close(release)
+	<-opened
+	<-probed
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[0] != breakerOpen || seen[1] != breakerHalfOpen {
+		t.Fatalf("reported %v, want [open half_open]", seen)
+	}
+}
+
 // Under concurrent requests, at most one probe is out at a time, every
 // change of state is reported once and in an order the state machine
 // allows, and the breaker ends where the last results put it.
