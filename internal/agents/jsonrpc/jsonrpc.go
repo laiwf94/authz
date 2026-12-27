@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -119,8 +120,14 @@ type wire struct {
 // Decode parses one message. On failure it returns a JSON-RPC error with the
 // code a server should answer with, and the message's ID when it was readable
 // (so the error response can carry it).
+//
+// Member names are matched exactly, as JSON-RPC defines them. A member whose
+// name differs from one of them only in case ("Method", "ID") is refused:
+// encoding/json would have read it in place of the real member, and a
+// case-sensitive upstream would not, so the two would act on different
+// messages.
 func Decode(data []byte) (*Message, json.RawMessage, *Error) {
-	data = bytes.TrimSpace(data)
+	data = trimSpace(data)
 	if len(data) == 0 {
 		return nil, nil, NewError(CodeParseError, "empty body")
 	}
@@ -138,6 +145,9 @@ func Decode(data []byte) (*Message, json.RawMessage, *Error) {
 	}
 	if data[0] != '{' {
 		return nil, nil, NewError(CodeInvalidRequest, "a message must be a JSON object")
+	}
+	if err := checkMemberNames(data, messageMembers); err != nil {
+		return nil, nil, err
 	}
 	var w wire
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -193,6 +203,11 @@ func Decode(data []byte) (*Message, json.RawMessage, *Error) {
 		m.Result = w.Result
 		return m, m.ID, nil
 	}
+	if w.Error[0] == '{' {
+		if err := checkMemberNames(w.Error, errorMembers); err != nil {
+			return nil, m.ID, err
+		}
+	}
 	var e struct {
 		Code    *int    `json:"code"`
 		Message *string `json:"message"`
@@ -205,6 +220,36 @@ func Decode(data []byte) (*Message, json.RawMessage, *Error) {
 	}
 	m.Error = &Error{Code: *e.Code, Message: *e.Message, Data: e.Data}
 	return m, m.ID, nil
+}
+
+// The members of a message and of an error object.
+var (
+	messageMembers = []string{"jsonrpc", "id", "method", "params", "result", "error"}
+	errorMembers   = []string{"code", "message", "data"}
+)
+
+// checkMemberNames refuses a member of the JSON object obj whose name is not
+// one of names but equals one of them with case folded, the way encoding/json
+// matches struct fields. obj has passed CheckStructure.
+func checkMemberNames(obj []byte, names []string) *Error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(obj, &members); err != nil {
+		return NewError(CodeInvalidRequest, "invalid message: %v", err)
+	}
+	for k := range members {
+		for _, n := range names {
+			if k != n && strings.EqualFold(k, n) {
+				return NewError(CodeInvalidRequest, "member %q is not %q: member names are case-sensitive", k, n)
+			}
+		}
+	}
+	return nil
+}
+
+// trimSpace removes the whitespace JSON allows around a value (space, tab,
+// line feed and carriage return) and no other.
+func trimSpace(b []byte) []byte {
+	return bytes.Trim(b, " \t\n\r")
 }
 
 // checkID validates a request ID: a string or an integer, never null.
