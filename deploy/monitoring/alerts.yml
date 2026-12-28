@@ -85,6 +85,15 @@ groups:
         annotations:
           summary: Audit records could not be written.
           description: The MCP gateway refuses tool calls while its audit log is unavailable.
+      - alert: AuthzFollowerLagging
+        expr: |
+          max(grantd_replication_lag_seconds) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: A follower of the authorization API is more than 30 s behind its leader.
+          description: Its reads answer from an older revision; with follow_max_lag set, its /readyz fails. Check that it reaches the leader's /v1/replication.
 
   - name: authz-mcp
     rules:

@@ -193,14 +193,21 @@ to `GRANTD_FOLLOW_WAIT` (default 500ms, `0s` to skip the wait) for the
 stream to bring it. If the stream does not, the read is answered `307`
 with code `follower_behind` and `Location` set to the same path on the
 leader. A `fully_consistent` read goes to the leader at once. Every write is answered `307` with `Location` set to the same path
-on the leader. `/readyz` reports `"role": "follower"`, the leader and the
-revision the follower has applied. The follower starts listening once it
+on the leader. `/readyz` reports `"role": "follower"`, the leader, the
+revision the follower has applied, and how far behind the leader it is:
+`lag_revisions`, and `lag_seconds`, which is how long ago the leader was
+last known to be at a revision the follower holds. The same figures are
+in `grantd_replication_lag_revisions` and
+`grantd_replication_lag_seconds`. Set `GRANTD_FOLLOW_MAX_LAG` (for
+example `30s`; at least `2s`) and `/readyz` answers `503` while the
+follower is further behind than that. `/healthz` stays `200`. The
+default, `0s`, never fails readiness for lag. The follower starts listening once it
 has caught up with the leader's head. It stops if the leader refuses its
 key. With `GRANTD_STORAGE=disk` and a `GRANTD_DATA_DIR` of its own, the
 follower keeps its copy there instead of in memory, so a restart streams
 on from where the copy stopped and downloads a checkpoint only if the
 leader has moved past its retention window in the meantime. In the
-configuration file these are `follow`, `follow_wait` and `replication_keys` in `serve`.
+configuration file these are `follow`, `follow_wait`, `follow_max_lag` and `replication_keys` in `serve`.
 
 ```console
 $ GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz GRANTD_TOKEN_KEY=$TK \

@@ -31,6 +31,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/ratelimit"
+	"github.com/laiwf94/authz/internal/platform/replication"
 )
 
 // Request limits.
@@ -113,6 +114,20 @@ type Config struct {
 	// revision before redirecting it. 0 means DefaultFollowerWait and a
 	// negative value redirects at once. It is not used on a leader.
 	FollowerWait time.Duration
+	// Lag, on a follower, is how far it is behind its leader
+	// (replication.Follower.Lag). /readyz and /healthz report it as
+	// lag_revisions, counted in the replicated log's revisions (a store
+	// revision can take more than one), and lag_seconds; the metrics as
+	// grantd_replication_lag_revisions, grantd_replication_lag_seconds,
+	// grantd_replication_applied_revision and
+	// grantd_replication_leader_head_revision.
+	Lag *replication.Lag
+	// MaxLag, with Lag, is how far behind its leader the follower may be
+	// before /readyz answers 503 with status "replication lag", so a load
+	// balancer sends its reads elsewhere until it catches up. /healthz is
+	// not failed by lag: a follower that lags is alive and catching up.
+	// 0 means no limit.
+	MaxLag time.Duration
 }
 
 // Server is the HTTP API.
@@ -131,6 +146,8 @@ type Server struct {
 	quantum time.Duration
 	timeout time.Duration
 	leader  string
+	lag     *replication.Lag
+	maxLag  time.Duration
 	mux     *http.ServeMux
 	// followWait is how long a follower holds a read for a newer revision;
 	// 0 or less redirects it at once.
@@ -147,7 +164,8 @@ func New(cfg Config) (*Server, error) {
 		return nil, errors.New("api: store and token issuer are required")
 	}
 	s := &Server{st: cfg.Store, tokens: cfg.Tokens, log: cfg.Logger, m: cfg.Metrics,
-		quantum: cfg.Quantum, timeout: cfg.Timeout, audit: cfg.Audit, limit: cfg.KeyLimit, leader: strings.TrimSuffix(cfg.Leader, "/")}
+		quantum: cfg.Quantum, timeout: cfg.Timeout, audit: cfg.Audit, limit: cfg.KeyLimit, leader: strings.TrimSuffix(cfg.Leader, "/"),
+		lag: cfg.Lag, maxLag: cfg.MaxLag}
 	if cfg.AuditChecks {
 		if cfg.Audit == nil {
 			return nil, errors.New("api: AuditChecks needs an audit log")
@@ -192,10 +210,13 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.eng = eng
 	s.m.Gauge("grantd_head_revision", "Newest committed revision.", func() float64 { return float64(cfg.Store.Head()) })
+	if s.lag != nil {
+		s.lag.Register(s.m, "grantd")
+	}
 
 	s.mux = http.NewServeMux()
 	s.route("GET /healthz", s.healthz, false)
-	s.route("GET /readyz", s.healthz, false)
+	s.route("GET /readyz", s.readyz, false)
 	s.route("GET /metrics", s.metricsHandler, true)
 	s.route("GET /v1/schema", s.getSchema, true)
 	s.route("PUT /v1/schema", s.leaderOnly(s.putSchema), true)
@@ -554,18 +575,48 @@ func (s *Server) quantizedHead() store.Revision {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) error {
+	s.health(w, false)
+	return nil
+}
+
+// readyz is healthz, and on a follower with MaxLag also fails when the
+// follower is further behind its leader than that.
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) error {
+	s.health(w, true)
+	return nil
+}
+
+func (s *Server) health(w http.ResponseWriter, ready bool) {
 	body := map[string]any{"status": "ok", "revision": strconv.FormatUint(uint64(s.st.Head()), 10)}
 	if s.leader != "" {
 		// The revision is the newest one the follower has applied.
 		body["role"], body["leader"] = "follower", s.leader
 	}
-	if s.audit != nil && !s.audit.Healthy() {
-		body["status"] = "audit log unavailable"
-		writeJSON(w, http.StatusServiceUnavailable, body)
-		return nil
+	var lagErr error
+	if s.lag != nil {
+		limit := time.Duration(0)
+		if ready {
+			limit = s.maxLag
+		}
+		var st replication.LagStatus
+		st, lagErr = s.lag.Check(limit)
+		body["lag_revisions"] = st.Revisions
+		body["lag_seconds"] = st.Behind.Seconds()
+		if s.maxLag > 0 {
+			body["max_lag_seconds"] = s.maxLag.Seconds()
+		}
 	}
-	writeJSON(w, http.StatusOK, body)
-	return nil
+	switch {
+	case s.audit != nil && !s.audit.Healthy():
+		body["status"] = "audit log unavailable"
+	case lagErr != nil:
+		body["status"] = "replication lag"
+		body["error"] = lagErr.Error()
+	default:
+		writeJSON(w, http.StatusOK, body)
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, body)
 }
 
 // leaderOnly is h on a leader. On a follower it redirects the write to

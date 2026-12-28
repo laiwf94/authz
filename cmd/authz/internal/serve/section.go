@@ -112,6 +112,13 @@ type Settings struct {
 	// read goes to the leader at once. 0s redirects at once; at most 1m.
 	// A leader does not use it.
 	FollowWait pcfg.Duration `json:"follow_wait"`
+	// FollowMaxLag is GRANTD_FOLLOW_MAX_LAG: on a follower, how far
+	// behind its leader it may be, in time, before /readyz answers 503,
+	// so a load balancer stops sending it reads until it catches up. The
+	// lag is how long ago the leader was last known to be at a revision
+	// the follower has applied (grantd_replication_lag_seconds). 0s, the
+	// default, never fails readiness for lag; otherwise at least 2s.
+	FollowMaxLag pcfg.Duration `json:"follow_max_lag"`
 	// ReplicationKeys is GRANTD_REPLICATION_KEYS: comma-separated bearer
 	// keys, each at least 16 characters. On a leader (storage "disk") the
 	// keys followers may present to stream its store from /v1/replication;
@@ -240,7 +247,7 @@ func checkSettings(s *Settings, c *pcfg.Checker) {
 	}
 	checkHTTP(s, c)
 	for _, p := range replicationProblems(strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value()), s.Storage, s.DataDir,
-		s.TokenKey.IsSet(), s.KeysFile, len(s.Events.Subscriptions) > 0) {
+		s.TokenKey.IsSet(), s.KeysFile, len(s.Events.Subscriptions) > 0, time.Duration(s.FollowMaxLag)) {
 		c.Errorf(c.Field(p.field), "%s", p.msg)
 	}
 }
@@ -303,6 +310,7 @@ func settingsConfig(s *Settings) (config, error) {
 	c.http = httpserver.Options{TLS: s.tlsFiles(), DrainDelay: time.Duration(s.DrainDelay), DrainTimeout: time.Duration(s.DrainTimeout)}
 	c.follow, c.replKeys = strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value())
 	c.followWait = time.Duration(s.FollowWait)
+	c.followMaxLag = time.Duration(s.FollowMaxLag)
 	if s.KeyRate > 0 {
 		c.keyLimit = ratelimit.Limit{Rate: s.KeyRate, Burst: int(min(math.Ceil(s.KeyRate), math.MaxInt32))}
 		if s.KeyBurst > 0 {

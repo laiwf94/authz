@@ -48,6 +48,12 @@ func registerPlatform(r *Registry, stages []string) {
 		"authz_events_lag_seconds", "authz_events_lag_bound_seconds", "authz_events_lag_exceeded"} {
 		r.GaugeSeries(n, Labels("subscription", "siem"), "Per subscription.")
 	}
+	// internal/platform/replication, which imports this package: a
+	// follower's lag behind its leader (Lag.Register).
+	for _, n := range []string{"grantd_replication_lag_revisions", "grantd_replication_lag_seconds",
+		"grantd_replication_applied_revision", "grantd_replication_leader_head_revision"} {
+		r.Gauge(n, "A follower's lag.", func() float64 { return 0 })
+	}
 	r.LimitFamily("toolgate_rate_limited_total", 1)
 	r.Counter("toolgate_rate_limited_total", `scope="overflowed"`, "Requests refused by a rate limit.")
 }

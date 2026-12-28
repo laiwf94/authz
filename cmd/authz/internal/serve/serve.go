@@ -59,6 +59,9 @@
 //	                   newer than the follower's revision waits for the stream
 //	                   before it is redirected to the leader (default 500ms, at
 //	                   most 1m; 0s redirects at once)
+//	GRANTD_FOLLOW_MAX_LAG on a follower, how far behind its leader it may be
+//	                   before /readyz answers 503 (default 0s: no limit;
+//	                   otherwise at least 2s)
 //
 // GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can instead
 // be read from the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE
@@ -181,6 +184,9 @@ Without a file, configuration comes from the environment, as grantd's did:
                      newer than the follower's revision waits for the stream
                      before it is redirected to the leader (default 500ms, at
                      most 1m; 0s redirects at once)
+  GRANTD_FOLLOW_MAX_LAG on a follower, how far behind its leader it may be
+                     before /readyz answers 503 (default 0s: no limit;
+                     otherwise at least 2s)
 
 GRANTD_API_KEYS, GRANTD_TOKEN_KEY and GRANTD_REPLICATION_KEYS can be read from
 the file named by GRANTD_API_KEYS_FILE, GRANTD_TOKEN_KEY_FILE or
@@ -260,28 +266,29 @@ func Check(getenv func(string) string) []error {
 }
 
 type config struct {
-	addr        string
-	dataDir     string
-	storage     string // GRANTD_STORAGE: StorageLog or StorageDisk
-	apiKeys     []string
-	tokenKey    []byte      // signs consistency tokens
-	oldTokens   [][]byte    // the rest of GRANTD_TOKEN_KEY: verify only
-	keysFile    string      // GRANTD_KEYS_FILE: tokens on its consistency ring instead
-	tokenPolicy keys.Policy // GRANTD_TOKEN_ROTATE_EVERY and _OVERLAP
-	cacheSize   int
-	retention   store.Revision
-	logLevel    slog.Level
-	auditLog    string
-	auditChk    bool           // GRANTD_AUDIT_CHECKS
-	auditRot    audit.Rotation // GRANTD_AUDIT_ROTATE_BYTES and _AGE
-	auditShip   part.AuditShip // GRANTD_AUDIT_SHIP_*
-	events      eventsConfig   // $.serve.events; none from the environment
-	keyLimit    ratelimit.Limit
-	maxPending  int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
-	http        httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
-	follow      string             // GRANTD_FOLLOW: the leader's base URL; set on a follower
-	followWait  time.Duration      // GRANTD_FOLLOW_WAIT; 0 redirects a read for a newer revision at once
-	replKeys    []string           // GRANTD_REPLICATION_KEYS
+	addr         string
+	dataDir      string
+	storage      string // GRANTD_STORAGE: StorageLog or StorageDisk
+	apiKeys      []string
+	tokenKey     []byte      // signs consistency tokens
+	oldTokens    [][]byte    // the rest of GRANTD_TOKEN_KEY: verify only
+	keysFile     string      // GRANTD_KEYS_FILE: tokens on its consistency ring instead
+	tokenPolicy  keys.Policy // GRANTD_TOKEN_ROTATE_EVERY and _OVERLAP
+	cacheSize    int
+	retention    store.Revision
+	logLevel     slog.Level
+	auditLog     string
+	auditChk     bool           // GRANTD_AUDIT_CHECKS
+	auditRot     audit.Rotation // GRANTD_AUDIT_ROTATE_BYTES and _AGE
+	auditShip    part.AuditShip // GRANTD_AUDIT_SHIP_*
+	events       eventsConfig   // $.serve.events; none from the environment
+	keyLimit     ratelimit.Limit
+	maxPending   int                // GRANTD_MAX_PENDING_WRITES; -1 is no limit
+	http         httpserver.Options // GRANTD_TLS_* and GRANTD_DRAIN_*
+	follow       string             // GRANTD_FOLLOW: the leader's base URL; set on a follower
+	followWait   time.Duration      // GRANTD_FOLLOW_WAIT; 0 redirects a read for a newer revision at once
+	followMaxLag time.Duration      // GRANTD_FOLLOW_MAX_LAG; 0 never fails readiness for lag
+	replKeys     []string           // GRANTD_REPLICATION_KEYS
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -410,8 +417,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.followWait = d
 	}
+	if v := getenv("GRANTD_FOLLOW_MAX_LAG"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return c, fmt.Errorf("GRANTD_FOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least %v", MinFollowMaxLag)
+		}
+		c.followMaxLag = d
+	}
 	c.replKeys = splitList(getenv("GRANTD_REPLICATION_KEYS"))
-	for _, p := range replicationProblems(c.follow, c.replKeys, c.storage, c.dataDir, c.tokenKey != nil, c.keysFile, false) {
+	for _, p := range replicationProblems(c.follow, c.replKeys, c.storage, c.dataDir, c.tokenKey != nil, c.keysFile, false, c.followMaxLag) {
 		return c, fmt.Errorf("%s: %s", envNames[p.field], p.msg)
 	}
 	return c, nil
@@ -700,7 +714,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
 		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit,
-		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow), FollowerWait: followerWait(cfg.followWait)})
+		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow), FollowerWait: followerWait(cfg.followWait), Lag: followed.lag(), MaxLag: cfg.followMaxLag})
 	if err != nil {
 		return err
 	}

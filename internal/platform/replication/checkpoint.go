@@ -138,7 +138,7 @@ type Follower struct {
 	// or diskstore.Restore into a new directory). Required.
 	Restore func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error)
 	// OnFrame, when set, sees every frame of the stream after it is
-	// applied: a follower reads its lag from the heartbeats.
+	// applied, and after Lag has taken it in.
 	OnFrame func(Frame)
 	// OnCheckpoint, when set, is told of every checkpoint restored: its
 	// revision and how long the download and restore took.
@@ -146,11 +146,23 @@ type Follower struct {
 
 	mu    sync.RWMutex
 	store storage.MVCC
+
+	lagOnce sync.Once
+	lag     *Lag
 }
 
 // NewFollower returns a follower of c that starts with store.
 func NewFollower(c *Client, store storage.MVCC, restore func(storage.Revision, iter.Seq2[storage.Item, error]) (storage.MVCC, error)) *Follower {
 	return &Follower{Client: c, Restore: restore, store: store}
+}
+
+// Lag is how far the follower is behind its leader. It starts at the
+// revision the follower's store holds when Lag or Run is first called,
+// and Run keeps it up to date from the stream's heartbeats, changes and
+// checkpoints.
+func (f *Follower) Lag() *Lag {
+	f.lagOnce.Do(func() { f.lag = newLag(f.Store().Head(), time.Now) })
+	return f.lag
 }
 
 // Store is the store the follower applies to now.
@@ -168,13 +180,18 @@ func (f *Follower) Store() storage.MVCC {
 // download is asked for again with backoff.
 func (f *Follower) Run(ctx context.Context) error {
 	backoff := f.Client.minBackoff()
+	lag := f.Lag()
 	for {
 		st := f.Store()
 		_, err := f.Client.Follow(ctx, st.Head(), func(fr Frame) error {
-			if fr.Kind == FrameChange {
+			switch fr.Kind {
+			case FrameChange:
 				if err := Apply(st, fr.Change); err != nil {
 					return err
 				}
+				lag.apply(fr.Change.Revision)
+			case FrameHeartbeat:
+				lag.heartbeat(fr.Heartbeat.Head)
 			}
 			if f.OnFrame != nil {
 				f.OnFrame(fr)
@@ -233,6 +250,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		f.store = fresh
 		f.mu.Unlock()
 		old.Close()
+		lag.apply(rev)
 		if f.OnCheckpoint != nil {
 			f.OnCheckpoint(rev, time.Since(start))
 		}

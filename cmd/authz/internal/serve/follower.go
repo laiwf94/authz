@@ -45,6 +45,7 @@ type replProblem struct{ field, msg string }
 // envNames are the GRANTD_ variables of the section fields a problem names.
 var envNames = map[string]string{
 	"follow":           "GRANTD_FOLLOW",
+	"follow_max_lag":   "GRANTD_FOLLOW_MAX_LAG",
 	"replication_keys": "GRANTD_REPLICATION_KEYS",
 	"data_dir":         "GRANTD_DATA_DIR",
 	"token_key":        "GRANTD_TOKEN_KEY",
@@ -55,14 +56,20 @@ var envNames = map[string]string{
 
 // replicationProblems applies the rules of the replication settings, for
 // the environment and the section alike.
-func replicationProblems(follow string, keys []string, storageKind, dataDir string, tokenKey bool, keysFile string, events bool) []replProblem {
+func replicationProblems(follow string, keys []string, storageKind, dataDir string, tokenKey bool, keysFile string, events bool, maxLag time.Duration) []replProblem {
 	var out []replProblem
 	for i, k := range keys {
 		if len(k) < api.MinKeyLength {
 			out = append(out, replProblem{"replication_keys", fmt.Sprintf("key %d is %d characters; each key must be at least %d", i+1, len(k), api.MinKeyLength)})
 		}
 	}
+	if maxLag != 0 && maxLag < MinFollowMaxLag {
+		out = append(out, replProblem{"follow_max_lag", fmt.Sprintf("must be 0s (no limit) or at least %v, twice the leader's heartbeat", MinFollowMaxLag)})
+	}
 	if follow == "" {
+		if maxLag != 0 {
+			out = append(out, replProblem{"follow_max_lag", "only a follower lags behind a leader; it needs follow"})
+		}
 		if len(keys) > 0 && (storageKind != StorageDisk || dataDir == "") {
 			out = append(out, replProblem{"replication_keys", fmt.Sprintf("a leader serves its replication stream from a disk store; it needs storage %q and data_dir", StorageDisk)})
 		}
@@ -91,6 +98,11 @@ func replicationProblems(follow string, keys []string, storageKind, dataDir stri
 // MaxFollowWait is the longest follow_wait: a read held longer would
 // outlast most clients' own deadlines.
 const MaxFollowWait = time.Minute
+
+// MinFollowMaxLag is the shortest follow_max_lag other than 0s: a
+// follower that keeps up reads up to one heartbeat (a second) behind, so a
+// shorter limit would fail its readiness between heartbeats.
+const MinFollowMaxLag = 2 * replication.DefaultHeartbeat
 
 // followerWait is api.Config.FollowerWait for a follow_wait of d, where
 // 0 means redirect at once.
@@ -150,6 +162,14 @@ type follower struct {
 	replica *diskstore.Replica   // the copy's directory; nil in memory
 	st      *store.Store
 	done    <-chan struct{} // closed when the stream stops
+}
+
+// lag is how far the follower is behind its leader; nil on a leader.
+func (fl *follower) lag() *replication.Lag {
+	if fl == nil {
+		return nil
+	}
+	return fl.f.Lag()
 }
 
 // err is why the stream stopped, once done is closed.

@@ -1361,6 +1361,62 @@ the reads answered or refused at once; and `serve.TestFollower` reads
 each new write's token on a streaming follower and sees a read past the
 head redirected once the leader is gone.
 
+**Lag.** Every `replication.Follower` keeps a `Lag` (`Follower.Lag`),
+fed from the frames `Run` applies. In revisions, the lag is the leader's
+newest head the follower has heard of, from heartbeats and changes, less
+the revision it has applied. These are revisions of the replicated log,
+and a store revision can take more than one. In time, it is how long ago
+the leader was last known to be at a revision the follower has applied.
+A heartbeat says the leader's head when the leader sent it, so once the
+follower has applied that head its copy is at least as new as the leader
+was then. The heartbeats still ahead of the follower wait in a queue of
+64. A follower further behind drops the oldest, so its lag reads a little
+high until it catches up, never low. A checkpoint counts as applying its
+revision.
+
+The time is the follower's own clock, read when each heartbeat arrived,
+so skew between the two clocks never shows as lag. With the leader's
+heartbeat every second, a follower that keeps up reads under about a
+second. One whose stream is cut reads the time since it last heard the
+leader, and the figure keeps rising while the cut lasts, even with no
+writes on the leader.
+
+serve gives the lag to the API (`Config.Lag`). The API reports it as
+`lag_revisions` and `lag_seconds` on `/readyz` and `/healthz`, and as
+`grantd_replication_lag_revisions`, `grantd_replication_lag_seconds`,
+`grantd_replication_applied_revision` and
+`grantd_replication_leader_head_revision`, read once per scrape. With
+`follow_max_lag` (`GRANTD_FOLLOW_MAX_LAG`) set, `/readyz` answers 503
+with status `replication lag` while the follower is further behind than
+that, so a load balancer sends reads to another replica or to the
+leader. `/healthz` stays 200: a lagging follower is alive and catching
+up. The default `0s` never fails readiness for lag, so a leader that goes
+down does not take every follower out of rotation unless the operator
+chose that. A limit under 2s, twice the heartbeat, is refused, because
+it would fail between heartbeats.
+
+`deploy/monitoring/alerts.yml` adds `AuthzFollowerLagging`, which fires
+when a follower has been more than 30 s behind for 5 minutes. The
+gateway and mcp followers keep the same `Lag`; reporting it there is a
+task of its own.
+
+`replication.TestLagFromHeartbeats` walks a lag on a fake clock through
+these steps:
+- catching up;
+- heartbeats ahead of the follower;
+- applying past them one at a time and several at once;
+- a cut stream;
+- a heartbeat behind the applied head;
+- a clock that steps back.
+
+`TestLagDropsTheOldestPendingHeartbeat` covers the queue bound, and
+`TestLagCheck` and `TestLagGauges` cover the readiness check and the
+gauges. `TestFollowerReportsItsLag` runs a follower over HTTP through a
+cut stream and a catch-up from a checkpoint. `serve.TestFollowerLag`
+checks the figures on `/readyz` and `/metrics`, then stops the leader
+and waits for `/readyz` to fail while `/healthz` and checks still
+answer.
+
 ### Gateway followers
 
 A forward-auth replica answers `/auth` beside the proxy from the leader's

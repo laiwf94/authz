@@ -649,3 +649,147 @@ func TestFollowWaitZero(t *testing.T) {
 		t.Errorf("redirected after %v with a wait of 0s", d)
 	}
 }
+
+// TestFollowerLag: a follower reports how far behind its leader it is on
+// /readyz, /healthz and /metrics, and with GRANTD_FOLLOW_MAX_LAG its
+// /readyz answers 503 once its leader has been gone for longer than that,
+// while /healthz stays 200.
+func TestFollowerLag(t *testing.T) {
+	leader, stopLeader := serveDisk(t, t.TempDir(), map[string]string{"GRANTD_REPLICATION_KEYS": replKey})
+	stopped := false
+	defer func() {
+		if !stopped {
+			stopLeader()
+		}
+	}()
+	sb, _ := json.Marshal(map[string]string{"schema": "definition user {}\ndefinition doc { relation viewer: user\n permission view = viewer }"})
+	if code, out := call(t, leader, "PUT", "/v1/schema", string(sb)); code != 200 {
+		t.Fatalf("schema: %d %v", code, out)
+	}
+	written(t, leader, `{"updates":[{"op":"touch","relationship":"doc:d#viewer@user:u"}]}`)
+	_, lh := call(t, leader, "GET", "/readyz", "")
+	if _, ok := lh["lag_seconds"]; ok {
+		t.Fatalf("leader reports a lag: %v", lh)
+	}
+	if v := metric(t, leader, "grantd_replication_lag_seconds"); v != "" {
+		t.Fatalf("leader has a lag gauge: %s", v)
+	}
+	follower, _, stopFollower := serveFollower(t, leader, map[string]string{"GRANTD_FOLLOW_MAX_LAG": "2s"})
+	defer stopFollower()
+	head := fmt.Sprint(lh["revision"])
+	h := waitRevision(t, follower, head)
+	if h["status"] != "ok" || h["lag_revisions"] != float64(0) || h["max_lag_seconds"] != float64(2) {
+		t.Fatalf("follower readyz: %v", h)
+	}
+	if s, ok := h["lag_seconds"].(float64); !ok || s < 0 || s > 2 {
+		t.Fatalf("follower readyz lag_seconds: %v", h)
+	}
+	// The gauges count the replicated log's revisions, of which a store
+	// revision can take more than one.
+	if got := metric(t, follower, "grantd_replication_lag_revisions"); got != "0" {
+		t.Errorf("grantd_replication_lag_revisions = %q", got)
+	}
+	applied, lhead := metric(t, follower, "grantd_replication_applied_revision"), metric(t, follower, "grantd_replication_leader_head_revision")
+	if n, err := strconv.Atoi(applied); err != nil || n < 2 || applied != lhead {
+		t.Errorf("applied revision %q, leader head %q", applied, lhead)
+	}
+	if metric(t, follower, "grantd_replication_lag_seconds") == "" {
+		t.Error("no grantd_replication_lag_seconds on the follower")
+	}
+
+	// The leader goes away: the follower keeps serving what it has, alive,
+	// but once it has heard nothing for over 2s it is not ready.
+	stopLeader()
+	stopped = true
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		code, h := call(t, follower, "GET", "/readyz", "")
+		if code == http.StatusServiceUnavailable {
+			if h["status"] != "replication lag" || !strings.Contains(fmt.Sprint(h["error"]), "more than 2s") || h["revision"] != head {
+				t.Fatalf("follower readyz: %d %v", code, h)
+			}
+			if s, _ := h["lag_seconds"].(float64); s <= 2 {
+				t.Fatalf("not ready at %vs of lag", s)
+			}
+			break
+		}
+		if code != 200 || time.Now().After(deadline) {
+			t.Fatalf("follower readyz: %d %v", code, h)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	code, h := call(t, follower, "GET", "/healthz", "")
+	if code != 200 || h["status"] != "ok" {
+		t.Fatalf("follower healthz with its leader gone: %d %v", code, h)
+	}
+	if s, _ := h["lag_seconds"].(float64); s <= 2 {
+		t.Fatalf("healthz lag_seconds: %v", h)
+	}
+	if code, _ := call(t, follower, "POST", "/v1/check", `{"resource":"doc:d","permission":"view","subject":"user:u"}`); code != 200 {
+		t.Fatalf("check on a lagging follower: %d", code)
+	}
+}
+
+// GRANTD_FOLLOW_MAX_LAG and follow_max_lag: 0s by default, otherwise at
+// least 2s, and only with follow.
+func TestFollowMaxLagConfig(t *testing.T) {
+	base := func(kv ...string) map[string]string {
+		e := map[string]string{"GRANTD_API_KEYS": storageKey, "GRANTD_TOKEN_KEY": key,
+			"GRANTD_FOLLOW": "http://leader:8080", "GRANTD_REPLICATION_KEYS": replKey}
+		for i := 0; i < len(kv); i += 2 {
+			e[kv[i]] = kv[i+1]
+		}
+		return e
+	}
+	for v, want := range map[string]time.Duration{"": 0, "0s": 0, "2s": 2 * time.Second, "1m": time.Minute} {
+		cfg, err := loadConfig(env(base("GRANTD_FOLLOW_MAX_LAG", v)))
+		if err != nil || cfg.followMaxLag != want {
+			t.Errorf("%q: %v %v, want %v", v, cfg.followMaxLag, err, want)
+		}
+	}
+	for v, want := range map[string]string{
+		"-1s":  "GRANTD_FOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least 2s",
+		"soon": "GRANTD_FOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least 2s",
+		"1s":   "GRANTD_FOLLOW_MAX_LAG: must be 0s (no limit) or at least 2s, twice the leader's heartbeat",
+	} {
+		e := base("GRANTD_FOLLOW_MAX_LAG", v)
+		if _, err := loadConfig(env(e)); err == nil || err.Error() != want {
+			t.Errorf("%q: err = %v", v, err)
+		}
+		if errs := Check(env(e)); len(errs) != 1 || errs[0].Error() != want {
+			t.Errorf("Check %q: %v", v, errs)
+		}
+	}
+	leaderEnv := map[string]string{"GRANTD_API_KEYS": storageKey, "GRANTD_FOLLOW_MAX_LAG": "5s"}
+	const leaderWant = "GRANTD_FOLLOW_MAX_LAG: only a follower lags behind a leader; it needs follow"
+	if _, err := loadConfig(env(leaderEnv)); err == nil || err.Error() != leaderWant {
+		t.Errorf("without follow: %v", err)
+	}
+
+	sc := pcfg.MustSchema(Section())
+	const follow = `"follow": "http://leader:8080"`
+	for doc, want := range map[string]string{
+		`{` + follow + `, "follow_max_lag": "0s"}`:  "",
+		`{` + follow + `, "follow_max_lag": "10s"}`: "",
+		`{` + follow + `, "follow_max_lag": "1s"}`:  "$.serve.follow_max_lag: must be 0s (no limit) or at least 2s",
+		`{` + follow + `, "follow_max_lag": "-3s"}`: "$.serve.follow_max_lag: ",
+		`{"follow_max_lag": "10s"}`:                 "$.serve.follow_max_lag: only a follower lags behind a leader",
+	} {
+		r := sc.Check([]byte(`{"version": 1, "serve": `+doc+`}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "AUTHZ_SERVE_REPLICATION_KEYS=" + replKey, "AUTHZ_SERVE_TOKEN_KEY=" + key})
+		if got := fmt.Sprint(r.Problems.Err()); (want == "" && got != "<nil>") || (want != "" && !strings.Contains(got, want)) {
+			t.Errorf("%s: %s, want %q", doc, got, want)
+		}
+	}
+	r := sc.Check([]byte(`{"version": 1, "serve": {`+follow+`, "follow_max_lag": "7s"}}`), []string{"AUTHZ_SERVE_API_KEYS=" + sectionKey, "AUTHZ_SERVE_REPLICATION_KEYS=" + replKey, "AUTHZ_SERVE_TOKEN_KEY=" + key})
+	got, err := settingsConfig(pcfg.Get[Settings](r.Config, SectionName))
+	if err != nil || got.followMaxLag != 7*time.Second {
+		t.Fatalf("section: %v %v", got.followMaxLag, err)
+	}
+
+	a := config{followMaxLag: time.Second}
+	b := a
+	b.followMaxLag = 0
+	if got := restartOnly(a, b); !reflect.DeepEqual(got, []string{"follow_max_lag"}) {
+		t.Fatalf("restartOnly: %q", got)
+	}
+}
