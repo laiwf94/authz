@@ -51,6 +51,10 @@ const (
 	RevalidateGrace       = "grace"
 )
 
+// ProviderPassword signs in the users of the tenant's own directory with
+// a username and password on a hosted page (docs/DIRECTORY.md).
+const ProviderPassword = "password"
+
 var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // Duration is a time.Duration written as a Go duration string ("8h"). It
@@ -656,8 +660,10 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 			p.Introspection.validate(path+".introspection", pc)
 		case ProviderSAML:
 			p.validateSAML(path, pc)
+		case ProviderPassword:
+			p.validatePassword(path, pc)
 		default:
-			pc.Errorf(path+".type", "must be %q or %q", ProviderOIDC, ProviderSAML)
+			pc.Errorf(path+".type", "must be %q or %q, or %q for the directory's users", ProviderOIDC, ProviderSAML, ProviderPassword)
 		}
 	}
 	return providers

@@ -63,6 +63,9 @@ var (
 	ErrNoPassword = errors.New("password: no password set")
 	// ErrNotFound is a user that is not in the directory.
 	ErrNotFound = errors.New("password: no such user")
+	// ErrRehash is a password that matched but whose new hash could not
+	// be stored: the sign-in may go ahead.
+	ErrRehash = errors.New("password matched; rehash")
 )
 
 // Fixed sizes of the hashes the package writes.

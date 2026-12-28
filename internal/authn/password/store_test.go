@@ -442,7 +442,7 @@ func TestCorruptRows(t *testing.T) {
 	// Corrupt parameters in a rehash's way: the match stands, the rehash
 	// fails and says so.
 	put("acme", `{"time":1,"memory_kib":64,"threads":0}`, directory.PasswordParamsRow)
-	if _, err := e.s.Verify(ctx, "acme", "alice", "U*U"); err == nil || errors.Is(err, password.ErrMismatch) {
+	if _, err := e.s.Verify(ctx, "acme", "alice", "U*U"); !errors.Is(err, password.ErrRehash) || errors.Is(err, password.ErrMismatch) {
 		t.Errorf("rehash with unusable parameters: %v", err)
 	}
 }
@@ -513,7 +513,7 @@ func TestRandomFailure(t *testing.T) {
 	if err := e.s.Set(ctx, "acme", "bob", horse); err == nil {
 		t.Error("Set without entropy succeeded")
 	}
-	if _, err := e.s.Verify(ctx, "acme", "alice", vectors[2].password); err == nil || errors.Is(err, password.ErrMismatch) {
+	if _, err := e.s.Verify(ctx, "acme", "alice", vectors[2].password); !errors.Is(err, password.ErrRehash) || errors.Is(err, password.ErrMismatch) {
 		t.Errorf("rehash without entropy: %v", err)
 	}
 	if c, _ := e.s.Credential("acme", "alice"); c.Hash != vectors[2].encoded {
@@ -574,5 +574,30 @@ func TestBcryptImportedThroughStore(t *testing.T) {
 	}
 	if h := e.hash(t, "acme", "alice"); h.Algorithm != password.Argon2id {
 		t.Errorf("rehashed to %s", h.Algorithm)
+	}
+}
+
+// TestDecoy: a decoy check takes a hashing slot like a real one, checks
+// nothing, and refuses a tenant it can't read.
+func TestDecoy(t *testing.T) {
+	e := newEnv(t, nil, password.Options{MaxConcurrent: 1})
+	if err := e.s.Decoy(ctx, "acme", horse); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.Decoy(ctx, "acme", strings.Repeat("x", password.MaxLen+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.Decoy(ctx, "", horse); !errors.Is(err, password.ErrInvalid) {
+		t.Errorf("no tenant: %v", err)
+	}
+	if err := e.s.Decoy(ctx, "initech", horse); err == nil {
+		t.Error("a tenant that does not exist")
+	}
+	release := password.HoldSlots(e.s)
+	defer release()
+	c, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := e.s.Decoy(c, "acme", horse); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("decoy with every slot taken: %v", err)
 	}
 }

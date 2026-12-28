@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -73,6 +74,9 @@ type buildOptions struct {
 	// clientKeys returns the client key ring for an algorithm
 	// (Options.ClientKeys); nil refuses private_key_jwt providers.
 	clientKeys func(alg keys.Alg) (*keys.Ring, error)
+	// directory says the server signs in directory users, which a
+	// password provider needs.
+	directory bool
 	// reuse is the runtime a tenant's runtime is built over: each of its
 	// providers whose configuration and claims are the same is taken as
 	// it is, with its metadata, discovery and caches, instead of being
@@ -145,6 +149,10 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 			p.reval = revalidationOf(pc.Revalidate)
 		case config.ProviderSAML:
 			p.saml, err = buildSAML(ctx, cfg, pc, client, skew, claims[pc.ID], o)
+		case config.ProviderPassword:
+			if !o.directory {
+				err = errors.New("password sign-in needs a user directory, which this gateway runs without")
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("provider %s: %w", pc.ID, err)

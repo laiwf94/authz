@@ -42,6 +42,8 @@
 //	"x"                   -> the tenant's nesting generation
 //	"p" id                -> the user's password (internal/authn/password)
 //	"q"                   -> the tenant's password parameters (same)
+//	"l" "u"|"i" hash      -> a sign-in failure counter, of a username or a
+//	                         client address (internal/authn/lockout)
 //
 // where kind is "user" or "group".
 package directory
@@ -122,6 +124,11 @@ const (
 	PasswordRow       = "p"
 	PasswordParamsRow = "q"
 )
+
+// LockoutRow starts the rows of storage.SpaceDirectory that
+// internal/authn/lockout keeps: failed sign-in counters, by the hash of
+// a username or of a client address.
+const LockoutRow = "l"
 
 // HasUser reports whether user id exists, read in tx: a package that
 // keeps rows keyed by user ID checks the user in the same transaction

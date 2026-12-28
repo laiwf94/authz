@@ -94,6 +94,11 @@ type Options struct {
 	// then the default tenant's store.
 	Tenancy *Tenancy
 
+	// Directory, when set, signs in the users of each tenant's directory
+	// for apps that list a provider of type "password" (password.go).
+	// Without it a configuration with such a provider does not load.
+	Directory *DirectoryLogin
+
 	// For tests.
 	HTTPClient func(p *config.Provider) (*http.Client, error)
 	Now        func() time.Time
@@ -150,6 +155,9 @@ func New(opts Options) (*Server, error) {
 	}
 	if opts.AdminToken != "" && len(opts.AdminToken) < minAdminTokenSize {
 		return nil, fmt.Errorf("server: the admin token must be at least %d characters", minAdminTokenSize)
+	}
+	if opts.Directory != nil && !opts.Directory.valid() {
+		return nil, errors.New("server: Directory needs Users, Passwords and Lockout")
 	}
 	if t := opts.Tenancy; t != nil {
 		if t.Resolver == nil || t.Sessions == nil {
@@ -217,7 +225,7 @@ func (s *Server) Reload(ctx context.Context) error {
 	if err == nil {
 		var rt *runtime
 		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay,
-			clientKeys: s.opts.ClientKeys}); err == nil {
+			clientKeys: s.opts.ClientKeys, directory: s.opts.Directory != nil}); err == nil {
 			s.sessions.SetTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
 			if s.tenants != nil {
 				s.tenants.setTimeouts(time.Duration(cfg.Session.IdleTimeout), time.Duration(cfg.Session.AbsoluteTimeout))
@@ -247,6 +255,7 @@ func (s *Server) routes() {
 	// resolve those segments themselves.
 	s.envoy = s.wrap("/auth/envoy/", s.handleEnvoyAuth)
 	s.route(s.public, "GET /login", s.limited(s.handleLogin))
+	s.route(s.public, "POST /login/password/{provider}", s.limited(s.handlePasswordLogin))
 	s.route(s.public, "GET /callback/{provider}", s.limited(s.handleCallback))
 	s.route(s.public, "POST /saml/{provider}/acs", s.limited(s.handleACS))
 	s.route(s.public, "GET /saml/{provider}/metadata", s.handleSAMLMetadata)

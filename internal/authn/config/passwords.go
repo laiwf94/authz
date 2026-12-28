@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/breach"
+	"github.com/laiwf94/authz/internal/authn/lockout"
 )
 
 // Breached-password check values.
@@ -25,6 +28,81 @@ type Passwords struct {
 	// Breach refuses passwords found in breached password data. Off
 	// unless it names a source.
 	Breach Breach `json:"breach"`
+	// Lockout throttles password sign-ins that keep failing, per
+	// username and per client address.
+	Lockout Lockout `json:"lockout"`
+}
+
+// Lockout is how failed password sign-ins are throttled (package
+// lockout). Zero members take lockout's defaults.
+type Lockout struct {
+	// UserFailures is how many failures of one username in a row lock
+	// it; at most 100, NIST SP 800-63B's limit.
+	UserFailures int `json:"user_failures"`
+	// AddrFailures is how many failures from one client address (an
+	// IPv6 /64) lock it, whatever usernames they tried.
+	AddrFailures int `json:"address_failures"`
+	// Window is how long a counter lasts without a failure.
+	Window Duration `json:"window"`
+	// Lock is how long the first lock lasts; each further one doubles,
+	// up to MaxLock.
+	Lock    Duration `json:"lock"`
+	MaxLock Duration `json:"max_lock"`
+}
+
+// Policy is l as a lockout.Policy.
+func (l Lockout) Policy() lockout.Policy {
+	return lockout.Policy{UserFailures: l.UserFailures, AddrFailures: l.AddrFailures, Window: time.Duration(l.Window),
+		BaseLock: time.Duration(l.Lock), MaxLock: time.Duration(l.MaxLock)}
+}
+
+func (l Lockout) validate(pc *Result) {
+	const path = "$.passwords.lockout"
+	p := l.Policy()
+	for _, m := range []struct {
+		name     string
+		set      bool
+		min, max int64
+		v        int64
+		unit     time.Duration
+	}{
+		{"user_failures", l.UserFailures != 0, 1, lockout.MaxUserFailures, int64(l.UserFailures), 0},
+		{"address_failures", l.AddrFailures != 0, 1, lockout.MaxIPFailures, int64(l.AddrFailures), 0},
+		{"window", l.Window != 0, int64(lockout.MinWindow), int64(lockout.MaxWindow), int64(l.Window), 1},
+		{"lock", l.Lock != 0, int64(lockout.MinLock), int64(lockout.MaxLock), int64(l.Lock), 1},
+		{"max_lock", l.MaxLock != 0, int64(lockout.MinLock), int64(lockout.MaxLock), int64(l.MaxLock), 1},
+	} {
+		if !m.set || (m.v >= m.min && m.v <= m.max) {
+			continue
+		}
+		if m.unit != 0 {
+			pc.Errorf(path+"."+m.name, "must be between %s and %s", time.Duration(m.min), time.Duration(m.max))
+		} else {
+			pc.Errorf(path+"."+m.name, "must be between %d and %d", m.min, m.max)
+		}
+		return
+	}
+	if err := p.Validate(); err != nil {
+		pc.Errorf(path+".max_lock", "must be at least lock (%s by default)", lockout.DefaultBaseLock)
+	}
+}
+
+// validatePassword refuses every setting of an identity provider on a
+// password provider: it has an id, a type and a display name, and its
+// users and their passwords are the directory's.
+func (p *Provider) validatePassword(path string, pc *Result) {
+	v := reflect.ValueOf(*p)
+	t := v.Type()
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		switch name {
+		case "", "-", "id", "type", "display_name":
+			continue
+		}
+		if !v.Field(i).IsZero() {
+			pc.Errorf(path+"."+name, "identity provider setting on a password provider")
+		}
+	}
 }
 
 // Breach is the breached-password check: at most one of File, Dir and URL
@@ -54,6 +132,7 @@ func (b Breach) Enabled() bool { return b.File != "" || b.Dir != "" || b.URL != 
 func (b Breach) set() bool { return b != Breach{} }
 
 func (c *Config) validatePasswords(pc *Result) {
+	c.Passwords.Lockout.validate(pc)
 	b := &c.Passwords.Breach
 	const path = "$.passwords.breach"
 	n := 0

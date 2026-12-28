@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/laiwf94/authz/internal/authn/breach"
+	"github.com/laiwf94/authz/internal/authn/lockout"
 )
 
 func withPasswords(section string) string {
@@ -185,5 +187,67 @@ func TestPasswordsBreachInvalid(t *testing.T) {
 			r := Check([]byte(withPasswords(tc.section)), getenvSecret)
 			expect(t, r.Problems, tc.wants...)
 		})
+	}
+}
+
+// passwordDoc has a password provider beside the OpenID Connect one.
+func passwordDoc(provider string) string {
+	return strings.Replace(strings.Replace(goodDoc,
+		`"client_secret_env": "SECRET"}`, `"client_secret_env": "SECRET"},
+    `+provider, 1),
+		`"providers": ["corp"]`, `"providers": ["corp", "local"]`, 1)
+}
+
+func TestPasswordProvider(t *testing.T) {
+	r := Check([]byte(passwordDoc(`{"id": "local", "type": "password", "display_name": "Example"}`)), getenvSecret)
+	expect(t, r.Problems)
+	if p := r.Config.Providers[1]; p.Type != ProviderPassword || p.DisplayName != "Example" {
+		t.Fatalf("%+v", p)
+	}
+	r = Check([]byte(passwordDoc(`{"id": "local", "type": "password"}`)), getenvSecret)
+	expect(t, r.Problems)
+	if r.Config.Providers[1].DisplayName != "local" {
+		t.Fatalf("display name defaults to the id: %q", r.Config.Providers[1].DisplayName)
+	}
+	// Every identity provider setting is refused, by its path.
+	r = Check([]byte(passwordDoc(`{"id": "local", "type": "password", "issuer": "https://idp.example.com", "scopes": ["openid"],
+      "idp_metadata_file": "m.xml", "sign_requests": true, "revalidate": {"interval": "5m"}, "idp_metadata_refresh": "1h"}`)), getenvSecret)
+	const msg = "identity provider setting on a password provider"
+	expect(t, r.Problems,
+		want{"$.providers[1].issuer", SeverityError, msg},
+		want{"$.providers[1].scopes", SeverityError, msg},
+		want{"$.providers[1].idp_metadata_file", SeverityError, msg},
+		want{"$.providers[1].sign_requests", SeverityError, msg},
+		want{"$.providers[1].revalidate", SeverityError, msg},
+		want{"$.providers[1].idp_metadata_refresh", SeverityError, msg})
+	r = Check([]byte(passwordDoc(`{"id": "local", "type": "ldap"}`)), getenvSecret)
+	expect(t, r.Problems, want{"$.providers[1].type", SeverityError, `or "password" for the directory's users`})
+}
+
+func TestPasswordsLockout(t *testing.T) {
+	r := Check([]byte(goodDoc), getenvSecret)
+	if p := r.Config.Passwords.Lockout.Policy(); p != (lockout.Policy{}) {
+		t.Fatalf("lockout without a section: %+v", p)
+	}
+	r = Check([]byte(withPasswords(`{"lockout": {"user_failures": 5, "address_failures": 50, "window": "30m", "lock": "30s", "max_lock": "2h"}}`)), getenvSecret)
+	expect(t, r.Problems)
+	wantPolicy := lockout.Policy{UserFailures: 5, AddrFailures: 50, Window: 30 * time.Minute, BaseLock: 30 * time.Second, MaxLock: 2 * time.Hour}
+	if p := r.Config.Passwords.Lockout.Policy(); p != wantPolicy {
+		t.Fatalf("policy %+v, want %+v", p, wantPolicy)
+	}
+	for _, tc := range []struct{ section, path, msg string }{
+		{`{"user_failures": 101}`, "user_failures", "between 1 and 100"},
+		{`{"user_failures": -1}`, "user_failures", "between 1 and 100"},
+		{`{"address_failures": 100001}`, "address_failures", "between 1 and 100000"},
+		{`{"window": "10s"}`, "window", "between 1m0s and 168h0m0s"},
+		{`{"window": "200h"}`, "window", "between 1m0s and 168h0m0s"},
+		{`{"lock": "500ms"}`, "lock", "between 1s and 24h0m0s"},
+		{`{"max_lock": "25h"}`, "max_lock", "between 1s and 24h0m0s"},
+		{`{"lock": "2h", "max_lock": "1h"}`, "max_lock", "must be at least lock"},
+		{`{"lock": "2h"}`, "max_lock", "must be at least lock"},
+		{`{"max_lock": "30s"}`, "max_lock", "must be at least lock (1m0s by default)"},
+	} {
+		r := Check([]byte(withPasswords(`{"lockout": `+tc.section+`}`)), getenvSecret)
+		expect(t, r.Problems, want{"$.passwords.lockout." + tc.path, SeverityError, tc.msg})
 	}
 }

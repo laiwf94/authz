@@ -246,7 +246,7 @@ func (s *Server) buildTenant(ctx context.Context, tr *tenantRuntimes, base *runt
 	default:
 		var rt *runtime
 		if rt, err = buildRuntime(ctx, cfg, buildOptions{httpClient: s.opts.HTTPClient, now: s.now, replay: s.replay,
-			clientKeys: s.opts.ClientKeys, reuse: base}); err == nil {
+			clientKeys: s.opts.ClientKeys, reuse: base, directory: s.opts.Directory != nil}); err == nil {
 			rt.def = &site{public: rt.cfg.PublicURL, origin: rt.public.Scheme + "://" + rt.public.Host,
 				cookie: sessionCookieName(rt), domain: rt.cfg.CookieDomain, sessions: s.sessions}
 			e.rt = rt

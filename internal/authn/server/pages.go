@@ -41,6 +41,16 @@ button.danger{color:var(--danger)}
 form.all{margin-top:20px}
 `
 
+// formCSS is the password form's addition to pageCSS, allowed only on
+// that page (formPolicy), like sessionsCSS.
+const formCSS = `
+form.login{display:grid;gap:14px;margin:20px 0 0}
+form.login label{display:grid;gap:6px;font-size:14px;color:var(--muted)}
+form.login input{min-height:44px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);font:inherit}
+form.login input:focus{outline:2px solid var(--accent);outline-offset:1px}
+p.error{color:var(--danger)}
+`
+
 func styleHash(css string) string {
 	sum := sha256.Sum256([]byte(css))
 	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
@@ -58,6 +68,7 @@ func cspWithStyles(css ...string) string {
 var (
 	contentSecurityPolicy = cspWithStyles(pageCSS)
 	sessionsPolicy        = cspWithStyles(pageCSS, sessionsCSS)
+	formPolicy            = cspWithStyles(pageCSS, formCSS)
 )
 
 var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctype html>
@@ -66,7 +77,19 @@ var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctyp
 {{define "topwide"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>{{.Title}}</title><style>` + pageCSS + `</style><style>` + sessionsCSS + `</style></head><body><main class="wide">{{end}}
+{{define "topform"}}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>{{.Title}}</title><style>` + pageCSS + `</style><style>` + formCSS + `</style></head><body><main>{{end}}
 {{define "bottom"}}</main></body></html>{{end}}
+
+{{define "password"}}{{template "topform" .}}
+<h1>Sign in to continue</h1><p>Sign in with your {{.Provider}} account.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form class="login" method="post" action="{{.Action}}"><input type="hidden" name="state" value="{{.State}}">
+<label>Username or email<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="320" required{{if not .Username}} autofocus{{end}}></label>
+<label>Password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required{{if .Username}} autofocus{{end}}></label>
+<button class="primary" type="submit">Sign in</button></form>
+{{template "bottom" .}}{{end}}
 
 {{define "choose"}}{{template "top" .}}
 <h1>Sign in to continue</h1><p>Choose how you want to sign in.</p>

@@ -196,6 +196,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if su != nil {
 		st.StepUp, st.MaxAge, st.ACR = stepRule, max(su.MaxAgeSeconds(), 0), su.ACRValues
 	}
+	if p.kind == config.ProviderPassword {
+		s.passwordForm(w, r, here, p, st, http.StatusOK, "", "")
+		return
+	}
 	s.beginLogin(w, r, rt, here, p, st, su)
 }
 

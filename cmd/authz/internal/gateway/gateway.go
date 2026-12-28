@@ -673,6 +673,9 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	if err := stored.openOrgs(cookies, clk); err != nil {
 		return err
 	}
+	if err := stored.openDirectory(follower != nil, clk); err != nil {
+		return err
+	}
 	sessions := stored.sessions
 	// A malformed signing key stops the subcommand even without a log of
 	// its own to sign: the key is the platform's.
@@ -720,7 +723,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		Tenancy:  stored.tenancy,
 		Sessions: sessions, Keys: cookies, Upstream: upstream, ClientKeys: clientKeys, Logger: log, Metrics: reg,
 		AdminToken: st.adminToken, TrustedProxies: st.trusted, LoginRate: st.loginRate, Now: now,
-		Audit: auditLog, Engine: h.Engine,
+		Audit: auditLog, Engine: h.Engine, Directory: stored.directory,
 	})
 	if err != nil {
 		return err

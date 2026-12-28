@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
+	"github.com/laiwf94/authz/internal/authn/directory"
+	"github.com/laiwf94/authz/internal/authn/lockout"
 	"github.com/laiwf94/authz/internal/authn/orgs"
+	"github.com/laiwf94/authz/internal/authn/password"
 	"github.com/laiwf94/authz/internal/authn/server"
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authn/tenantconfig"
@@ -47,6 +50,10 @@ type sessionStorage struct {
 	// scopes holds the store of every scope other than the default
 	// tenant's that the gateway has opened; nil without tenancy.
 	scopes *scopeSessions
+	// directory signs in the tenants' directory users, kept in tenants;
+	// nil without tenants and on a follower, whose copy of the store
+	// cannot count failed sign-ins.
+	directory *server.DirectoryLogin
 }
 
 // sessionsOf returns the store of scope sc: sessions for the zero scope
@@ -188,7 +195,8 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 // follower's.
 func openTenancy(m storage.MVCC, cfg *config.Config, getenv func(string) string, timeouts session.Options) (*sessionStorage, error) {
 	ten, publicURL := &cfg.Tenancy, cfg.PublicURL
-	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers}})
+	ts, err := tenant.New(m, tenant.Options{Spaces: []storage.Space{storage.SpaceSessions, storage.SpaceConfig, storage.SpaceMembers,
+		storage.SpaceDirectory}})
 	if err != nil {
 		return nil, err
 	}
@@ -315,6 +323,31 @@ func (ss *sessionStorage) openOrgs(keys *seal.Keyring, now func() time.Time) err
 		return fmt.Errorf("organizations: %w", err)
 	}
 	ss.tenancy.Orgs = st
+	return nil
+}
+
+// openDirectory keeps the tenants' users, their passwords and the failed
+// sign-in counters in the registry's MVCC, for password providers. It
+// needs that MVCC (a data directory or tenancy) and a leader: a follower
+// cannot count failures in its copy, so it serves no password sign-ins.
+func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time) error {
+	if ss.tenants == nil || follower {
+		return nil
+	}
+	clk := nowClock{Clock: clock.Real(), now: now}
+	users, err := directory.New(ss.tenants, directory.Options{Clock: clk})
+	if err != nil {
+		return err
+	}
+	pws, err := password.NewStore(ss.tenants, password.Options{Clock: clk})
+	if err != nil {
+		return fmt.Errorf("passwords: %w", err)
+	}
+	lo, err := lockout.New(ss.tenants, lockout.Options{Clock: clk})
+	if err != nil {
+		return fmt.Errorf("sign-in lockout: %w", err)
+	}
+	ss.directory = &server.DirectoryLogin{Users: users, Passwords: pws, Lockout: lo}
 	return nil
 }
 

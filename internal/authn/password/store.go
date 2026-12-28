@@ -323,8 +323,8 @@ type Result struct {
 // tenant's current parameters (an imported hash, or one written before
 // the parameters changed), Verify hashes it again with them and stores
 // the new hash, unless the password was changed meanwhile. A failure to
-// store it is returned with the match: errors.Is(err, ErrMismatch) is
-// false, and the sign-in may go ahead.
+// store it is returned with the match as ErrRehash: errors.Is(err,
+// ErrMismatch) is false, and the sign-in may go ahead.
 func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Result, error) {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -377,7 +377,7 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 	}
 	encoded, err := s.hash(ctx, password, p)
 	if err != nil {
-		return Result{}, fmt.Errorf("password matched; rehash: %w", err)
+		return Result{}, fmt.Errorf("%w: %w", ErrRehash, err)
 	}
 	if s.beforeRehash != nil {
 		s.beforeRehash()
@@ -399,9 +399,32 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 		return tx.Put(storage.SpaceDirectory, b, directory.PasswordRow, id)
 	})
 	if err != nil {
-		return Result{}, fmt.Errorf("password matched; rehash: %w", err)
+		return Result{}, fmt.Errorf("%w: %w", ErrRehash, err)
 	}
 	return Result{Rehashed: rehashed}, nil
+}
+
+// Decoy spends as long as Verify takes to check a password against a
+// current hash in tenant tenantID, and checks nothing. A sign-in calls it
+// for a username no user has, or one that may not sign in, so the time
+// it takes does not tell those apart from a wrong password.
+func (s *Store) Decoy(ctx context.Context, tenantID, password string) error {
+	sc, err := scopeOf(tenantID)
+	if err != nil {
+		return err
+	}
+	var p Params
+	if err := s.ts.View(sc, func(tx *tenant.Tx) error {
+		p, err = s.params(tx)
+		return err
+	}); err != nil {
+		return err
+	}
+	if len(password) > MaxLen {
+		return nil
+	}
+	_, err = s.hash(ctx, password, p)
+	return err
 }
 
 // decodeJSON reads one JSON value, refusing unknown members and anything

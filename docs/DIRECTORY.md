@@ -5,6 +5,92 @@ with no upstream identity provider of their own (roadmap
 [#94](https://github.com/laiwf94/authz/issues/94)). The directory itself is
 `internal/authn/directory`, and passwords are `internal/authn/password`.
 
+## Signing in with a password
+
+An app signs in directory users through a provider of type `password`:
+
+```json
+"providers": [
+  {"id": "local", "type": "password", "display_name": "Example"}
+],
+"apps": [
+  {"id": "wiki", "hosts": ["wiki.example.com"], "providers": ["local"],
+   "allow": {"groups": ["eng"]}}
+]
+```
+
+A password provider has an id, a type and a display name, and nothing
+else: any OpenID Connect or SAML setting on it is an error. It lists in
+the hosted sign-in page's choices like any provider, and choosing it
+shows a form for a username (or the user's email address) and a
+password. The users are those of the tenant the request is served in (the
+default tenant without tenancy; an organization's address signs in its
+tenant's users). `authz gateway` keeps the directory in the store of its
+data directory, or in memory with tenancy and no data directory; a gateway
+with neither, or a follower, refuses a configuration with a password
+provider, since it has nowhere to keep users or to count failed sign-ins.
+
+A successful sign-in starts a session like any other: its subject is the
+user's ID, its email address is the user's once verified (an unverified
+address is left out, so a rule on email domains cannot be met by typing in
+someone else's address), its name is the display name or else the
+username, and its groups are every group the user is in, through nested
+groups too. An app whose claim condition reads `preferred_username` gets
+the username. A user whose stored hash is not argon2id with the tenant's
+current parameters (an imported bcrypt hash, say) has it replaced at that
+sign-in.
+
+The form is bound to the browser that opened it by a sealed, single-use
+login cookie, like every other sign-in, so a form posted from another site
+or replayed is refused. A wrong username, a wrong password, a disabled
+user and a user without a password all read the same ("That username and
+password don't match") and take as long as each other: for a name no user
+can sign in with, a hash with the tenant's parameters is computed and
+thrown away.
+
+### Lockout
+
+Failed sign-ins are counted per username and per client address, in the
+directory's store, so the counts hold across restarts and every node of a
+cluster shares them:
+
+```json
+"passwords": {
+  "lockout": {
+    "user_failures": 10,
+    "address_failures": 100,
+    "window": "1h",
+    "lock": "1m",
+    "max_lock": "1h"
+  }
+}
+```
+
+Every `user_failures` failures of one username in a row (at most 100, the
+limit of NIST SP 800-63B 5.2.2) lock it for `lock`; each further lock is
+twice as long as the one before, up to `max_lock`. A sign-in that succeeds
+clears the username's count. `address_failures` failures from one client
+address, whatever usernames they tried, lock the address the same way; a
+success does not clear that count, so an attacker's own account cannot
+reset the address it sprays others from. IPv6 addresses count per /64. A
+count with no failure for `window` starts again. While either is locked,
+a try is refused with 429 and `Retry-After` before its password is
+checked, and the form says to wait.
+
+The lock throttles rather than shuts out: an attacker who knows a username
+can slow its owner down but never lock them out until an administrator
+steps in, and gets at most about 250 guesses at it a day with the
+defaults (the values above). Usernames no user has are counted the same
+way, so the lockout does not tell which usernames exist. The counters are
+keyed by an HMAC of the username or address under a key kept per tenant,
+so the store never holds what was typed into the username field, which is
+sometimes a password. Counters that have run out are removed as failures
+come in.
+
+The client address is the connection's, or, from `trusted_proxies`, the
+nearest untrusted address in `X-Forwarded-For`. The per-address login rate
+limit (`login_rate`) applies to the form too.
+
 ## Breached passwords
 
 A password that has turned up in a breach is the first one an attacker
