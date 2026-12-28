@@ -76,6 +76,13 @@ jobs:
             | go run scripts/bench-limit.go -limit 'BenchmarkTenantRouting:ns=1000'
           go test -run '^$' -bench '^BenchmarkTenantMemory$' -benchtime 1x -count 3 ./cmd/authz/internal/gateway \
             | go run scripts/bench-limit.go -limit 'BenchmarkTenantMemory:rss-B/tenant=4096'
+      # Allocations per request on every MCP gateway path, held to
+      # internal/agents/gateway/testdata/alloc-budgets.json: one more
+      # allocation on any path fails (#105). With them, the agents' other
+      # allocation tests (decoder, canonical arguments, preview, policy).
+      # The race detector changes these counts, so the Test step skips them.
+      - name: Allocation budgets (agents)
+        run: go test -count=1 -run '^(TestAllocationBudgets|TestAllocationBudgetsFile|TestValueCodecAllocations|TestDecodeKnownMethodsCostNothing|TestPreviewAllocations|TestDecideUntracedAllocations)$' -v ./internal/agents/...
 
   secret-scan:
     runs-on: ubuntu-latest

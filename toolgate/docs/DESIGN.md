@@ -854,6 +854,28 @@ counting the agent's client and the fake upstream (`BenchmarkToolCall`),
 an allowed call went from 844 allocations (58 KB) to 524 (43 KB). Its time is
 the two fsynced audit records, and it did not change.
 
+Those counts are now a budget that CI holds. `TestAllocationBudgets` serves
+seven request paths through the same in-process harness, a few hundred times
+each, and compares each path's mean allocations per request with
+`internal/agents/gateway/testdata/alloc-budgets.json`. The paths are an
+allowed call (183), a call to a tool the agent cannot see (103), a call
+refused by a rule's arguments (115), a call that joins a pending approval
+(119), an unknown key (65), `tools/list` (84) and `server/discover` (80).
+The test first checks that each answer has the expected status and error
+code, so a request that starts taking a different path fails on that and is
+not counted against the wrong budget. A mean more than half an allocation
+over its budget fails, and so does one more than half an allocation under
+it, so that once a saving lands the budget is lowered to keep it. The half
+allocation absorbs the pool refills after a garbage collection. Across 28
+runs on 4 vCPUs, some with every CPU busy, no path drifted more than 0.09
+from its budget. One extra allocation in `CallTool` failed all four
+tool-call paths and none of the others. When a count changes on purpose,
+`-update-budgets` rewrites the file, and the commit should say why. The race
+detector drops pooled objects at random and the secret scan reads every
+audit record, so the budgets are skipped under `-race` and `-tags
+secretscan`. CI's test job runs them, with the other allocation tests of
+`internal/agents`, in a step of their own without either.
+
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
 `initialize`, keeps the session, and re-initializes once when the server says

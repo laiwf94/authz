@@ -126,9 +126,10 @@ func newInProcess(tb testing.TB) *inProcess {
 	}
 	tb.Cleanup(func() { fake.Close() })
 	cfg, err := ParseConfig([]byte(fmt.Sprintf(`{
-	  "agents": [{"id": "bob-bot", "owner": "bob", "token_sha256": %q}],
+	  "agents": [{"id": "bob-bot", "owner": "bob", "token_sha256": %q},
+	             {"id": "alice-bot", "owner": "alice", "token_sha256": %q}],
 	  "upstreams": [{"name": "fake", "url": "http://upstream.invalid/mcp", "credential_env": "FAKE_TOKEN", "timeout_ms": 2000, "tools_ttl_seconds": 3600}]
-	}`, hashHex(bobKey))), func(string) string { return upstreamKey })
+	}`, hashHex(bobKey), hashHex(aliceKey))), func(string) string { return upstreamKey })
 	if err != nil {
 		tb.Fatal(err)
 	}
