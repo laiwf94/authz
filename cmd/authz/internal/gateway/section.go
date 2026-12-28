@@ -117,6 +117,14 @@ type Settings struct {
 	// to stream its sessions from /v1/replication and send their touches;
 	// on a follower the first is the one it presents.
 	ReplicationKeys pcfg.Secret `json:"replication_keys"`
+	// FollowMaxLag is WICKET_FOLLOW_MAX_LAG: on a follower, how far behind
+	// its leader it may be, in time, before the admin /readyz answers 503,
+	// so a load balancer stops sending it forward-auth until it catches
+	// up. The lag is how long ago the leader was last known to be at a
+	// revision the follower has applied (wicket_replication_lag_seconds).
+	// 0s, the default, never fails readiness for lag; otherwise at least
+	// 2s, twice the leader's heartbeat.
+	FollowMaxLag pcfg.Duration `json:"follow_max_lag"`
 
 	// The members of wicket's file (WICKET_CONFIG), checked by wicket's
 	// own rules.
@@ -288,7 +296,7 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 	checkHTTP(s, c)
 	checkStorage(s, c)
 	follow := strings.TrimSpace(s.Follow)
-	for _, p := range replicationProblems(follow, splitList(s.ReplicationKeys.Value()), s.DataDir, s.SessionFile, s.KeysFile, len(s.SigningKeys)) {
+	for _, p := range replicationProblems(follow, splitList(s.ReplicationKeys.Value()), s.DataDir, s.SessionFile, s.KeysFile, len(s.SigningKeys), time.Duration(s.FollowMaxLag)) {
 		c.Errorf(c.Field(p[0]), "%s", p[1])
 	}
 

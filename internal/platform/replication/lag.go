@@ -144,21 +144,48 @@ func (l *Lag) Check(max time.Duration) (LagStatus, error) {
 	return st, nil
 }
 
+// MinMaxLag is the shortest readiness limit on a follower's lag other
+// than none: a follower that keeps up reads up to one heartbeat behind,
+// so a shorter limit would fail its readiness between heartbeats.
+const MinMaxLag = 2 * DefaultHeartbeat
+
+// Help texts of the lag gauges, the same under every prefix.
+const (
+	helpLagRevisions = "Revisions of the replicated log the follower is behind its leader's newest head it has heard of."
+	helpLagSeconds   = "How long ago the leader was last known to be at a revision the follower has applied."
+	helpApplied      = "Newest revision of the replicated log the follower has applied."
+	helpLeaderHead   = "The leader's newest head the follower has heard of."
+)
+
 // lagFamilies are the gauges Register adds, by the prefix of the part
-// that follows a leader.
+// that follows a leader: grantd (authz serve), wicket (authz gateway)
+// and toolgate (authz mcp). The names, and each element's type, are
+// spelled out so the metric-name scan of the sources finds every one.
 var lagFamilies = map[string][]metrics.GaugeFamily{
 	"grantd": []metrics.GaugeFamily{
-		{Name: "grantd_replication_lag_revisions", Help: "Revisions of the replicated log the follower is behind its leader's newest head it has heard of."},
-		{Name: "grantd_replication_lag_seconds", Help: "How long ago the leader was last known to be at a revision the follower has applied."},
-		{Name: "grantd_replication_applied_revision", Help: "Newest revision of the replicated log the follower has applied."},
-		{Name: "grantd_replication_leader_head_revision", Help: "The leader's newest head the follower has heard of."},
+		{Name: "grantd_replication_lag_revisions", Help: helpLagRevisions},
+		{Name: "grantd_replication_lag_seconds", Help: helpLagSeconds},
+		{Name: "grantd_replication_applied_revision", Help: helpApplied},
+		{Name: "grantd_replication_leader_head_revision", Help: helpLeaderHead},
+	},
+	"wicket": []metrics.GaugeFamily{
+		{Name: "wicket_replication_lag_revisions", Help: helpLagRevisions},
+		{Name: "wicket_replication_lag_seconds", Help: helpLagSeconds},
+		{Name: "wicket_replication_applied_revision", Help: helpApplied},
+		{Name: "wicket_replication_leader_head_revision", Help: helpLeaderHead},
+	},
+	"toolgate": []metrics.GaugeFamily{
+		{Name: "toolgate_replication_lag_revisions", Help: helpLagRevisions},
+		{Name: "toolgate_replication_lag_seconds", Help: helpLagSeconds},
+		{Name: "toolgate_replication_applied_revision", Help: helpApplied},
+		{Name: "toolgate_replication_leader_head_revision", Help: helpLeaderHead},
 	},
 }
 
-// Register adds the lag's gauges to reg for the part with prefix
-// "grantd": grantd_replication_lag_revisions,
-// grantd_replication_lag_seconds, grantd_replication_applied_revision and
-// grantd_replication_leader_head_revision, read once per scrape. It
+// Register adds the lag's gauges to reg under prefix, which is "grantd",
+// "wicket" or "toolgate": <prefix>_replication_lag_revisions,
+// <prefix>_replication_lag_seconds, <prefix>_replication_applied_revision
+// and <prefix>_replication_leader_head_revision, read once per scrape. It
 // panics on a prefix it has no gauges for.
 func (l *Lag) Register(reg *metrics.Registry, prefix string) {
 	fams, ok := lagFamilies[prefix]
@@ -172,4 +199,17 @@ func (l *Lag) Register(reg *metrics.Registry, prefix string) {
 		emit(fams[2].Name, "", float64(st.Applied))
 		emit(fams[3].Name, "", float64(st.LeaderHead))
 	})
+}
+
+// Readiness is a follower's lag as a readiness probe reports it, with
+// max its limit (0 for none): the members lag_revisions, lag_seconds and,
+// with a limit, max_lag_seconds; and a *LagError when the follower is
+// further behind than max.
+func (l *Lag) Readiness(max time.Duration) (map[string]any, error) {
+	st, err := l.Check(max)
+	body := map[string]any{"lag_revisions": st.Revisions, "lag_seconds": st.Behind.Seconds()}
+	if max > 0 {
+		body["max_lag_seconds"] = max.Seconds()
+	}
+	return body, err
 }

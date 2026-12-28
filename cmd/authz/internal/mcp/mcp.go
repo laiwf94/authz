@@ -60,6 +60,8 @@
 //	                                                     serves agents from a copy of its pins and approvals and sends their
 //	                                                     writes to it, presenting the first replication key, and counts
 //	                                                     rate limits and quotas on it (see follower.go and limits.go)
+//	                          AUTHZ_MCP_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
+//	                                                     /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
 //	TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list: agent tokens are
 //	                                                     signed and verified on its HS256 "agent" ring, which rotates on its own;
@@ -211,6 +213,9 @@ different values is an error:
                                                        and grants used to it, and presenting the first
                                                        replication key; decisions and tool approvals
                                                        are refused on this admin API (409)
+                            AUTHZ_MCP_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may
+                                                       be before the admin /readyz answers 503
+                                                       (default 0s: no limit; otherwise at least 2s)
   TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,...] for signed agent tokens
   TOOLGATE_KEYS_FILE        AUTHZ_MCP_KEYS_FILE        the process's key ring file, instead of the key list:
                                                        agent tokens are signed and verified on its "agent"
@@ -372,9 +377,10 @@ type config struct {
 	auditKeyID      string       // TOOLGATE_AUDIT_KEY_ID
 	auditPrevious   []argmac.Key // TOOLGATE_AUDIT_PREVIOUS_KEYS
 	stateDir        string
-	dataDir         string   // AUTHZ_MCP_DATA_DIR
-	replKeys        []string // AUTHZ_MCP_REPLICATION_KEYS
-	follow          string   // AUTHZ_MCP_FOLLOW: the leader's agent base URL; set on a follower
+	dataDir         string        // AUTHZ_MCP_DATA_DIR
+	replKeys        []string      // AUTHZ_MCP_REPLICATION_KEYS
+	follow          string        // AUTHZ_MCP_FOLLOW: the leader's agent base URL; set on a follower
+	maxLag          time.Duration // AUTHZ_MCP_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
 	keys            map[string][]byte
 	activeKey       string
 	keysFile        string      // TOOLGATE_KEYS_FILE: agent tokens on its agent ring
@@ -541,10 +547,17 @@ func loadConfig(getenv func(string) string) (config, error) {
 	// New with the platform, so only under the AUTHZ_MCP_ names.
 	c.dataDir, c.replKeys = getenv(newPrefix+"DATA_DIR"), splitList(getenv(newPrefix+"REPLICATION_KEYS"))
 	c.follow = strings.TrimSpace(getenv(newPrefix + "FOLLOW"))
+	if v := getenv(newPrefix + "FOLLOW_MAX_LAG"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return c, fmt.Errorf("%sFOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least %v", newPrefix, replication.MinMaxLag)
+		}
+		c.maxLag = d
+	}
 	if c.dataDir != "" && c.stateDir != "" && filepath.Clean(c.dataDir) == filepath.Clean(c.stateDir) {
 		return c, errors.New(newPrefix + "DATA_DIR must not be TOOLGATE_STATE_DIR: the disk store needs a directory of its own")
 	}
-	if p := replicationProblems(c.follow, c.replKeys, c.dataDir); len(p) > 0 {
+	if p := replicationProblems(c.follow, c.replKeys, c.dataDir, c.maxLag); len(p) > 0 {
 		return c, fmt.Errorf("%s%s: %s", newPrefix, strings.ToUpper(p[0][0]), envNames(p[0][1]))
 	}
 	if c.keys, c.activeKey, err = parseKeys(getenv("TOOLGATE_SIGNING_KEYS")); err != nil {
@@ -582,7 +595,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 
 // memberRe matches the section member names the replication problems
 // mention.
-var memberRe = regexp.MustCompile(`\b(data_dir|follow|replication_keys)\b`)
+var memberRe = regexp.MustCompile(`\b(data_dir|follow_max_lag|follow|replication_keys)\b`)
 
 // envNames spells the members a replication problem mentions as their
 // AUTHZ_MCP_ variables.
@@ -833,16 +846,19 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	lim := httpserver.Limits{WriteTimeout: 6 * time.Minute, MaxHeaderBytes: 32 << 10}
 	agent, admin := gw.Handler(), gw.AdminHandlerTokens(cfg.adminTokens())
 	var stopped <-chan struct{} // a follower's stream stopping
+	readyz := gw.ReadyHandler()
 	switch {
 	case repl != nil:
 		agent = leaderHandler(agent, repl, ds, gw.LocalCounters(), log)
 	case follower != nil:
 		admin, stopped = followerAdmin(admin, follower.leader), follower.done()
+		follower.run.Follower().Lag().Register(reg, "toolgate")
+		readyz = follower.ready(readyz, cfg.maxLag)
 	}
 	g, err := h.Binder()(cfg.http,
 		httpserver.Spec{Name: "agent", Addr: cfg.addr, Handler: agent, Limits: lim},
 		httpserver.Spec{Name: "admin", Addr: cfg.adminAddr, Handler: admin, Limits: lim,
-			ReadyPath: "/readyz", Ready: gw.ReadyHandler()})
+			ReadyPath: "/readyz", Ready: readyz})
 	if err != nil {
 		return err
 	}
@@ -861,7 +877,8 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	case repl != nil:
 		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
 	case follower != nil:
-		attrs = append(attrs, "role", "follower", "leader", follower.leader, "revision", uint64(follower.revision()))
+		attrs = append(attrs, "role", "follower", "leader", follower.leader, "revision", uint64(follower.revision()),
+			"follow_max_lag", cfg.maxLag.String())
 	}
 	log.Info("listening", attrs...)
 	if ready != nil {

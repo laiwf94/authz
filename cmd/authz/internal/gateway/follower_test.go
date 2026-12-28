@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -426,6 +427,12 @@ func TestReplicationSettings(t *testing.T) {
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_DATA_DIR": dir}, "WICKET_DATA_DIR: a follower keeps its copy"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_SESSION_FILE": "/s.log"}, "WICKET_SESSION_FILE: a follower reads"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_KEYS_FILE": filepath.Join(dir, "k.json")}, "WICKET_KEYS_FILE: a follower seals cookies"},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "30s"}, ""},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "0s"}, ""},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "1s"}, "WICKET_FOLLOW_MAX_LAG: must be 0s (no limit) or at least 2s"},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "soon"}, "WICKET_FOLLOW_MAX_LAG must be a duration"},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "-5s"}, "WICKET_FOLLOW_MAX_LAG must be a duration"},
+		{map[string]string{"WICKET_FOLLOW_MAX_LAG": "30s"}, "WICKET_FOLLOW_MAX_LAG: only a follower lags"},
 	} {
 		vars := map[string]string{}
 		for k, v := range base {
@@ -442,6 +449,8 @@ func TestReplicationSettings(t *testing.T) {
 			t.Errorf("%v: %v, want %q", tc.vars, err, tc.want)
 		case tc.want == "" && st.follow != strings.TrimSpace(vars["WICKET_FOLLOW"]):
 			t.Errorf("%v: follow %q", tc.vars, st.follow)
+		case tc.want == "" && vars["WICKET_FOLLOW_MAX_LAG"] == "30s" && st.maxLag != 30*time.Second:
+			t.Errorf("%v: max lag %v", tc.vars, st.maxLag)
 		}
 	}
 
@@ -468,6 +477,12 @@ func TestReplicationSettings(t *testing.T) {
 	if err != nil || st.follow != "https://leader:4180" || len(st.replKeys) != 1 || st.replKeys[0] != replKey {
 		t.Fatalf("section settings: %+v, %v", st, err)
 	}
+	doc = `{"version": 1, "gateway": {"cookie_keys": {"env": "CK"}, ` + good + `, "follow_max_lag": "45s", ` + wicketDoc + `}}`
+	if r := Schema(env(map[string]string{"CORP_SECRET": "s"})).Check([]byte(doc), environ); len(r.Problems) != 0 {
+		t.Fatal(r.Problems)
+	} else if st, err := sectionSettings(pcfg.Get[Settings](r.Config, SectionName)); err != nil || st.maxLag != 45*time.Second {
+		t.Fatalf("section follow_max_lag: %v, %v", st.maxLag, err)
+	}
 	for members, want := range map[string]string{
 		`"follow": "https://leader:4180", "signing_keys": [` + string(keyJSON) + `]`:                                              "$.gateway.replication_keys",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}`:                                                      "$.gateway.signing_keys",
@@ -476,6 +491,8 @@ func TestReplicationSettings(t *testing.T) {
 		`"follow": "nope", "replication_keys": {"env": "RK"}, "signing_keys": [` + string(keyJSON) + `]`:                          "$.gateway.follow",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "SHORT"}, "signing_keys": [` + string(keyJSON) + `]`:        "$.gateway.replication_keys",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}, "keys_file": "` + filepath.Join(dir, "k.json") + `"`: "$.gateway.keys_file",
+		good + `, "follow_max_lag": "1500ms"`:                                                                                     "$.gateway.follow_max_lag",
+		`"follow_max_lag": "30s"`:                                                                                                 "$.gateway.follow_max_lag",
 	} {
 		ps := check(members)
 		found := false
@@ -493,5 +510,8 @@ func TestReplicationSettings(t *testing.T) {
 	a, b := settings{follow: "https://a"}, settings{follow: "https://b", replKeys: []string{replKey}}
 	if got := restartOnly(a, b); !strings.Contains(strings.Join(got, ","), "follow") || !strings.Contains(strings.Join(got, ","), "replication_keys") {
 		t.Fatalf("restartOnly: %v", got)
+	}
+	if got := restartOnly(settings{maxLag: 0}, settings{maxLag: 30 * time.Second}); !slices.Equal(got, []string{"follow_max_lag"}) {
+		t.Fatalf("restartOnly of follow_max_lag: %v", got)
 	}
 }

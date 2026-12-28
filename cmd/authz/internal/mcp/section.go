@@ -83,6 +83,15 @@ type Settings struct {
 	// approvals, presents the first of replication_keys, and sends its
 	// pins and approval requests to the leader (see follower.go).
 	Follow string `json:"follow"`
+	// FollowMaxLag is AUTHZ_MCP_FOLLOW_MAX_LAG: on a follower, how far
+	// behind its leader it may be, in time, before the admin /readyz
+	// answers 503, so a load balancer stops sending it agents until it
+	// catches up. The lag is how long ago the leader was last known to be
+	// at a revision the follower has applied
+	// (toolgate_replication_lag_seconds). 0s, the default, never fails
+	// readiness for lag; otherwise at least 2s, twice the leader's
+	// heartbeat.
+	FollowMaxLag pcfg.Duration `json:"follow_max_lag"`
 	// SigningKeys is TOOLGATE_SIGNING_KEYS: kid=<64 hex>[,kid=<64 hex>...].
 	SigningKeys pcfg.Secret `json:"signing_keys"`
 	// KeysFile is TOOLGATE_KEYS_FILE: the process's ring file
@@ -214,7 +223,7 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 			c.Errorf(c.Field("data_dir"), "must not be state_dir: the disk store needs a directory of its own")
 		}
 	}
-	for _, p := range replicationProblems(strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value()), s.DataDir) {
+	for _, p := range replicationProblems(strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value()), s.DataDir, time.Duration(s.FollowMaxLag)) {
 		c.Errorf(c.Field(p[0]), "%s", p[1])
 	}
 	var keys map[string][]byte

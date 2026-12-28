@@ -43,6 +43,15 @@ groups:
         annotations:
           summary: More than 1% of gateway answers are server errors.
           description: The sign-in dashboard's "Server errors" panel shows the routes.
+      - alert: AuthzGatewayFollowerLagging
+        expr: |
+          max(wicket_replication_lag_seconds) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: A forward-auth follower is more than 30 s behind its leader.
+          description: It answers forward-auth from older sessions, so a logout or revocation on the leader reaches it late; with follow_max_lag set, its /readyz fails. Check that it reaches the leader's /v1/replication.
 
   - name: authz-checks
     rules:
@@ -170,6 +179,15 @@ groups:
         annotations:
           summary: Tool or prompt definitions changed and wait for review.
           description: Agents cannot use them until an administrator reviews the change.
+      - alert: AuthzMCPFollowerLagging
+        expr: |
+          max(toolgate_replication_lag_seconds) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: An MCP gateway follower is more than 30 s behind its leader.
+          description: It serves agents from older pins and approvals; with follow_max_lag set, its /readyz fails. Check that it reaches the leader's /v1/replication.
 
   - name: authz-platform
     rules:

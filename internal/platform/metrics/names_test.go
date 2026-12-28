@@ -51,7 +51,11 @@ func registerPlatform(r *Registry, stages []string) {
 	// internal/platform/replication, which imports this package: a
 	// follower's lag behind its leader (Lag.Register).
 	for _, n := range []string{"grantd_replication_lag_revisions", "grantd_replication_lag_seconds",
-		"grantd_replication_applied_revision", "grantd_replication_leader_head_revision"} {
+		"grantd_replication_applied_revision", "grantd_replication_leader_head_revision",
+		"wicket_replication_lag_revisions", "wicket_replication_lag_seconds",
+		"wicket_replication_applied_revision", "wicket_replication_leader_head_revision",
+		"toolgate_replication_lag_revisions", "toolgate_replication_lag_seconds",
+		"toolgate_replication_applied_revision", "toolgate_replication_leader_head_revision"} {
 		r.Gauge(n, "A follower's lag.", func() float64 { return 0 })
 	}
 	r.LimitFamily("toolgate_rate_limited_total", 1)

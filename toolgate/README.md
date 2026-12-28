@@ -438,6 +438,11 @@ approval is refused before its grant is used, so the retry still has it.
 
 The admin listener's `GET /readyz` shows every breaker:
 `{"status":"ready","upstreams":{"files":{"state":"open","failures":5,"retry_after_seconds":21,"open_seconds":30,"opened":1,"last_failure":"..."}}}`.
+On a follower (`follow`) it also shows `role`, `leader`, `revision`,
+`leader_head`, `lag_revisions` and `lag_seconds`; with `follow_max_lag`
+set (at least `2s`) it answers 503 with status `replication lag` while
+the follower is further behind its leader than that. The same lag is in
+`toolgate_replication_lag_seconds` and `toolgate_replication_lag_revisions`.
 An open breaker does not make the gateway unready, since every replica
 shares the upstream; `toolgate_upstream_breaker_state` and
 `toolgate_upstream_breaker_transitions_total` count it, and the

@@ -1396,9 +1396,25 @@ chose that. A limit under 2s, twice the heartbeat, is refused, because
 it would fail between heartbeats.
 
 `deploy/monitoring/alerts.yml` adds `AuthzFollowerLagging`, which fires
-when a follower has been more than 30 s behind for 5 minutes. The
-gateway and mcp followers keep the same `Lag`; reporting it there is a
-task of its own.
+when a follower has been more than 30 s behind for 5 minutes.
+
+The gateway and mcp followers report the same `Lag` under their own
+prefixes. `Lag.Register` takes `grantd`, `wicket` or `toolgate`, and
+`Lag.Readiness` gives every follower's probe the same members
+(`lag_revisions`, `lag_seconds` and, with a limit, `max_lag_seconds`)
+and the same `*LagError`. The limit is `follow_max_lag` in each section
+(`WICKET_FOLLOW_MAX_LAG`, `AUTHZ_MCP_FOLLOW_MAX_LAG`), with serve's rules:
+`0s` by default, otherwise at least `replication.MinMaxLag` (2s), and
+only with `follow`. It is read at start, like `follow`. Past it the
+admin `/readyz` answers 503 with status `replication lag` and the
+`LagError` text, so a load balancer sends forward-auth or agents to
+another replica. Requests are still answered from the copy; only
+readiness changes. On the mcp gateway the probe is the gateway's own
+(`gateway.ReadyHandler`, with every breaker), with the follower's
+members added. A HEAD gets the same status. The gauges are
+`wicket_replication_*` and `toolgate_replication_*`, named like serve's.
+Alerts `AuthzGatewayFollowerLagging` and `AuthzMCPFollowerLagging` fire
+at 30 s for 5 minutes.
 
 `replication.TestLagFromHeartbeats` walks a lag on a fake clock through
 these steps:
@@ -1416,6 +1432,12 @@ cut stream and a catch-up from a checkpoint. `serve.TestFollowerLag`
 checks the figures on `/readyz` and `/metrics`, then stops the leader
 and waits for `/readyz` to fail while `/healthz` and checks still
 answer.
+`gateway.TestFollowerLagReadiness` and `mcp.TestFollowerLagReadiness` do
+the same for a forward-auth and an mcp follower beside one without a
+limit, which stays ready, and check that forward-auth still answers and
+that the mcp probe keeps the breakers. `TestLagReadiness` covers the
+probe members, and the settings tests the new member's rules in the
+environment and the section.
 
 ### Gateway followers
 
@@ -1459,8 +1481,10 @@ form, invitations and the replication paths, gets `307` to the same path
 and query on the leader and is counted in
 `wicket_follower_redirects_total`. On the admin listener it answers reads,
 explain and reload, and refuses writes with `409` and code `follower`.
-`/readyz` reports `role`, `leader`, the revision applied and the leader's
-head from the latest heartbeat. The follower seals and opens cookies with
+`/readyz` reports `role`, `leader`, the revision applied, the leader's
+newest head it has heard of, and its lag (`lag_revisions`,
+`lag_seconds`); with `follow_max_lag` it answers 503 past that limit (see
+"Lag" under "Replication stream" above). The follower seals and opens cookies with
 the leader's `cookie_keys` and signs upstream tokens with its
 `signing_keys`, so both are required to be the leader's and `keys_file`,
 whose rings rotate in each process, is refused. So are `data_dir` and

@@ -426,6 +426,9 @@ func TestSectionReplication(t *testing.T) {
 		{"keys without data_dir", map[string]any{"replication_keys": map[string]string{"env": "RK"}}, "$.mcp.replication_keys", "a leader serves the disk store"},
 		{"short key", map[string]any{"data_dir": filepath.Join(dir, "d"), "replication_keys": map[string]string{"env": "RKS"}},
 			"$.mcp.replication_keys", "key 1 is 3 characters; each key must be at least 16"},
+		{"max lag on a leader", map[string]any{"follow_max_lag": "30s"}, "$.mcp.follow_max_lag", "only a follower lags behind a leader"},
+		{"max lag too short", map[string]any{"follow": "http://leader:8080", "replication_keys": map[string]string{"env": "RK"}, "follow_max_lag": "1s"},
+			"$.mcp.follow_max_lag", "must be 0s (no limit) or at least 2s"},
 	} {
 		r := mcpSchema(t, upstreamEnv).Check(goodSection(t, tc.extra), append(goodEnviron, "RK="+replKey, "RKS=abc"))
 		if r.Problems.Count(pcfg.SeverityError) != 1 || r.Problems[0].Path != tc.path || !strings.Contains(r.Problems[0].Message, tc.msg) {
@@ -445,10 +448,18 @@ func TestSectionReplication(t *testing.T) {
 	if c.dataDir != filepath.Join(dir, "d") || len(c.replKeys) != 2 || c.replKeys[1] != replKey+"x" {
 		t.Fatalf("config: %q %q", c.dataDir, c.replKeys)
 	}
-	// Both are read only at start.
+	// Both are read only at start, as is follow_max_lag.
 	b := c
-	b.dataDir, b.replKeys = "", nil
-	if got := fmt.Sprint(restartOnly(c, b, st.agents, st.agents)); got != "[data_dir replication_keys]" {
+	b.dataDir, b.replKeys, b.maxLag = "", nil, time.Minute
+	if got := fmt.Sprint(restartOnly(c, b, st.agents, st.agents)); got != "[data_dir replication_keys follow_max_lag]" {
 		t.Fatalf("restart-only changes: %s", got)
+	}
+	r = mcpSchema(t, upstreamEnv).Check(goodSection(t, map[string]any{"follow": "http://leader:8080", "replication_keys": map[string]string{"env": "RK"},
+		"follow_max_lag": "45s"}), append(goodEnviron, "RK="+replKey))
+	if len(r.Problems) != 0 {
+		t.Fatal(r.Problems)
+	}
+	if c, err := sectionConfig(pcfg.Get[Settings](r.Config, SectionName)); err != nil || c.maxLag != 45*time.Second || c.follow != "http://leader:8080" {
+		t.Fatalf("a follower's section: %v %q, %v", c.maxLag, c.follow, err)
 	}
 }

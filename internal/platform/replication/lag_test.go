@@ -157,22 +157,27 @@ func TestLagGauges(t *testing.T) {
 	l := newLag(3, clk.now)
 	l.heartbeat(8)
 	clk.add(2500 * time.Millisecond)
-	reg := metrics.New()
-	l.Register(reg, "grantd")
-	var b strings.Builder
-	if err := reg.Write(&b); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"grantd_replication_lag_revisions 5\n",
-		"grantd_replication_lag_seconds 2.5\n",
-		"grantd_replication_applied_revision 3\n",
-		"grantd_replication_leader_head_revision 8\n",
-		"# HELP grantd_replication_lag_seconds ",
-		"# TYPE grantd_replication_lag_revisions gauge\n",
-	} {
-		if !strings.Contains(b.String(), want) {
-			t.Errorf("metrics lack %q:\n%s", want, b.String())
+	for _, prefix := range []string{"grantd", "wicket", "toolgate"} {
+		reg := metrics.New()
+		l.Register(reg, prefix)
+		var b strings.Builder
+		if err := reg.Write(&b); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			prefix + "_replication_lag_revisions 5\n",
+			prefix + "_replication_lag_seconds 2.5\n",
+			prefix + "_replication_applied_revision 3\n",
+			prefix + "_replication_leader_head_revision 8\n",
+			"# HELP " + prefix + "_replication_lag_seconds How long ago the leader was last known",
+			"# TYPE " + prefix + "_replication_lag_revisions gauge\n",
+		} {
+			if !strings.Contains(b.String(), want) {
+				t.Errorf("metrics lack %q:\n%s", want, b.String())
+			}
+		}
+		if n := strings.Count(b.String(), "# TYPE "); n != 4 {
+			t.Errorf("%s: %d families, want 4:\n%s", prefix, n, b.String())
 		}
 	}
 	defer func() {
@@ -180,7 +185,38 @@ func TestLagGauges(t *testing.T) {
 			t.Error("Register took a prefix it has no gauges for")
 		}
 	}()
-	l.Register(reg, "nobody")
+	l.Register(metrics.New(), "nobody")
+}
+
+func TestLagReadiness(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_000_000, 0)}
+	l := newLag(3, clk.now)
+	l.heartbeat(5)
+	clk.add(2500 * time.Millisecond)
+	for _, tc := range []struct {
+		max     time.Duration
+		members int
+		err     bool
+	}{
+		{0, 2, false},
+		{3 * time.Second, 3, false},
+		{2 * time.Second, 3, true},
+	} {
+		body, err := l.Readiness(tc.max)
+		if len(body) != tc.members || body["lag_revisions"] != uint64(2) || body["lag_seconds"] != 2.5 {
+			t.Errorf("Readiness(%s): %v", tc.max, body)
+		}
+		if tc.max > 0 && body["max_lag_seconds"] != tc.max.Seconds() {
+			t.Errorf("Readiness(%s): max_lag_seconds %v", tc.max, body["max_lag_seconds"])
+		}
+		var le *LagError
+		if got := errors.As(err, &le); got != tc.err {
+			t.Errorf("Readiness(%s): error %v", tc.max, err)
+		}
+	}
+	if MinMaxLag != 2*DefaultHeartbeat {
+		t.Errorf("MinMaxLag is %s", MinMaxLag)
+	}
 }
 
 // TestFollowerReportsItsLag runs a follower against a leader: it reads

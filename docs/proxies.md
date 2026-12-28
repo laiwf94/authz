@@ -115,7 +115,9 @@ The main image (the root `Dockerfile`) contains the same binary, so
   makes it a follower that answers `/auth` and `/auth/envoy/` from a copy
   of those sessions and redirects sign-in, logout and every other write
   to the leader. Point the proxy's `auth_request` or `forwardAuth` at a
-  follower beside it and the login routes at the leader.
+  follower beside it and the login routes at the leader. With
+  `WICKET_FOLLOW_MAX_LAG` (at least `2s`) a follower's admin `/readyz`
+  answers `503` while it is further behind its leader than that.
 - **The endpoints, cookies and headers** are the same. That includes the
   `__Host-wicket` cookie, so signed-in users stay signed in across the
   upgrade, and sessions in an existing `WICKET_SESSION_FILE` are kept.

@@ -229,7 +229,11 @@ other write there with a `307`. Point the proxy's forward-auth at a
 follower beside it and the login routes at the leader. A follower given
 the leader's `tenancy` section serves every tenant and organization,
 `/t/acme/auth` included, and picks up a tenant's own providers and apps
-as soon as the leader stores them.
+as soon as the leader stores them. Its admin `/readyz` reports
+`lag_revisions` and `lag_seconds`, as `authz serve`'s does, and so do
+the `wicket_replication_lag_seconds` and `_lag_revisions` gauges. With
+`WICKET_FOLLOW_MAX_LAG` (`follow_max_lag`; at least `2s`, default `0s`
+for no limit) it answers `503` while it is further behind than that.
 
 ```console
 $ WICKET_DATA_DIR=/var/lib/gateway WICKET_REPLICATION_KEYS=$RK authz gateway          # leader
@@ -250,6 +254,10 @@ once, on the leader's admin API, and its grant runs one call wherever it
 lands. Rate limits and daily quotas (the agents' and the tool rules') are
 counted on the leader, so a limit holds across every gateway; a follower
 whose leader does not answer counts in its own memory until it does.
+The follower's admin `/readyz` adds its lag to the breakers, as
+`toolgate_replication_lag_seconds` does on `/metrics`, and
+`AUTHZ_MCP_FOLLOW_MAX_LAG` (`follow_max_lag`) makes it answer `503`
+while the follower is further behind than that.
 
 ```console
 $ AUTHZ_MCP_DATA_DIR=/var/lib/mcp AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp            # leader

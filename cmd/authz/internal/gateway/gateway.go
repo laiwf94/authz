@@ -66,6 +66,8 @@
 //	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no data directory,
 //	                        session file or keys file; with the leader's tenancy section it
 //	                        serves every tenant and organization
+//	WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
+//	                        /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 //
 // WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can
 // instead be read from the file named by WICKET_ADMIN_TOKEN_FILE,
@@ -214,6 +216,8 @@ else comes from the environment:
                           WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE
                           or WICKET_KEYS_FILE. With the leader's tenancy section it serves every
                           tenant and organization from the copy
+  WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
+                          /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 
 WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can be read
 from the file named by WICKET_ADMIN_TOKEN_FILE, WICKET_COOKIE_KEYS_FILE or
@@ -340,6 +344,7 @@ type settings struct {
 	http        httpserver.Options // WICKET_TLS_* and WICKET_DRAIN_*
 	follow      string             // WICKET_FOLLOW: the leader's public base URL; set on a follower
 	replKeys    []string           // WICKET_REPLICATION_KEYS: the keys followers present; a follower presents the first
+	maxLag      time.Duration      // WICKET_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
 }
 
 // replicationError is the first replication problem, named by its
@@ -457,7 +462,14 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	}
 	s.follow = strings.TrimSpace(getenv("WICKET_FOLLOW"))
 	s.replKeys = splitList(getenv("WICKET_REPLICATION_KEYS"))
-	if err := replicationError(replicationProblems(s.follow, s.replKeys, s.dataDir, s.sessionFile, s.keysFile, len(s.signingKeys))); err != nil {
+	if v := getenv("WICKET_FOLLOW_MAX_LAG"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return s, fmt.Errorf("WICKET_FOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least %v", replication.MinMaxLag)
+		}
+		s.maxLag = d
+	}
+	if err := replicationError(replicationProblems(s.follow, s.replKeys, s.dataDir, s.sessionFile, s.keysFile, len(s.signingKeys), s.maxLag)); err != nil {
 		return s, err
 	}
 	return s, nil
@@ -790,7 +802,8 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 			rv = stored.tenancy.Resolver
 		}
 		public, admin = followerPublic(public, follower.leader, rv, reg), followerAdmin(admin, follower.leader)
-		readyz, stopped = follower.ready(), follower.done()
+		follower.run.Follower().Lag().Register(reg, "wicket")
+		readyz, stopped = follower.ready(st.maxLag), follower.done()
 	case repl != nil:
 		// Replication streams set their own deadline for every write,
 		// so the listener's write timeout does not cut them.
@@ -816,7 +829,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		"persistent_sessions", st.sessionFile != "" || st.dataDir != "", "sessions", sessions.Len()}
 	switch {
 	case follower != nil:
-		attrs = append(attrs, "role", "follower", "leader", follower.leader)
+		attrs = append(attrs, "role", "follower", "leader", follower.leader, "follow_max_lag", st.maxLag.String())
 	case repl != nil:
 		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
 	}

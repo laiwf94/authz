@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -310,7 +311,6 @@ type followed struct {
 	run       *replication.Running
 	pins      *pins.Store
 	approvals *approval.Store
-	head      atomic.Uint64 // the leader's head in the latest heartbeat
 }
 
 // followerStores are the stores Applied takes the stream's batches into.
@@ -349,11 +349,6 @@ func startFollower(ctx context.Context, follow, key string, acfg approval.Config
 		}
 		if _, err := st.approvals.Sync(); err != nil {
 			log.Error("taking in replicated approvals failed", "error", err.Error())
-		}
-	}
-	f.OnFrame = func(fr replication.Frame) {
-		if fr.Kind == replication.FrameHeartbeat {
-			fl.head.Store(uint64(fr.Heartbeat.Head))
 		}
 	}
 	f.OnCheckpoint = func(rev storage.Revision, took time.Duration) {
@@ -422,6 +417,55 @@ func (fl *followed) err() error            { return fl.run.Err() }
 // revision is the revision of the leader's store the copy has applied.
 func (fl *followed) revision() storage.Revision { return fl.run.Follower().Store().Head() }
 
+// ready is the follower's readiness probe: the gateway's own (inner),
+// with the follower's role, its leader, the revision it has applied, the
+// leader's newest head it has heard of, and how far behind the leader it
+// is (lag_revisions, lag_seconds) added. With maxLag above 0 the probe
+// answers 503 with status "replication lag" while the follower is further
+// behind than that, so a load balancer sends agents to another replica
+// until it catches up.
+func (fl *followed) ready(inner http.Handler, maxLag time.Duration) http.Handler {
+	lag := fl.run.Follower().Lag()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The gateway's body is read as a GET, so a HEAD gets the same
+		// status.
+		get := r.Clone(r.Context())
+		get.Method = http.MethodGet
+		rec := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
+		inner.ServeHTTP(rec, get)
+		// The gateway's probe answers a JSON object (gateway.ReadyHandler).
+		body := map[string]any{}
+		_ = json.Unmarshal(rec.body.Bytes(), &body)
+		extra, err := lag.Readiness(maxLag)
+		maps.Copy(body, extra)
+		body["role"], body["leader"] = "follower", fl.leader
+		body["revision"] = uint64(fl.revision())
+		body["leader_head"] = uint64(lag.Status().LeaderHead)
+		code := rec.code
+		if err != nil {
+			body["status"], body["error"] = "replication lag", err.Error()
+			code = http.StatusServiceUnavailable
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(code)
+			return
+		}
+		httpx.WriteJSON(w, code, body)
+	})
+}
+
+// bufferedResponse keeps what a handler writes, for ready to add to.
+type bufferedResponse struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (b *bufferedResponse) Header() http.Header         { return b.header }
+func (b *bufferedResponse) Write(p []byte) (int, error) { return b.body.Write(p) }
+func (b *bufferedResponse) WriteHeader(code int)        { b.code = code }
+
 // followerAdmin refuses the admin API's decisions and approvals, which
 // are the leader's, and answers everything else with h.
 func followerAdmin(h http.Handler, leader string) http.Handler {
@@ -457,14 +501,20 @@ func leaderOnly(r *http.Request) bool {
 // replicationProblems applies the rules of the replication settings, for
 // the environment and the section alike: each problem is the setting's
 // section member name and why.
-func replicationProblems(follow string, keys []string, dataDir string) [][2]string {
+func replicationProblems(follow string, keys []string, dataDir string, maxLag time.Duration) [][2]string {
 	var out [][2]string
 	for i, k := range keys {
 		if len(k) < minReplicationKey {
 			out = append(out, [2]string{"replication_keys", fmt.Sprintf("key %d is %d characters; each key must be at least %d", i+1, len(k), minReplicationKey)})
 		}
 	}
+	if maxLag != 0 && maxLag < replication.MinMaxLag {
+		out = append(out, [2]string{"follow_max_lag", fmt.Sprintf("must be 0s (no limit) or at least %v, twice the leader's heartbeat", replication.MinMaxLag)})
+	}
 	if follow == "" {
+		if maxLag != 0 {
+			out = append(out, [2]string{"follow_max_lag", "only a follower lags behind a leader; it needs follow"})
+		}
 		if len(keys) > 0 && dataDir == "" {
 			out = append(out, [2]string{"replication_keys", "a leader serves the disk store holding its pins and approvals to followers; it needs data_dir"})
 		}

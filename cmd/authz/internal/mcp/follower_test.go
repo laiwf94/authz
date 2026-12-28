@@ -330,10 +330,23 @@ func TestFollowerSettings(t *testing.T) {
 		"is not a URL":                                                    {"AUTHZ_MCP_FOLLOW", "http://[::1", "AUTHZ_MCP_REPLICATION_KEYS", replKey},
 		"AUTHZ_MCP_DATA_DIR: a follower keeps its copy": {"AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey,
 			"AUTHZ_MCP_DATA_DIR", filepath.Join(s.dir, "data")},
+		"AUTHZ_MCP_FOLLOW_MAX_LAG: must be 0s (no limit) or at least 2s": {"AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey,
+			"AUTHZ_MCP_FOLLOW_MAX_LAG", "1500ms"},
+		"AUTHZ_MCP_FOLLOW_MAX_LAG: only a follower lags behind a leader; it needs AUTHZ_MCP_FOLLOW": {"AUTHZ_MCP_FOLLOW_MAX_LAG", "30s"},
+		"AUTHZ_MCP_FOLLOW_MAX_LAG must be a duration":                                               {"AUTHZ_MCP_FOLLOW_MAX_LAG", "-1s"},
+		"AUTHZ_MCP_FOLLOW_MAX_LAG must be a duration: 0s for no limit, or at least 2s":              {"AUTHZ_MCP_FOLLOW_MAX_LAG", "later"},
 	} {
 		if err := load(kv...); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: %v, want %q", kv, err, want)
 		}
+	}
+	for _, v := range []string{"0s", "2s", "1m"} {
+		if err := load("AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey, "AUTHZ_MCP_FOLLOW_MAX_LAG", v); err != nil {
+			t.Errorf("AUTHZ_MCP_FOLLOW_MAX_LAG=%s: %v", v, err)
+		}
+	}
+	if got := envNames("follow_max_lag needs follow"); got != "AUTHZ_MCP_FOLLOW_MAX_LAG needs AUTHZ_MCP_FOLLOW" {
+		t.Fatalf("envNames: %s", got)
 	}
 	if got := envNames("follow and data_dir, not a follower's replication_keys"); got !=
 		"AUTHZ_MCP_FOLLOW and AUTHZ_MCP_DATA_DIR, not a follower's AUTHZ_MCP_REPLICATION_KEYS" {

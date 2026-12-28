@@ -102,7 +102,7 @@ const MaxFollowWait = time.Minute
 // MinFollowMaxLag is the shortest follow_max_lag other than 0s: a
 // follower that keeps up reads up to one heartbeat (a second) behind, so a
 // shorter limit would fail its readiness between heartbeats.
-const MinFollowMaxLag = 2 * replication.DefaultHeartbeat
+const MinFollowMaxLag = replication.MinMaxLag
 
 // followerWait is api.Config.FollowerWait for a follow_wait of d, where
 // 0 means redirect at once.

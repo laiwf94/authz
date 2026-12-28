@@ -84,14 +84,20 @@ const minReplicationKey = 16
 // replicationProblems applies the rules of the replication settings, for
 // the environment and the section alike: each problem is the setting's
 // section field name and why.
-func replicationProblems(follow string, keys []string, dataDir, sessionFile, keysFile string, signingKeys int) [][2]string {
+func replicationProblems(follow string, keys []string, dataDir, sessionFile, keysFile string, signingKeys int, maxLag time.Duration) [][2]string {
 	var out [][2]string
 	for i, k := range keys {
 		if len(k) < minReplicationKey {
 			out = append(out, [2]string{"replication_keys", fmt.Sprintf("key %d is %d characters; each key must be at least %d", i+1, len(k), minReplicationKey)})
 		}
 	}
+	if maxLag != 0 && maxLag < replication.MinMaxLag {
+		out = append(out, [2]string{"follow_max_lag", fmt.Sprintf("must be 0s (no limit) or at least %v, twice the leader's heartbeat", replication.MinMaxLag)})
+	}
 	if follow == "" {
+		if maxLag != 0 {
+			out = append(out, [2]string{"follow_max_lag", "only a follower lags behind a leader; it needs follow"})
+		}
 		if len(keys) > 0 && dataDir == "" {
 			out = append(out, [2]string{"replication_keys", "a leader serves the disk store holding its sessions to followers; it needs data_dir"})
 		}
@@ -302,7 +308,6 @@ type followed struct {
 	leader string
 	run    *replication.Running
 	stored *sessionStorage
-	head   atomic.Uint64 // the leader's head in the latest heartbeat
 	// tenants follows which tenants' own providers and apps the
 	// replicated batches change; nil without tenancy.
 	tenants *tenantWatch
@@ -347,11 +352,6 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv 
 			if err := fl.tenants.scan(); err != nil {
 				log.Error("reading the tenants a replicated batch changed failed", "error", err.Error())
 			}
-		}
-	}
-	f.OnFrame = func(fr replication.Frame) {
-		if fr.Kind == replication.FrameHeartbeat {
-			fl.head.Store(uint64(fr.Heartbeat.Head))
 		}
 	}
 	f.OnCheckpoint = func(rev storage.Revision, took time.Duration) {
@@ -509,14 +509,27 @@ func (fl *followed) done() <-chan struct{} { return fl.run.Done() }
 func (fl *followed) err() error            { return fl.run.Err() }
 
 // ready is the follower's readiness probe: its role, its leader, the
-// revision it has applied and the leader's head as of its latest
-// heartbeat.
-func (fl *followed) ready() http.Handler {
+// revision it has applied, the leader's newest head it has heard of, and
+// how far behind the leader it is (lag_revisions, lag_seconds). With
+// maxLag above 0 the probe answers 503 with status "replication lag"
+// while the follower is further behind than that, so a load balancer
+// sends forward-auth to another replica until it catches up.
+func (fl *followed) ready(maxLag time.Duration) http.Handler {
+	lag := fl.run.Follower().Lag()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := lag.Readiness(maxLag)
+		body["status"], body["role"], body["leader"] = "ready", "follower", fl.leader
+		body["revision"] = uint64(fl.run.Follower().Store().Head())
+		body["leader_head"] = uint64(lag.Status().LeaderHead)
+		code := http.StatusOK
+		if err != nil {
+			body["status"], body["error"] = "replication lag", err.Error()
+			code = http.StatusServiceUnavailable
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ready", "role": "follower", "leader": fl.leader,
-			"revision": uint64(fl.run.Follower().Store().Head()), "leader_head": fl.head.Load()})
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(body)
 	})
 }
 
