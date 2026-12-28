@@ -21,7 +21,12 @@
 // typed into the username field, which is sometimes their password.
 // Usernames are counted whether or not a user has them, so the lockout
 // behaves the same for names that exist and names that don't, and tells
-// an attacker nothing about which is which.
+// an attacker nothing about which is which. A name that belongs to a user
+// is counted against the user's account instead (Attempt.Account), so the
+// username and the email address of one user share a counter and an
+// attacker cannot get twice the guesses by taking turns with them. The
+// one thing that tells: someone who already knows both a username and an
+// address, and locks the account through one, finds the other locked too.
 //
 // A counter with no failure for Policy.Window, and no lock running, is
 // spent and is removed by Sweep; the Store sweeps a tenant by itself
@@ -30,7 +35,7 @@
 // Keys, in storage.SpaceDirectory under the tenant's scope:
 //
 //	"l" "k"       -> the tenant's 32-byte HMAC key
-//	"l" "u" hash  -> a username's counter, as JSON
+//	"l" "u" hash  -> a username's or an account's counter, as JSON
 //	"l" "i" hash  -> a client address's counter, as JSON
 package lockout
 
@@ -92,6 +97,9 @@ const (
 	rowUser = "u"
 	rowAddr = "i"
 	keySize = 32
+	// account is the HMAC kind of an account's counter, kept in the
+	// username rows: the kind keeps the two apart.
+	account = "a"
 )
 
 // ErrInvalid is a tenant ID or policy that cannot be used.
@@ -167,6 +175,10 @@ type Attempt struct {
 	// Username is the name the attempt signed in with, as typed: it is
 	// compared without case and surrounding space.
 	Username string
+	// Account is the ID of the user Username names, when there is one.
+	// The attempt is then counted against the account rather than the
+	// name, so every name the user signs in with shares one counter.
+	Account string
 	// Addr is the client's address; empty counts no address.
 	Addr string
 }
@@ -245,6 +257,10 @@ type Store struct {
 	// for outside them.
 	keyMu  sync.Mutex
 	stripe [stripes]sync.Mutex
+	// inflight counts, per stripe, the attempts Begin let through whose
+	// outcome is not known yet, by tenant and row; stripe[i] guards
+	// inflight[i].
+	inflight [stripes]map[string]int
 }
 
 type tenantState struct {
@@ -323,10 +339,14 @@ func (s *Store) readKey(tenantID string, tx *tenant.Tx) ([]byte, error) {
 	return k, nil
 }
 
-// rows are an attempt's counter rows under key; addr is empty without
-// an address.
+// rows are an attempt's counter rows under key: its account's, or else
+// its username's, and its address's, empty without an address.
 func rows(key []byte, a Attempt) (user, addr string) {
-	user = digest(key, rowUser, NormalUsername(a.Username))
+	if a.Account != "" {
+		user = digest(key, account, a.Account)
+	} else {
+		user = digest(key, rowUser, NormalUsername(a.Username))
+	}
 	if a.Addr != "" {
 		addr = digest(key, rowAddr, NormalAddr(a.Addr))
 	}
@@ -399,6 +419,123 @@ func (s *Store) Check(tenantID string, a Attempt, p Policy) (Status, error) {
 		return nil
 	})
 	return st, err
+}
+
+// Begin is Check for an attempt about to be checked, counting the
+// attempts already being checked as failures: while as many attempts as
+// it would take to lock the account (or name) or the address are under
+// way, another is refused as locked for a second. Without it, a burst of
+// attempts sent at once would all pass Check before the first failure
+// was counted, and get any number of guesses within one lock. When the
+// attempt is let through, release must be called once its outcome has
+// been counted with Fail or Succeed.
+//
+// Attempts are counted in this process only: a tenant's counters are
+// written by one process, the store's leader.
+func (s *Store) Begin(tenantID string, a Attempt, p Policy) (st Status, release func(), err error) {
+	sc, err := scopeOf(tenantID)
+	if err != nil {
+		return Status{}, nil, err
+	}
+	p = p.withDefaults()
+	key, err := s.makeKey(tenantID, sc)
+	if err != nil {
+		return Status{}, nil, err
+	}
+	un, an := rows(key, a)
+	idx := stripesOf(tenantID, un, an)
+	for _, i := range idx {
+		s.stripe[i].Lock()
+	}
+	defer func() {
+		for _, i := range idx {
+			s.stripe[i].Unlock()
+		}
+	}()
+	now := s.clk.Now()
+	var user, addr counter
+	if err := s.ts.View(sc, func(tx *tenant.Tx) error {
+		var err error
+		if user, _, err = getCounter(tx, rowUser, un); err != nil {
+			return err
+		}
+		if an != "" {
+			addr, _, err = getCounter(tx, rowAddr, an)
+		}
+		return err
+	}); err != nil {
+		return Status{}, nil, err
+	}
+	st = status(now, p, user, addr)
+	if st.Locked {
+		return st, nil, nil
+	}
+	uk, ak := tenantID+"\x00"+rowUser+un, tenantID+"\x00"+rowAddr+an
+	ui, ai := stripeOf(tenantID, un), stripeOf(tenantID, an)
+	pending := func(i int, k string) int { return s.inflight[i][k] }
+	busy := Status{Locked: true, Failures: st.Failures, Until: now.Add(time.Second)}
+	switch {
+	case st.Failures+pending(ui, uk) >= p.UserFailures:
+		busy.By = ByUser
+		return busy, nil, nil
+	case an != "" && live(addr, now, p)+pending(ai, ak) >= p.AddrFailures:
+		busy.By = ByAddr
+		return busy, nil, nil
+	}
+	s.add(ui, uk, 1)
+	if an != "" {
+		s.add(ai, ak, 1)
+	}
+	var once sync.Once
+	return st, func() {
+		once.Do(func() {
+			for _, i := range idx {
+				s.stripe[i].Lock()
+			}
+			s.add(ui, uk, -1)
+			if an != "" {
+				s.add(ai, ak, -1)
+			}
+			for _, i := range idx {
+				s.stripe[i].Unlock()
+			}
+		})
+	}, nil
+}
+
+// live is c's failures that still count at now.
+func live(c counter, now time.Time, p Policy) int {
+	if c.spent(now, p) {
+		return 0
+	}
+	return c.Failures
+}
+
+// add moves row k's count of attempts under way in stripe i by d; the
+// caller holds stripe i.
+func (s *Store) add(i int, k string, d int) {
+	m := s.inflight[i]
+	if m == nil {
+		m = map[string]int{}
+		s.inflight[i] = m
+	}
+	if m[k] += d; m[k] <= 0 {
+		delete(m, k)
+	}
+}
+
+// InFlight is how many attempts Begin has let through and not yet
+// released, across every tenant.
+func (s *Store) InFlight() int {
+	n := 0
+	for i := range s.inflight {
+		s.stripe[i].Lock()
+		for _, c := range s.inflight[i] {
+			n += c
+		}
+		s.stripe[i].Unlock()
+	}
+	return n
 }
 
 // Fail counts a failed attempt against its username and its address,
@@ -507,8 +644,8 @@ func (s *Store) makeKey(tenantID string, sc tenant.Scope) ([]byte, error) {
 	return key, nil
 }
 
-// Succeed clears the counter of a's username after it signed in. The
-// address's counter stays as it is.
+// Succeed clears the counter of a's account (or username) after it
+// signed in. The address's counter stays as it is.
 func (s *Store) Succeed(tenantID string, a Attempt) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {

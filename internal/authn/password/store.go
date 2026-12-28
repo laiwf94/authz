@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -62,6 +63,11 @@ type Store struct {
 	// beforeRehash, when set, runs in Verify between computing a new hash
 	// and storing it, for tests.
 	beforeRehash func()
+	// paces holds each tenant's check times (tenant ID -> *tenantPace),
+	// and wall tells the time they are measured with: the real clock,
+	// whatever Clock is, since a refusal really waits.
+	paces sync.Map
+	wall  func() time.Time
 }
 
 // NewStore returns a Store over ts.
@@ -77,7 +83,7 @@ func newStore(ts *tenant.Store, o Options, minMem, minWork uint64) (*Store, erro
 		return nil, fmt.Errorf("%w: tenant store does not scope the directory", ErrInvalid)
 	}
 	s := &Store{ts: ts, defaults: o.Defaults, limits: o.Limits, clk: clock.Or(o.Clock), rand: o.Random,
-		minMem: minMem, minWork: minWork}
+		minMem: minMem, minWork: minWork, wall: time.Now}
 	if s.defaults == (Params{}) {
 		s.defaults = DefaultParams
 	}
@@ -184,13 +190,15 @@ func (s *Store) acquire(ctx context.Context) error {
 
 func (s *Store) release() { <-s.sem }
 
-// hash hashes password with p in a hashing slot.
-func (s *Store) hash(ctx context.Context, password string, p Params) (string, error) {
+// hash hashes password with tenantID's parameters p in a hashing slot,
+// and times it for Pace.
+func (s *Store) hash(ctx context.Context, tenantID, password string, p Params) (encoded string, err error) {
 	if err := s.acquire(ctx); err != nil {
 		return "", err
 	}
 	defer s.release()
-	return New(password, p, s.rand)
+	s.timed(tenantID, currentKind(p), func() { encoded, err = New(password, p, s.rand) })
+	return encoded, err
 }
 
 // Set hashes password with tenantID's parameters and stores it as user
@@ -213,7 +221,7 @@ func (s *Store) Set(ctx context.Context, tenantID, id, password string) error {
 	if err != nil {
 		return err
 	}
-	encoded, err := s.hash(ctx, password, p)
+	encoded, err := s.hash(ctx, tenantID, password, p)
 	if err != nil {
 		return err
 	}
@@ -325,6 +333,10 @@ type Result struct {
 // the new hash, unless the password was changed meanwhile. A failure to
 // store it is returned with the match as ErrRehash: errors.Is(err,
 // ErrMismatch) is false, and the sign-in may go ahead.
+//
+// Every hash Verify checks or makes is timed for Pace, so that a caller
+// that Waits before refusing takes as long for a user with an old kind of
+// hash as for any other name.
 func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Result, error) {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -352,7 +364,7 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 		return Result{}, fmt.Errorf("%w: password longer than %d bytes", ErrMismatch, MaxLen)
 	}
 	if !found {
-		if _, err := s.hash(ctx, password, p); err != nil {
+		if _, err := s.hash(ctx, tenantID, password, p); err != nil {
 			return Result{}, err
 		}
 		return Result{}, ErrNoPassword
@@ -364,7 +376,8 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 	if err := s.acquire(ctx); err != nil {
 		return Result{}, err
 	}
-	ok, err := h.Matches(password)
+	var ok bool
+	s.timed(tenantID, kindOf(h), func() { ok, err = h.Matches(password) })
 	s.release()
 	if err != nil {
 		return Result{}, fmt.Errorf("stored password of %s: %w", id, err)
@@ -375,7 +388,7 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 	if h.Current(p) {
 		return Result{}, nil
 	}
-	encoded, err := s.hash(ctx, password, p)
+	encoded, err := s.hash(ctx, tenantID, password, p)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrRehash, err)
 	}
@@ -407,7 +420,8 @@ func (s *Store) Verify(ctx context.Context, tenantID, id, password string) (Resu
 // Decoy spends as long as Verify takes to check a password against a
 // current hash in tenant tenantID, and checks nothing. A sign-in calls it
 // for a username no user has, or one that may not sign in, so the time
-// it takes does not tell those apart from a wrong password.
+// it takes does not tell those apart from a wrong password; Wait then
+// pads it to the slowest kind of hash in the tenant.
 func (s *Store) Decoy(ctx context.Context, tenantID, password string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -423,7 +437,7 @@ func (s *Store) Decoy(ctx context.Context, tenantID, password string) error {
 	if len(password) > MaxLen {
 		return nil
 	}
-	_, err = s.hash(ctx, password, p)
+	_, err = s.hash(ctx, tenantID, password, p)
 	return err
 }
 

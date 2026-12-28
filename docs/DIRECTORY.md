@@ -48,9 +48,23 @@ password don't match") and take as long as each other: for a name no user
 can sign in with, a hash with the tenant's parameters is computed and
 thrown away.
 
+That alone would still tell one kind of user apart: one whose stored
+hash takes longer or shorter to check than the tenant's parameters do,
+such as an imported bcrypt or PBKDF2 hash, or an argon2id hash from
+before the parameters changed. So the password store times every check
+per tenant and per kind of hash (algorithm and cost), smoothed as TCP
+smooths round-trip times (RFC 6298: the mean plus four deviations), and
+a refused sign-in is answered only once the slowest kind checked in the
+tenant in the last 24 hours would have finished, counted from the start
+of its check. Every refusal then takes about as long, whichever hash it
+checked or whether it checked one at all. The wait sleeps and holds no
+hashing slot, and is at most 5 seconds. A kind is known once a check of it
+has been timed in the running process, so after a restart the first wrong
+password for each older kind of hash takes its own time.
+
 ### Lockout
 
-Failed sign-ins are counted per username and per client address, in the
+Failed sign-ins are counted per account and per client address, in the
 directory's store, so the counts hold across restarts and every node of a
 cluster shares them:
 
@@ -66,10 +80,13 @@ cluster shares them:
 }
 ```
 
-Every `user_failures` failures of one username in a row (at most 100, the
+Every `user_failures` failures of one account in a row (at most 100, the
 limit of NIST SP 800-63B 5.2.2) lock it for `lock`; each further lock is
-twice as long as the one before, up to `max_lock`. A sign-in that succeeds
-clears the username's count. `address_failures` failures from one client
+twice as long as the one before, up to `max_lock`. An account's failures
+are counted together whichever of its names they used: the username in
+any case or the email address, so taking turns with them gets no more
+guesses. A name no user has is counted on its own. A sign-in that
+succeeds clears the account's count. `address_failures` failures from one client
 address, whatever usernames they tried, lock the address the same way; a
 success does not clear that count, so an attacker's own account cannot
 reset the address it sprays others from. IPv6 addresses count per /64. A
@@ -77,19 +94,38 @@ count with no failure for `window` starts again. While either is locked,
 a try is refused with 429 and `Retry-After` before its password is
 checked, and the form says to wait.
 
+Tries still being checked count as failures until they are: while as many
+tries at one account, or from one address, are under way as it would
+take to lock it, another is refused with 429 and `Retry-After: 1`. So a
+burst of guesses sent at the same moment gets no more of them checked
+than guesses sent one after another. The audit record of a try refused as
+locked says, in `checked`, whether its own password was checked first
+(the failure that set the lock) or not.
+
 The lock throttles rather than shuts out: an attacker who knows a username
 can slow its owner down but never lock them out until an administrator
 steps in, and gets at most about 250 guesses at it a day with the
 defaults (the values above). Usernames no user has are counted the same
-way, so the lockout does not tell which usernames exist. The counters are
+way, so the lockout does not tell which usernames exist. Counting by
+account does tell one thing: someone who already knows both a username
+and an email address, and locks the account through one, finds the other
+locked as well, at the cost of locking it. The counters are
 keyed by an HMAC of the username or address under a key kept per tenant,
 so the store never holds what was typed into the username field, which is
 sometimes a password. Counters that have run out are removed as failures
 come in.
 
 The client address is the connection's, or, from `trusted_proxies`, the
-nearest untrusted address in `X-Forwarded-For`. The per-address login rate
-limit (`login_rate`) applies to the form too.
+nearest untrusted address in `X-Forwarded-For`, read from the right, so
+addresses a client puts in front of the one the proxy appends are ignored.
+The per-address login rate limit (`login_rate`) applies to the form too.
+
+The attack corpus (`test/attacks`, [docs/ATTACKS.md](ATTACKS.md)) runs
+these against the gateway: the answers and timing of refusals for
+accounts with every kind of hash against names nobody has, the lockout as
+an oracle, spraying from one address, from a botnet and across an IPv6
+/64, and getting round the lockout by spelling, forged `X-Forwarded-For`
+and bursts.
 
 ## Breached passwords
 

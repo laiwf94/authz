@@ -24,10 +24,16 @@ const (
 	LoginCSRF      Class = "login-csrf"
 	TokenConfusion Class = "token-confusion"
 	OpenRedirect   Class = "open-redirect"
+	// Password sign-in (#94).
+	UserEnumeration  Class = "user-enumeration"
+	PasswordSpraying Class = "password-spraying"
+	LockoutBypass    Class = "lockout-bypass"
 )
 
-// required are the classes the corpus must cover (#102, "Done when").
-var required = []Class{SSRF, PathTraversal, Encoding, Unicode, ToolPoisoning, RugPull, SessionHijack, LoginCSRF, TokenConfusion}
+// required are the classes the corpus must cover (#102, "Done when"),
+// and those of password sign-in (#94).
+var required = []Class{SSRF, PathTraversal, Encoding, Unicode, ToolPoisoning, RugPull, SessionHijack, LoginCSRF, TokenConfusion,
+	UserEnumeration, PasswordSpraying, LockoutBypass}
 
 // Surface is the part of the product an attack is aimed at.
 type Surface string
@@ -72,16 +78,22 @@ var controls = map[string]Control{
 	"agents.credential":      {"Upstream credentials injected by the gateway; agent credentials never forwarded", "internal/agents/gateway/config.go", "credential_env"},
 
 	// Sign-in.
-	"authn.state":          {"Login state bound to the browser by a sealed cookie, single use", "internal/authn/server/login.go", "func (s *Server) takeLoginState("},
-	"authn.pkce":           {"PKCE binds the authorization code to the browser that started the login", "internal/authn/oidc/oidc.go", "code_verifier"},
-	"authn.session-seal":   {"Session cookies sealed (AEAD) for one purpose with the gateway's keys", "internal/platform/seal/seal.go", "func (kr *Keyring) Seal("},
-	"authn.session-store":  {"Sessions live on the server: a cookie names a session that must still exist", "internal/authn/session/session.go", "func (s *Store) Get("},
-	"authn.session-rotate": {"A new session id at every sign-in (no fixation)", "internal/authn/server/login.go", "func (s *Server) finishLogin("},
-	"authn.logout-csrf":    {"Sign-out needs a POST with a token sealed for the session", "internal/authn/server/logout.go", "purposeLogout"},
-	"authn.access-token":   {"Access tokens: RFC 9068 type, signature, issuer, audience, lifetime", "internal/authn/oidc/access.go", "func (p *Provider) VerifyAccessToken("},
-	"authn.bearer-request": {"Exactly one well-formed Bearer credential", "internal/authn/server/bearer.go", "ReasonBearerRequest"},
-	"authn.redirect":       {"Redirect targets only to configured hosts, parsed strictly", "internal/authn/redirect/redirect.go", "func (v *Validator) Validate("},
-	"authn.path-rules":     {"Forward-auth paths must be canonical before rules are matched", "internal/authn/policy/paths.go", "func (p *Policy) Decide("},
+	"authn.state":            {"Login state bound to the browser by a sealed cookie, single use", "internal/authn/server/login.go", "func (s *Server) takeLoginState("},
+	"authn.pkce":             {"PKCE binds the authorization code to the browser that started the login", "internal/authn/oidc/oidc.go", "code_verifier"},
+	"authn.session-seal":     {"Session cookies sealed (AEAD) for one purpose with the gateway's keys", "internal/platform/seal/seal.go", "func (kr *Keyring) Seal("},
+	"authn.session-store":    {"Sessions live on the server: a cookie names a session that must still exist", "internal/authn/session/session.go", "func (s *Store) Get("},
+	"authn.session-rotate":   {"A new session id at every sign-in (no fixation)", "internal/authn/server/login.go", "func (s *Server) finishLogin("},
+	"authn.logout-csrf":      {"Sign-out needs a POST with a token sealed for the session", "internal/authn/server/logout.go", "purposeLogout"},
+	"authn.access-token":     {"Access tokens: RFC 9068 type, signature, issuer, audience, lifetime", "internal/authn/oidc/access.go", "func (p *Provider) VerifyAccessToken("},
+	"authn.bearer-request":   {"Exactly one well-formed Bearer credential", "internal/authn/server/bearer.go", "ReasonBearerRequest"},
+	"authn.redirect":         {"Redirect targets only to configured hosts, parsed strictly", "internal/authn/redirect/redirect.go", "func (v *Validator) Validate("},
+	"authn.path-rules":       {"Forward-auth paths must be canonical before rules are matched", "internal/authn/policy/paths.go", "func (p *Policy) Decide("},
+	"authn.password-uniform": {"One answer for every wrong username or password, whichever it was", "internal/authn/server/password.go", "msgBadCredentials = "},
+	"authn.password-pace":    {"Refusals wait out the slowest kind of hash checked in the tenant, decoy or stored", "internal/authn/password/pace.go", "func (s *Store) Wait("},
+	"authn.lockout-user":     {"Failures counted per account, across all its names and every address, or per name when no account has it", "internal/authn/lockout/lockout.go", "user = digest(key, account, a.Account)"},
+	"authn.lockout-addr":     {"Failures counted per client address, IPv6 per /64, and not cleared by a success", "internal/authn/lockout/lockout.go", "func NormalAddr("},
+	"authn.lockout-inflight": {"Tries under way count as failures, so a burst gets no more guesses than tries one at a time", "internal/authn/lockout/lockout.go", "func (s *Store) Begin("},
+	"authn.client-ip":        {"The client address is the connection's, or the nearest untrusted hop a trusted proxy reports", "internal/authn/server/ratelimit.go", "func clientIP("},
 
 	// Checks.
 	"authz.api-keys":     {"Every API request needs one of the configured API keys", "internal/authz/api/api.go", "func (s *Server) SetAPIKeys("},

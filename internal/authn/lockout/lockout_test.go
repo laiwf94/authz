@@ -155,6 +155,45 @@ func TestWindowForgets(t *testing.T) {
 	}
 }
 
+// TestAccountCountsEveryName: attempts that name one account through its
+// username and its email address share the account's counter, which a
+// success clears; a name with no account keeps its own, and an account
+// ID never meets a username that is spelled the same.
+func TestAccountCountsEveryName(t *testing.T) {
+	s, _, _ := newStore(t, nil, lockout.Options{})
+	byName := lockout.Attempt{Username: "alice", Account: "u-alice"}
+	byEmail := lockout.Attempt{Username: "Alice@Example.com", Account: "u-alice"}
+	fail(t, s, "acme", byName, small)
+	fail(t, s, "acme", byEmail, small)
+	if st := check(t, s, "acme", byName, small); st.Locked || st.Failures != 2 {
+		t.Fatalf("two failures through two names: %+v", st)
+	}
+	if st := fail(t, s, "acme", byName, small); !st.Locked || st.By != lockout.ByUser {
+		t.Fatalf("third failure, by either name, locks the account: %+v", st)
+	}
+	if st := check(t, s, "acme", byEmail, small); !st.Locked {
+		t.Fatalf("the address is a way round the lock: %+v", st)
+	}
+	// The bare names have no failures of their own, and a username
+	// spelled like the account ID is another counter.
+	for _, u := range []string{"alice", "alice@example.com", "u-alice"} {
+		if st := check(t, s, "acme", lockout.Attempt{Username: u}, small); st.Locked || st.Failures != 0 {
+			t.Fatalf("name %q: %+v", u, st)
+		}
+	}
+	// Once the lock ends, a success through either name clears it.
+	s2, _, clk := newStore(t, nil, lockout.Options{})
+	fail(t, s2, "acme", byName, small)
+	fail(t, s2, "acme", byEmail, small)
+	if err := s2.Succeed("acme", byEmail); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if st := check(t, s2, "acme", byName, small); st.Failures != 0 {
+		t.Fatalf("after a success by address: %+v", st)
+	}
+}
+
 func TestSuccessClearsUserNotAddress(t *testing.T) {
 	s, _, _ := newStore(t, nil, lockout.Options{})
 	p := small
@@ -494,4 +533,107 @@ func itoa(i int) string {
 		b = append([]byte{byte('0' + i%10)}, b...)
 	}
 	return string(b)
+}
+
+// TestBeginCountsAttemptsUnderWay: a burst of attempts at one account
+// gets as many through as it takes to lock it, however many are sent at
+// once; the rest are refused as locked for a second, until those under
+// way are counted.
+func TestBeginCountsAttemptsUnderWay(t *testing.T) {
+	s, _, clk := newStore(t, nil, lockout.Options{})
+	a := lockout.Attempt{Username: "alice", Account: "u-alice", Addr: "198.51.100.1"}
+	const burst = 50
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		releases []func()
+		busy     []lockout.Status
+	)
+	for range burst {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, release, err := s.Begin("acme", a, small)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if release == nil {
+				busy = append(busy, st)
+				return
+			}
+			releases = append(releases, release)
+		}()
+	}
+	wg.Wait()
+	if len(releases) != small.UserFailures || s.InFlight() != 2*small.UserFailures {
+		t.Fatalf("%d of %d let through (%d rows under way), want %d", len(releases), burst, s.InFlight(), small.UserFailures)
+	}
+	for _, st := range busy {
+		if !st.Locked || st.By != lockout.ByUser || !st.Until.Equal(t0.Add(time.Second)) {
+			t.Fatalf("refused attempt: %+v", st)
+		}
+	}
+	// Another account at the same address is not held up.
+	if _, release, err := s.Begin("acme", lockout.Attempt{Username: "bob", Account: "u-bob", Addr: a.Addr}, small); err != nil || release == nil {
+		t.Fatalf("another account: %v", err)
+	} else {
+		release()
+	}
+	// The attempts fail and are released: the account is locked for real.
+	for _, release := range releases {
+		fail(t, s, "acme", a, small)
+		release()
+		release() // a second call does nothing
+	}
+	if n := s.InFlight(); n != 0 {
+		t.Fatalf("%d still under way", n)
+	}
+	st, release, err := s.Begin("acme", a, small)
+	if err != nil || release != nil || !st.Locked || !st.Until.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("after the burst failed: %+v %v", st, err)
+	}
+	clk.Advance(time.Minute)
+	if _, release, err := s.Begin("acme", a, small); err != nil || release == nil {
+		t.Fatalf("after the lock: %v", err)
+	} else {
+		release()
+	}
+}
+
+// TestBeginAddress: attempts under way count against the address too,
+// with the address's failures in its window.
+func TestBeginAddress(t *testing.T) {
+	s, _, clk := newStore(t, nil, lockout.Options{})
+	addr := "2001:db8:1:2::7"
+	for i := range small.AddrFailures - 2 {
+		fail(t, s, "acme", lockout.Attempt{Username: "n" + itoa(i), Addr: addr}, small)
+	}
+	_, r1, err := s.Begin("acme", lockout.Attempt{Username: "x", Addr: "2001:db8:1:2::8"}, small)
+	if err != nil || r1 == nil {
+		t.Fatalf("first: %v", err)
+	}
+	_, r2, err := s.Begin("acme", lockout.Attempt{Username: "y", Addr: addr}, small)
+	if err != nil || r2 == nil {
+		t.Fatalf("second: %v", err)
+	}
+	st, r3, err := s.Begin("acme", lockout.Attempt{Username: "z", Addr: addr}, small)
+	if err != nil || r3 != nil || st.By != lockout.ByAddr {
+		t.Fatalf("third under way from the /64: %+v %v", st, err)
+	}
+	r1()
+	r2()
+	// Once the address's failures are out of their window, only those
+	// under way count.
+	clk.Advance(small.Window)
+	for i := range small.AddrFailures - 1 {
+		if _, r, err := s.Begin("acme", lockout.Attempt{Username: "w" + itoa(i), Addr: addr}, small); err != nil || r == nil {
+			t.Fatalf("attempt %d after the window: %v", i, err)
+		}
+	}
+	if _, _, err := s.Begin("", lockout.Attempt{Username: "x"}, small); !errors.Is(err, lockout.ErrInvalid) {
+		t.Fatalf("no tenant: %v", err)
+	}
 }

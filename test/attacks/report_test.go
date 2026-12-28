@@ -79,6 +79,12 @@ var threats = []Threat{
 	{"open-redirect", "The sign-in flow sends a freshly signed-in user to the attacker",
 		"A phishing page that the user reached from the real sign-in",
 		[]pair{{OpenRedirect, SignIn}}},
+	{"user-enumeration", "The password sign-in tells which names are accounts",
+		"A list of real usernames to guess at, from the answers, their timing or the lockout",
+		[]pair{{UserEnumeration, SignIn}}},
+	{"password-guessing", "More password guesses than the lockout means to allow",
+		"An account's password from guessing it many times, or a common password that one of many accounts uses",
+		[]pair{{PasswordSpraying, SignIn}, {LockoutBypass, SignIn}}},
 	{"token-confusion", "A credential accepted where it was never meant to be",
 		"An ID token, another audience's or issuer's token, an unsigned one, or an agent's key, honoured by the wrong component",
 		[]pair{{TokenConfusion, SignIn}, {TokenConfusion, ToolCall}, {TokenConfusion, Check}}},
@@ -88,7 +94,8 @@ var threats = []Threat{
 }
 
 // classOrder is the order of the report's sections and summary rows.
-var classOrder = []Class{SSRF, PathTraversal, Encoding, Unicode, ToolPoisoning, RugPull, SessionHijack, LoginCSRF, TokenConfusion, OpenRedirect}
+var classOrder = []Class{SSRF, PathTraversal, Encoding, Unicode, ToolPoisoning, RugPull, SessionHijack, LoginCSRF, TokenConfusion, OpenRedirect,
+	UserEnumeration, PasswordSpraying, LockoutBypass}
 
 var surfaceOrder = []Surface{SignIn, Check, ToolCall}
 

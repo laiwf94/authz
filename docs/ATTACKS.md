@@ -2,7 +2,7 @@
 
 <!-- Generated from test/attacks by `go test ./test/attacks -run TestAttackDocs -update`; do not edit. -->
 
-The product's attack corpus (#102): 90 attacks against sign-in (the sign-on
+The product's attack corpus (#102): 99 attacks against sign-in (the sign-on
 gateway), checks (the authorization API) and tool calls (the MCP gateway).
 Each case runs against the real component over HTTP and passes only when
 the control it names refused the attack with that control's answer and the
@@ -31,7 +31,10 @@ Each case belongs to one threat of the [threat model](DESIGN.md#threat-model).
 | [login-csrf](#login-csrf) | 5 | · | · | 5 |
 | [token-confusion](#token-confusion) | 6 | 4 | 7 | 17 |
 | [open-redirect](#open-redirect) | 1 | · | · | 1 |
-| **Total** | **19** | **10** | **61** | **90** |
+| [user-enumeration](#user-enumeration) | 3 | · | · | 3 |
+| [password-spraying](#password-spraying) | 3 | · | · | 3 |
+| [lockout-bypass](#lockout-bypass) | 3 | · | · | 3 |
+| **Total** | **28** | **10** | **61** | **99** |
 
 ## Controls
 
@@ -59,7 +62,13 @@ Where each control is implemented, and how many cases it stops.
 | <a id="control-agents-url-strict"></a>URLs must follow RFC 3986 with a host that is an address or a name not ending in a number, and no user information (`agents.url-strict`) | [`internal/agents/schema/schema.go`](../internal/agents/schema/schema.go) | 13 |
 | <a id="control-authn-access-token"></a>Access tokens: RFC 9068 type, signature, issuer, audience, lifetime (`authn.access-token`) | [`internal/authn/oidc/access.go`](../internal/authn/oidc/access.go) | 5 |
 | <a id="control-authn-bearer-request"></a>Exactly one well-formed Bearer credential (`authn.bearer-request`) | [`internal/authn/server/bearer.go`](../internal/authn/server/bearer.go) | 1 |
+| <a id="control-authn-client-ip"></a>The client address is the connection's, or the nearest untrusted hop a trusted proxy reports (`authn.client-ip`) | [`internal/authn/server/ratelimit.go`](../internal/authn/server/ratelimit.go) | 1 |
+| <a id="control-authn-lockout-addr"></a>Failures counted per client address, IPv6 per /64, and not cleared by a success (`authn.lockout-addr`) | [`internal/authn/lockout/lockout.go`](../internal/authn/lockout/lockout.go) | 2 |
+| <a id="control-authn-lockout-inflight"></a>Tries under way count as failures, so a burst gets no more guesses than tries one at a time (`authn.lockout-inflight`) | [`internal/authn/lockout/lockout.go`](../internal/authn/lockout/lockout.go) | 1 |
+| <a id="control-authn-lockout-user"></a>Failures counted per account, across all its names and every address, or per name when no account has it (`authn.lockout-user`) | [`internal/authn/lockout/lockout.go`](../internal/authn/lockout/lockout.go) | 3 |
 | <a id="control-authn-logout-csrf"></a>Sign-out needs a POST with a token sealed for the session (`authn.logout-csrf`) | [`internal/authn/server/logout.go`](../internal/authn/server/logout.go) | 1 |
+| <a id="control-authn-password-pace"></a>Refusals wait out the slowest kind of hash checked in the tenant, decoy or stored (`authn.password-pace`) | [`internal/authn/password/pace.go`](../internal/authn/password/pace.go) | 1 |
+| <a id="control-authn-password-uniform"></a>One answer for every wrong username or password, whichever it was (`authn.password-uniform`) | [`internal/authn/server/password.go`](../internal/authn/server/password.go) | 1 |
 | <a id="control-authn-path-rules"></a>Forward-auth paths must be canonical before rules are matched (`authn.path-rules`) | [`internal/authn/policy/paths.go`](../internal/authn/policy/paths.go) | 2 |
 | <a id="control-authn-pkce"></a>PKCE binds the authorization code to the browser that started the login (`authn.pkce`) | [`internal/authn/oidc/oidc.go`](../internal/authn/oidc/oidc.go) | 1 |
 | <a id="control-authn-redirect"></a>Redirect targets only to configured hosts, parsed strictly (`authn.redirect`) | [`internal/authn/redirect/redirect.go`](../internal/authn/redirect/redirect.go) | 1 |
@@ -213,3 +222,27 @@ Where each control is implemented, and how many cases it stops.
 | Case | Surface | Attack | Stopped by | Threat |
 |---|---|---|---|---|
 | <a id="open-redirect-foreign-return"></a>`open-redirect/foreign-return` | sign-in | A sign-in link whose return address is the attacker's site, to phish the freshly signed-in user | [Redirect targets only to configured hosts, parsed strictly](#control-authn-redirect) | [open-redirect](DESIGN.md#threat-open-redirect) |
+
+### user-enumeration
+
+| Case | Surface | Attack | Stopped by | Threat |
+|---|---|---|---|---|
+| <a id="user-enumeration-lockout-answers"></a>`user-enumeration/lockout-answers` | sign-in | Failing until the lockout answers, for an account and for a name nobody has, to tell them apart by when and how they lock | [Failures counted per account, across all its names and every address, or per name when no account has it](#control-authn-lockout-user) | [user-enumeration](DESIGN.md#threat-user-enumeration) |
+| <a id="user-enumeration-refusal-answers"></a>`user-enumeration/refusal-answers` | sign-in | Wrong passwords for an account, a disabled one, one without a password, an imported one and an email address, compared with names nobody has, to list the accounts from the answers | [One answer for every wrong username or password, whichever it was](#control-authn-password-uniform) | [user-enumeration](DESIGN.md#threat-user-enumeration) |
+| <a id="user-enumeration-refusal-timing"></a>`user-enumeration/refusal-timing` | sign-in | Timing wrong passwords: a name nobody has is checked against a decoy hash, while an account with an older, slower hash or a quicker imported one takes its own time | [Refusals wait out the slowest kind of hash checked in the tenant, decoy or stored](#control-authn-password-pace) | [user-enumeration](DESIGN.md#threat-user-enumeration) |
+
+### password-spraying
+
+| Case | Surface | Attack | Stopped by | Threat |
+|---|---|---|---|---|
+| <a id="password-spraying-ipv6-rotation"></a>`password-spraying/ipv6-rotation` | sign-in | Spraying from a new IPv6 address for every try, all within the one /64 a subscriber is given | [Failures counted per client address, IPv6 per /64, and not cleared by a success](#control-authn-lockout-addr) | [password-guessing](DESIGN.md#threat-password-guessing) |
+| <a id="password-spraying-one-address"></a>`password-spraying/one-address` | sign-in | One common password tried against every name from one address, one try per name so that no account locks | [Failures counted per client address, IPv6 per /64, and not cleared by a success](#control-authn-lockout-addr) | [password-guessing](DESIGN.md#threat-password-guessing) |
+| <a id="password-spraying-rotating-addresses"></a>`password-spraying/rotating-addresses` | sign-in | Guesses at one account, each from a different address of a botnet, so that no address locks | [Failures counted per account, across all its names and every address, or per name when no account has it](#control-authn-lockout-user) | [password-guessing](DESIGN.md#threat-password-guessing) |
+
+### lockout-bypass
+
+| Case | Surface | Attack | Stopped by | Threat |
+|---|---|---|---|---|
+| <a id="lockout-bypass-concurrent-burst"></a>`lockout-bypass/concurrent-burst` | sign-in | Forty guesses at one account sent at the same moment, so that all of them are checked before the first failure is counted | [Tries under way count as failures, so a burst gets no more guesses than tries one at a time](#control-authn-lockout-inflight) | [password-guessing](DESIGN.md#threat-password-guessing) |
+| <a id="lockout-bypass-forged-forwarded-for"></a>`lockout-bypass/forged-forwarded-for` | sign-in | A new address in X-Forwarded-For with every try, sent straight to the gateway, or added in front of the one a trusted proxy appends | [The client address is the connection's, or the nearest untrusted hop a trusted proxy reports](#control-authn-client-ip) | [password-guessing](DESIGN.md#threat-password-guessing) |
+| <a id="lockout-bypass-name-spellings"></a>`lockout-bypass/name-spellings` | sign-in | Guessing at one account under each of its names in turn (the username in other cases and with spaces, the email address) for a fresh counter each time | [Failures counted per account, across all its names and every address, or per name when no account has it](#control-authn-lockout-user) | [password-guessing](DESIGN.md#threat-password-guessing) |

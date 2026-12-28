@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -516,4 +518,110 @@ func TestPasswordLoginStoreErrors(t *testing.T) {
 		t.Fatalf("disabled tenant: %d %s", resp.StatusCode, body)
 	}
 	h.expectAudit("login_failed", "internal_error")
+}
+
+// TestPasswordLockoutAccount: a user's username and email address count
+// against one account, so taking turns with them gets no more guesses.
+func TestPasswordLockoutAccount(t *testing.T) {
+	h := newPWHarness(t, map[string]any{"user_failures": 3, "address_failures": 100, "lock": "1m"})
+	b := h.browser()
+	for _, name := range []string{"alice", "Alice@Example.com"} {
+		if resp, _ := b.signIn(name, "wrong"); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: %d", name, resp.StatusCode)
+		}
+	}
+	if resp, _ := b.signIn("alice@example.com", "wrong"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("third failure across both names: %d", resp.StatusCode)
+	}
+	for _, name := range []string{"alice", "ALICE@example.com"} {
+		if resp, _ := b.signIn(name, alicePassword); resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("%s while the account is locked: %d", name, resp.StatusCode)
+		}
+	}
+	// Another account is untouched.
+	if resp, _ := b.signIn("erin", alicePassword); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("erin: %d", resp.StatusCode)
+	}
+	h.clk.Advance(time.Minute)
+	if resp, _ := b.signIn("alice@example.com", alicePassword); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("after the lock, by address: %d", resp.StatusCode)
+	}
+}
+
+// TestPasswordRefusalsPaced: a wrong password for bob, whose imported
+// bcrypt hash (cost 4) checks in about a millisecond, and for users with
+// no password or a disabled account, is not answered before the tenant's
+// pace, which the decoy's argon2id sets.
+func TestPasswordRefusalsPaced(t *testing.T) {
+	h := newPWHarness(t, map[string]any{"user_failures": 100})
+	b := h.browser()
+	if resp, _ := b.signIn("mallory", "wrong"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("mallory: %d", resp.StatusCode)
+	}
+	if h.dl.Passwords.Pace(tenant.Default) <= 0 {
+		t.Fatal("the decoy was not timed")
+	}
+	for _, name := range []string{"bob", "bob@example.com", "dave", "carol", "mallory"} {
+		action, state := b.form("")
+		start := time.Now()
+		resp, _ := b.post(action, url.Values{"state": {state}, "username": {name}, "password": {"wrong"}})
+		took := time.Since(start)
+		// This request's own check was the last one timed: the pace now
+		// is the one it waited for.
+		if pace := h.dl.Passwords.Pace(tenant.Default); resp.StatusCode != http.StatusUnauthorized || took < pace {
+			t.Fatalf("%s: %d after %s, before the pace of %s", name, resp.StatusCode, took, pace)
+		}
+	}
+}
+
+// TestPasswordBurst: forty wrong passwords for one account sent at once
+// get no more checked than sending them one by one would: the five it
+// takes to lock it.
+func TestPasswordBurst(t *testing.T) {
+	h := newPWHarness(t, map[string]any{"user_failures": 5, "address_failures": 1000})
+	type try struct {
+		b             *pwBrowser
+		action, state string
+	}
+	tries := make([]try, 40)
+	for i := range tries {
+		b := h.browser()
+		action, state := b.form("")
+		tries[i] = try{b, action, state}
+	}
+	codes := make([]int, len(tries))
+	var wg sync.WaitGroup
+	for i, tr := range tries {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, tr.action, strings.NewReader(url.Values{"state": {tr.state},
+				"username": {"alice"}, "password": {"guess-" + strconv.Itoa(i)}}.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Accept", "text/html")
+			resp, err := tr.b.c.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp.Body.Close()
+			codes[i] = resp.StatusCode
+		}()
+	}
+	wg.Wait()
+	checked := 0
+	for _, line := range strings.Split(h.logs.String(), "\n") {
+		if strings.Contains(line, `"reason":"bad_credentials"`) || strings.Contains(line, `"checked":true`) {
+			checked++
+		}
+	}
+	if checked != 5 {
+		t.Fatalf("%d of %d guesses checked, want 5; answers %v", checked, len(tries), codes)
+	}
+	if n := h.dl.Lockout.InFlight(); n != 0 {
+		t.Fatalf("%d tries still under way", n)
+	}
+	if resp, _ := h.browser().signIn("alice", alicePassword); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("after the burst: %d", resp.StatusCode)
+	}
 }

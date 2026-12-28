@@ -90,9 +90,14 @@ func (s *Server) retryState(st *loginState) *loginState {
 // handlePasswordLogin checks a password provider's form:
 // POST /login/password/{provider} with state, username and password.
 // A wrong username, a wrong password, a user without a password and a
-// disabled user all take as long as one another and read the same, and
-// each counts against the username and the client address; either one
-// locked refuses the try before the password is checked.
+// disabled user all read the same, and take as long as one another: each
+// refusal waits out the tenant's pace (password.Store.Pace) from the
+// start of the check, so a user whose hash is slower or faster to check
+// than the decoy is not told apart either. Each counts against the
+// client address and against the account the name belongs to, or the
+// name itself when it belongs to none; either counter locked, or as many
+// tries under way as would lock it, refuses the try before the password
+// is checked.
 func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
@@ -125,22 +130,32 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	tn := tenantOf(here)
 	ip := clientIP(r, s.opts.TrustedProxies)
-	try := lockout.Attempt{Username: username, Addr: ip}
-	pol := rt.cfg.Passwords.Lockout.Policy()
-	ls, err := dl.Lockout.Check(tn, try, pol)
-	if err != nil {
-		s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)
-		return
-	}
-	if ls.Locked {
-		s.lockedOut(w, r, here, p, st, "", ls, username)
-		return
-	}
+	start := time.Now()
 	u, err := s.directoryUser(dl, tn, username)
 	if err != nil {
 		s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)
 		return
 	}
+	try := lockout.Attempt{Username: username, Addr: ip}
+	actor := ""
+	if u != nil {
+		// The username and the email address of one user count together.
+		try.Account, actor = u.ID, u.ID
+	}
+	pol := rt.cfg.Passwords.Lockout.Policy()
+	// Begin counts the tries already under way, so a burst sent at once
+	// gets no more guesses than tries sent one after another.
+	ls, release, err := dl.Lockout.Begin(tn, try, pol)
+	if err != nil {
+		s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)
+		return
+	}
+	if ls.Locked {
+		s.lockedOut(w, r, here, p, st, actor, ls, false, username)
+		return
+	}
+	// Released once the outcome is counted, or else on the way out.
+	defer release()
 	ok := false
 	if u == nil || u.Disabled {
 		err = dl.Passwords.Decoy(r.Context(), tn, pw)
@@ -167,24 +182,26 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)
 		return
 	}
-	actor := ""
-	if u != nil {
-		actor = u.ID
-	}
 	if !ok {
 		ls, err := dl.Lockout.Fail(tn, try, pol)
+		release()
 		if err != nil {
 			s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)
 			return
 		}
+		// Only a client that went away stops the wait short, and it
+		// reads no answer.
+		_ = dl.Passwords.Wait(r.Context(), tn, start)
 		if ls.Locked {
-			s.lockedOut(w, r, here, p, st, actor, ls, username)
+			s.lockedOut(w, r, here, p, st, actor, ls, true, username)
 			return
 		}
 		s.passwordRefused(w, r, here, p, st, actor, reasonBadCredentials, nil, http.StatusUnauthorized, msgBadCredentials, username)
 		return
 	}
-	if err := dl.Lockout.Succeed(tn, try); err != nil {
+	err = dl.Lockout.Succeed(tn, try)
+	release()
+	if err != nil {
 		// The sign-in stands; the counter runs out with its window.
 		s.log.WarnContext(r.Context(), "clearing the sign-in failure counter", "request_id", requestIDFrom(r.Context()),
 			"tenant", tn, "user", u.ID, "error", err.Error())
@@ -242,12 +259,15 @@ func (s *Server) directoryIdentity(dl *DirectoryLogin, tn string, p *provider, u
 }
 
 // lockedOut refuses a try while the username or the address is locked,
-// saying when to try again.
-func (s *Server) lockedOut(w http.ResponseWriter, r *http.Request, here *site, p *provider, st *loginState, actor string, ls lockout.Status, username string) {
+// saying when to try again. checked says the try's password was checked
+// (and was wrong) before the lock: the audit record tells a guess that
+// locked the account from the tries refused unchecked.
+func (s *Server) lockedOut(w http.ResponseWriter, r *http.Request, here *site, p *provider, st *loginState, actor string, ls lockout.Status,
+	checked bool, username string) {
 	wait := max(ls.Until.Sub(s.now()), time.Second)
 	w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
 	s.passwordRefused(w, r, here, p, st, actor, reasonLockedOut, []slog.Attr{slog.String("locked", ls.By),
-		slog.Time("until", ls.Until.UTC())}, http.StatusTooManyRequests, msgLockedOut, username)
+		slog.Time("until", ls.Until.UTC()), slog.Bool("checked", checked)}, http.StatusTooManyRequests, msgLockedOut, username)
 }
 
 // passwordRefused audits and counts a refused try, then shows the form
