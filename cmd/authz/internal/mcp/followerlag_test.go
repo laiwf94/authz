@@ -117,11 +117,12 @@ func TestFollowerLagReadiness(t *testing.T) {
 			t.Errorf("the follower's metrics lack %q", want)
 		}
 	}
-	if v := gaugeValue(m, "toolgate_replication_applied_revision"); v != body["revision"] {
-		t.Errorf("toolgate_replication_applied_revision %v, want %v", v, body["revision"])
-	}
-	if v := gaugeValue(m, "toolgate_replication_leader_head_revision"); v < body["revision"].(float64) {
-		t.Errorf("toolgate_replication_leader_head_revision %v", v)
+	// The leader keeps writing between the /readyz read and the scrape,
+	// so the applied revision may have moved on, never back, and never
+	// past the leader's head in the same scrape (#305).
+	applied, head := gaugeValue(m, "toolgate_replication_applied_revision"), gaugeValue(m, "toolgate_replication_leader_head_revision")
+	if applied < body["revision"].(float64) || applied > head {
+		t.Errorf("toolgate_replication_applied_revision %v, want from %v (/readyz) to %v (the leader's head)", applied, body["revision"], head)
 	}
 	if strings.Contains(adminMetrics(t, lead.admin), "toolgate_replication_lag") {
 		t.Error("the leader reports a replication lag")
