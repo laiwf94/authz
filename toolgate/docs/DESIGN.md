@@ -824,6 +824,36 @@ same id) and read every body alike. On a 4-vCPU runner a `tools/call` body
 went from 6.5 µs and 91 allocations to 0.63 µs and 1, a 4 KB result from
 18.8 µs and 62 allocations to 3.1 µs and 1 (`BenchmarkDecode`).
 
+The rest of an allowed call's path avoids reflection and short-lived maps
+too (internal/agents/jsonrpc/value.go, internal/agents/gateway/record.go).
+`DecodeValue`, which reads `tools/call` params and upstream results, builds
+the value in one pass of the same pooled scanner. Unescaped strings and keys
+are slices of one copy of the body. Arguments that took 68 allocations
+through encoding/json take 13. `AppendCanonical` writes the canonical
+arguments into a pooled buffer without reflection. `args_hmac` is computed
+over those bytes with a pooled keyed hash, and the SHA-256 for an approval
+binding over the same bytes. `args_preview` is encoded straight from the
+arguments, with redaction applied, into a pooled buffer: 1 allocation where
+it took 79. A built-in pattern's replacement pass now runs only when the
+pattern matches. The call's audit record is a pooled list of typed fields
+rather than a `map[string]any`. It is encoded with its keys sorted into its
+own buffer and handed to the log as raw JSON. Each of these is held to the
+encoding/json path it replaced: `FuzzDecodeValueMatchesReference`,
+`FuzzAppendCanonicalMatchesMarshal` and `FuzzPreviewMatchesReference` check
+for the same bytes, the same values and the same refusals.
+`TestCallRecordMatchesMap` writes 3,000 random records both ways into two
+logs and requires the files to be identical, chain included. Records, their
+hashes and `audit verify` therefore read exactly as before.
+
+`BenchmarkInProcessToolCall` measures the gateway's own share of a call. It
+hands the agent's request to the handler directly, and its upstream is an
+in-memory transport. On a 4-vCPU machine an allowed call went from 387
+allocations (27.6 KB) to 183 (17.5 KB), and a denied one
+(`BenchmarkInProcessToolCallDenied`) from 249 to 103. End to end over HTTP,
+counting the agent's client and the fake upstream (`BenchmarkToolCall`),
+an allowed call went from 844 allocations (58 KB) to 524 (43 KB). Its time is
+the two fsynced audit records, and it did not change.
+
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
 `initialize`, keeps the session, and re-initializes once when the server says

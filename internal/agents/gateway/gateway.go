@@ -125,8 +125,10 @@ type Gateway struct {
 	// local holds the rate buckets, the agents' daily quotas and the tool
 	// rules' daily quotas counted in this process; counters is where
 	// calls are counted, local itself unless Options.Counters replaced it.
-	local     *LocalCounters
-	counters  Counters
+	local    *LocalCounters
+	counters Counters
+	// macs holds keyed hashes for args_hmac under AuditKey.
+	macs      *sync.Pool
 	approvals *approval.Store
 	// ownApprovals is set when the gateway opened approvals itself and
 	// so closes it; a store given in Options.Approvals is the caller's.
@@ -243,7 +245,7 @@ func New(opt Options) (*Gateway, error) {
 	}
 	g := &Gateway{opt: opt, cfg: c, log: opt.Log, m: opt.Metrics, now: opt.Now, static: opt.StaticKeys,
 		local:     NewLocalCounters(opt.Now),
-		approvals: approvals, ownApprovals: ownApprovals,
+		approvals: approvals, ownApprovals: ownApprovals, macs: newMACPool(opt.AuditKey),
 	}
 	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
 		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
@@ -649,8 +651,6 @@ func (g *Gateway) ListTools(ctx context.Context, c *mcp.Caller) ([]mcp.Tool, err
 	return out, nil
 }
 
-type callRecord map[string]any
-
 func (g *Gateway) audit(ctx context.Context, event string, data map[string]any) error {
 	if rid := httpx.RequestID(ctx); rid != "" {
 		data["request_id"] = rid
@@ -730,42 +730,55 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	if !ok {
 		return early("unknown_tool", unknownTool(name))
 	}
-	canonArgs, err := jsonrpc.Canonical(args)
+	// The canonical arguments are encoded into a pooled buffer and hashed
+	// there; approve copies them if it keeps them.
+	rec := newRecord()
+	defer rec.release()
+	cb := canonBuffers.Get().(*[]byte)
+	defer putCanonBuffer(cb)
+	canonArgs, err := jsonrpc.AppendCanonical((*cb)[:0], args)
 	if err != nil {
 		return nil, rpcErr(http.StatusBadRequest, jsonrpc.CodeInvalidParams, nil, "arguments cannot be encoded")
 	}
-	argsSum := sha256.Sum256(canonArgs)
+	*cb = canonArgs
 	p := g.opt.Policy.Current()
-	rec := callRecord{
-		"agent": id.AgentID, "owner": id.Owner, "auth": id.Method, "upstream": upName, "tool": toolName,
-		"args_hmac": argmac.Sum(g.opt.AuditKey, canonArgs), "args_preview": guard.Preview(args, PreviewChars),
-		"policy": p.Hash, "protocol": c.Version,
-	}
+	rec.str("agent", id.AgentID)
+	rec.str("owner", id.Owner)
+	rec.str("auth", id.Method)
+	rec.str("upstream", upName)
+	rec.str("tool", toolName)
+	rec.str("args_hmac", g.argsHMAC(canonArgs))
+	rec.str("args_preview", guard.Preview(args, PreviewChars))
+	rec.str("policy", p.Hash)
+	rec.str("protocol", c.Version)
 	if g.opt.AuditKeyID != "" {
-		rec["args_key"] = g.opt.AuditKeyID
+		rec.str("args_key", g.opt.AuditKeyID)
 	}
 	if id.KeyID != "" {
-		rec["key_id"] = id.KeyID
+		rec.str("key_id", id.KeyID)
 	}
 	refuse := func(outcome string, e *mcp.Error) (map[string]any, error) {
-		rec["stage"], rec["outcome"] = "refused", outcome
+		rec.str("stage", "refused")
+		rec.str("outcome", outcome)
 		sp.SetString("mcp.outcome", outcome)
-		if d, ok := rec["decision"].(string); ok {
+		if d, ok := rec.getStr("decision"); ok {
 			sp.SetString("mcp.decision", d)
 		}
-		_ = g.audit(ctx, "tool_call", rec)
+		_ = g.auditRecord(ctx, "tool_call", rec)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", upName, "tool", toolName, "outcome", outcome), "Tool calls by outcome.")
 		return nil, e
 	}
 
 	if !g.opt.Pins.Trusted(name, t.hash) {
-		rec["decision"], rec["rule_id"] = "deny", "tool-quarantine"
+		rec.str("decision", "deny")
+		rec.str("rule_id", "tool-quarantine")
 		return refuse("quarantined", rpcErr(http.StatusOK, mcp.CodeToolQuarantined, map[string]any{"tool": name},
 			"tool %s changed its definition and is quarantined until an administrator reviews it", name))
 	}
 	if !c.Legacy {
 		if err := mcp.CheckParamHeaders(c.Header, t.params, args); err != nil {
-			rec["decision"], rec["rule_id"] = "deny", "header-mismatch"
+			rec.str("decision", "deny")
+			rec.str("rule_id", "header-mismatch")
 			return refuse("header_mismatch", rpcErr(http.StatusBadRequest, mcp.CodeHeaderMismatch, nil, "Header mismatch: %v", err))
 		}
 	}
@@ -785,22 +798,23 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		psp.End()
 	}
 	sp.SetString("mcp.rule_id", d.RuleID)
-	rec["rule_id"] = d.RuleID
+	rec.str("rule_id", d.RuleID)
 	if d.ConstraintRuleID != "" {
-		rec["constraint_rule_id"] = d.ConstraintRuleID
+		rec.str("constraint_rule_id", d.ConstraintRuleID)
 	}
 	if len(d.Checks) > 0 {
-		checks := make([]any, len(d.Checks))
+		checks := make([]string, len(d.Checks))
 		for i, t := range d.Checks {
 			checks[i] = t.String()
 			if !t.Cached {
 				g.count("toolgate_relationship_checks_total", `result="`+t.Outcome+`"`, "Relationship checks made by tool rules, by result.")
 			}
 		}
-		rec["checks"] = checks
+		rec.set(anyField("checks", checks))
 	}
 	if !d.Allowed {
-		rec["decision"], rec["reason"] = "deny", d.Reason
+		rec.str("decision", "deny")
+		rec.str("reason", d.Reason)
 		if d.Unavailable {
 			// An outage, not a denial: the engine could not answer.
 			g.log.Error("relationship check failed", "agent", id.AgentID, "tool", name, "rule", orDefault(d.ConstraintRuleID, d.RuleID), "reason", d.Reason)
@@ -814,7 +828,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		return refuse("denied", rpcErr(http.StatusOK, mcp.CodePolicyDenied,
 			map[string]any{"rule_id": d.RuleID, "reason": d.Reason}, "denied by policy: %s", d.Reason))
 	}
-	rec["decision"] = "allow"
+	rec.str("decision", "allow")
 	lim := g.limitsFor(id.AgentID)
 	headers, err := mcp.ParamHeaders(t.params, args)
 	if err != nil {
@@ -857,17 +871,20 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		var e *mcp.Error
 		actx, asp := trace.Start(ctx, "mcp.approval")
 		approvalStart := time.Now()
+		argsSum := sha256.Sum256(canonArgs)
 		approvalID, e = g.approve(actx, id, name, d.RuleID, approvers, d.ApprovalsRequired, canonArgs, hex.EncodeToString(argsSum[:]), rec)
 		g.stages.approval.Since(approvalStart, e != nil && e.Status >= http.StatusInternalServerError)
 		if asp != nil {
 			asp.SetInt("mcp.approvals_required", int64(d.ApprovalsRequired))
 			if e != nil {
-				asp.SetString("mcp.outcome", rec["outcome"].(string))
+				outcome, _ := rec.getStr("outcome")
+				asp.SetString("mcp.outcome", outcome)
 			}
 			asp.End()
 		}
 		if e != nil {
-			return refuse(rec["outcome"].(string), e)
+			outcome, _ := rec.getStr("outcome")
+			return refuse(outcome, e)
 		}
 	}
 
@@ -896,27 +913,28 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	// the call.
 	refund := func() { g.refund(context.WithoutCancel(ctx), quotas...) }
 
-	rec["stage"] = "started"
-	if err := g.audit(ctx, "tool_call", rec); err != nil {
+	rec.str("stage", "started")
+	if err := g.auditRecord(ctx, "tool_call", rec); err != nil {
 		refund()
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so calls are refused")
 	}
-	finish := func(outcome string, extra map[string]any) {
-		rec["stage"], rec["outcome"] = "completed", outcome
+	finish := func(outcome string, extra ...field) {
+		rec.str("stage", "completed")
+		rec.str("outcome", outcome)
 		sp.SetString("mcp.outcome", outcome)
 		sp.SetString("mcp.decision", "allow")
-		rec["latency_ms"] = g.now().Sub(start).Milliseconds()
-		for k, v := range extra {
-			rec[k] = v
+		rec.set(intField("latency_ms", g.now().Sub(start).Milliseconds()))
+		for _, f := range extra {
+			rec.set(f)
 		}
-		_ = g.audit(ctx, "tool_call", rec)
+		_ = g.auditRecord(ctx, "tool_call", rec)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", upName, "tool", toolName, "outcome", outcome), "Tool calls by outcome.")
 	}
 
 	if !u.sem.Acquire(ctx, slotWait) {
 		refund()
-		finish("upstream_busy", nil)
+		finish("upstream_busy")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeUpstreamBusy, nil, "upstream %s is at its concurrency limit", upName)
 		e.RetryAfter = time.Second
 		return nil, e
@@ -927,7 +945,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	bt, ok, retry := u.br.allow()
 	if !ok {
 		refund()
-		finish("upstream_open", nil)
+		finish("upstream_open")
 		return nil, breakerOpenErr(upName, retry)
 	}
 	// Use the approval only now, when nothing but the upstream itself can stop
@@ -935,7 +953,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	if approvalID != "" && !g.approvals.Consume(approvalID) {
 		u.br.done(bt, resultNeutral)
 		refund()
-		finish("approval_pending", nil)
+		finish("approval_pending")
 		return nil, rpcErr(http.StatusOK, mcp.CodeApprovalPending, map[string]any{"approval_id": approvalID, "status": "used"},
 			"the approval was used by another identical call; this call needs a new approval")
 	}
@@ -960,8 +978,8 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	if rep.Refused != "" {
 		// The upstream ran the call, so this is not refunded; the result
 		// is withheld whole, since what matched may be anywhere in it.
-		finish("result_refused", map[string]any{"result": rep.Decision(), "result_pattern": rep.Refused,
-			"response_bytes": rep.BytesBefore})
+		finish("result_refused", strField("result", rep.Decision()), strField("result_pattern", rep.Refused),
+			intField("response_bytes", int64(rep.BytesBefore)))
 		return nil, rpcErr(http.StatusOK, mcp.CodeResultRefused,
 			map[string]any{"rule_id": d.RuleID, "pattern": rep.Refused},
 			"the result of %s was refused by rule %s: it matched %s", name, d.RuleID, rep.Refused)
@@ -970,13 +988,15 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	if isErr, _ := res["isError"].(bool); isErr {
 		outcome = "tool_error"
 	}
-	extra := map[string]any{"response_bytes": rep.BytesAfter, "redactions": rep.Redactions, "truncated": rep.Truncated}
+	rec.set(intField("response_bytes", int64(rep.BytesAfter)))
+	rec.set(intField("redactions", int64(rep.Redactions)))
+	rec.set(boolField("truncated", rep.Truncated))
 	if d.Output.Denies() {
 		// A rule with result rules records what they decided. Records under
 		// other rules keep the fields they always had.
-		extra["result"] = rep.Decision()
+		rec.str("result", rep.Decision())
 	}
-	finish(outcome, extra)
+	finish(outcome)
 	if rep.Redactions > 0 {
 		g.m.Counter("toolgate_redactions_total", "", "Secrets redacted from tool results.").Add(uint64(rep.Redactions))
 	}
@@ -987,65 +1007,67 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 // error text is passed on only in short form, through the rule's redaction
 // patterns and the built-in ones, and not at all when one of the rule's
 // deny patterns matches it.
-func (g *Gateway) upstreamFailure(up, op, ruleID string, err error, out *guard.Guard, finish func(string, map[string]any)) *mcp.Error {
+func (g *Gateway) upstreamFailure(up, op, ruleID string, err error, out *guard.Guard, finish func(string, ...field)) *mcp.Error {
 	g.count("toolgate_upstream_errors_total", metrics.Labels("upstream", up, "op", op), "Failed upstream requests.")
 	var re *mcp.RPCError
 	switch {
 	case mcp.IsTimeout(err):
-		finish("upstream_timeout", nil)
+		finish("upstream_timeout")
 		return rpcErr(http.StatusGatewayTimeout, mcp.CodeUpstreamTimeout, nil, "upstream %s did not answer in time", up)
 	case errors.As(err, &re):
 		if pat := out.DeniedText(re.Err.Message); pat != "" {
-			finish("upstream_error", map[string]any{"upstream_code": re.Err.Code, "result": "refuse", "result_pattern": pat})
+			finish("upstream_error", intField("upstream_code", int64(re.Err.Code)), strField("result", "refuse"), strField("result_pattern", pat))
 			return rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError,
 				map[string]any{"upstream_code": re.Err.Code, "rule_id": ruleID, "pattern": pat},
 				"upstream %s rejected the call; its message was withheld by rule %s: it matched %s", up, ruleID, pat)
 		}
 		msg := out.RedactText(truncate(re.Err.Message, 200))
-		finish("upstream_error", map[string]any{"upstream_code": re.Err.Code})
+		finish("upstream_error", intField("upstream_code", int64(re.Err.Code)))
 		return rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError, map[string]any{"upstream_code": re.Err.Code},
 			"upstream %s rejected the call: %s", up, msg)
 	case errors.Is(err, mcp.ErrResponseTooLarge):
-		finish("upstream_error", map[string]any{"error": "response too large"})
+		finish("upstream_error", strField("error", "response too large"))
 		return rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError, nil, "upstream %s sent a response larger than the limit", up)
 	case errors.Is(err, mcp.ErrInputRequired):
-		finish("upstream_error", map[string]any{"error": "input required"})
+		finish("upstream_error", strField("error", "input required"))
 		return rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError, nil, "upstream %s asked for interactive input, which toolgate does not relay", up)
 	default:
 		g.log.Error("upstream call failed", "upstream", up, "error", err.Error())
-		finish("upstream_error", map[string]any{"error": "unavailable"})
+		finish("upstream_error", strField("error", "unavailable"))
 		return rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError, nil, "upstream %s is unavailable", up)
 	}
 }
 
 // approve runs the approval step. It returns the approval to consume when
-// the call may proceed, and sets rec["outcome"] otherwise.
+// the call may proceed, and sets the record's outcome otherwise.
 func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, ruleID string, approvers *approval.Approvers,
-	required int, canonArgs []byte, argsHash string, rec callRecord) (string, *mcp.Error) {
+	required int, canonArgs []byte, argsHash string, rec *callRecord) (string, *mcp.Error) {
 	b := approval.Binding{AgentID: id.AgentID, Owner: id.Owner, Tool: tool, ArgsHash: argsHash,
-		Arguments: json.RawMessage(canonArgs), RuleID: ruleID, Approvers: approvers, Required: required}
+		Arguments: json.RawMessage(slices.Clone(canonArgs)), RuleID: ruleID, Approvers: approvers, Required: required}
 	req, out, err := g.approvals.Begin(b)
 	if err != nil && !errors.Is(err, approval.ErrTooMany) {
 		g.log.Error("opening an approval request failed", "agent", id.AgentID, "tool", tool, "error", err.Error())
-		rec["outcome"] = "approval_unavailable"
+		rec.str("outcome", "approval_unavailable")
 		e := rpcErr(http.StatusServiceUnavailable, mcp.CodeApprovalPending, map[string]any{"status": "unavailable"},
 			"the approval request could not be recorded; try again later")
 		e.RetryAfter = 10 * time.Second
 		return "", e
 	}
 	if err != nil {
-		rec["outcome"] = "approval_limit"
+		rec.str("outcome", "approval_limit")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeRateLimited, map[string]any{"scope": "approvals"},
 			"too many open approval requests; wait for a decision")
 		e.RetryAfter = 10 * time.Second
 		return "", e
 	}
-	rec["approval_id"] = req.ID
+	rec.str("approval_id", req.ID)
 	if out == approval.OutcomeOpened {
 		g.log.Info("approval requested", "approval_id", req.ID, "agent", id.AgentID, "tool", tool)
+		argsHMAC, _ := rec.getStr("args_hmac")
+		argsPreview, _ := rec.getStr("args_preview")
 		data := map[string]any{"approval_id": req.ID, "agent": id.AgentID,
-			"tool": tool, "rule_id": ruleID, "args_hmac": rec["args_hmac"], "args_preview": rec["args_preview"]}
-		if k, ok := rec["args_key"]; ok {
+			"tool": tool, "rule_id": ruleID, "args_hmac": argsHMAC, "args_preview": argsPreview}
+		if k, ok := rec.getStr("args_key"); ok {
 			data["args_key"] = k
 		}
 		if req.ApprovalsRequired > 1 {
@@ -1067,10 +1089,10 @@ func (g *Gateway) approve(ctx context.Context, id *identity.Identity, tool, rule
 	case approval.OutcomeProceed:
 		return req.ID, nil
 	case approval.OutcomeDenied:
-		rec["outcome"] = "approval_denied"
+		rec.str("outcome", "approval_denied")
 		return "", rpcErr(http.StatusOK, mcp.CodeApprovalDenied, map[string]any{"approval_id": req.ID}, "a human denied this call")
 	default:
-		rec["outcome"] = "approval_pending"
+		rec.str("outcome", "approval_pending")
 		data := map[string]any{
 			"approval_id": req.ID, "status": "pending", "expires_at": req.ExpiresAt.UTC().Format(time.RFC3339),
 			"retry": "call the tool again with the same arguments once approved",

@@ -214,18 +214,20 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	start := g.now()
 	id := c.Principal.(*identity.Identity)
 	p := g.opt.Policy.Current()
-	rec := callRecord{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method, "uri": truncate(uri, MaxAuditURIBytes),
-		"policy": p.Hash, "protocol": c.Version}
+	rec := newRecord(strField("agent", id.AgentID), strField("owner", id.Owner), strField("auth", id.Method),
+		strField("uri", truncate(uri, MaxAuditURIBytes)), strField("policy", p.Hash), strField("protocol", c.Version))
+	defer rec.release()
 	if id.KeyID != "" {
-		rec["key_id"] = id.KeyID
+		rec.str("key_id", id.KeyID)
 	}
 	upName := ""
 	refuse := func(outcome string, e *mcp.Error) (map[string]any, error) {
-		if rec["decision"] == nil {
-			rec["decision"] = "deny"
+		if !rec.has("decision") {
+			rec.str("decision", "deny")
 		}
-		rec["stage"], rec["outcome"] = "refused", outcome
-		_ = g.audit(ctx, "resource_read", rec)
+		rec.str("stage", "refused")
+		rec.str("outcome", outcome)
+		_ = g.auditRecord(ctx, "resource_read", rec)
 		g.count("toolgate_resource_reads_total", metrics.Labels("upstream", upName, "outcome", outcome), "Resource reads by outcome.")
 		return nil, e
 	}
@@ -252,15 +254,15 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 		upName = ""
 		return refuse("unknown_resource", mcp.ResourceNotFound(uri))
 	}
-	rec["upstream"] = upName
+	rec.str("upstream", upName)
 	subj := subjectOf(id)
 	d := p.DecideResource(start, subj, upName, uri)
-	rec["rule_id"] = d.RuleID
+	rec.str("rule_id", d.RuleID)
 	if d.ConstraintRuleID != "" {
-		rec["constraint_rule_id"] = d.ConstraintRuleID
+		rec.str("constraint_rule_id", d.ConstraintRuleID)
 	}
 	if !d.Allowed {
-		rec["reason"] = d.Reason
+		rec.str("reason", d.Reason)
 		if d.RuleID == policy.DefaultDenyID && d.ConstraintRuleID == "" && !p.ResourceVisible(subj, upName, uri) {
 			// Do not confirm that a resource the agent cannot see exists.
 			return refuse("denied", mcp.ResourceNotFound(uri))
@@ -268,7 +270,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 		return refuse("denied", rpcErr(http.StatusOK, mcp.CodePolicyDenied,
 			map[string]any{"rule_id": d.RuleID, "reason": d.Reason}, "denied by policy: %s", d.Reason))
 	}
-	rec["decision"] = "allow"
+	rec.str("decision", "allow")
 	lim := g.limitsFor(id.AgentID)
 	if refused, wait := g.take(ctx, Take{Kind: TakeRate, Key: platformlimit.Key("resource", id.AgentID, upName), Rate: lim.tool()}); refused >= 0 {
 		g.count("toolgate_rate_limited_total", `scope="resource"`, "Requests refused by a rate limit.")
@@ -284,24 +286,25 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 		e.RetryAfter = wait
 		return refuse("quota_exceeded", e)
 	}
-	rec["stage"] = "started"
-	if err := g.audit(ctx, "resource_read", rec); err != nil {
+	rec.str("stage", "started")
+	if err := g.auditRecord(ctx, "resource_read", rec); err != nil {
 		g.refund(context.WithoutCancel(ctx), quota)
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so reads are refused")
 	}
-	finish := func(outcome string, extra map[string]any) {
-		rec["stage"], rec["outcome"] = "completed", outcome
-		rec["latency_ms"] = g.now().Sub(start).Milliseconds()
-		for k, v := range extra {
-			rec[k] = v
+	finish := func(outcome string, extra ...field) {
+		rec.str("stage", "completed")
+		rec.str("outcome", outcome)
+		rec.set(intField("latency_ms", g.now().Sub(start).Milliseconds()))
+		for _, f := range extra {
+			rec.set(f)
 		}
-		_ = g.audit(ctx, "resource_read", rec)
+		_ = g.auditRecord(ctx, "resource_read", rec)
 		g.count("toolgate_resource_reads_total", metrics.Labels("upstream", upName, "outcome", outcome), "Resource reads by outcome.")
 	}
 	if !u.sem.Acquire(ctx, slotWait) {
 		g.refund(context.WithoutCancel(ctx), quota)
-		finish("upstream_busy", nil)
+		finish("upstream_busy")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeUpstreamBusy, nil, "upstream %s is at its concurrency limit", upName)
 		e.RetryAfter = time.Second
 		return nil, e
@@ -310,7 +313,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	bt, ok, retry := u.br.allow()
 	if !ok {
 		g.refund(context.WithoutCancel(ctx), quota)
-		finish("upstream_open", nil)
+		finish("upstream_open")
 		return nil, breakerOpenErr(upName, retry)
 	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
@@ -320,7 +323,7 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	if err != nil {
 		var re *mcp.RPCError
 		if errors.As(err, &re) && re.Err.Code == mcp.CodeResourceNotFound {
-			finish("not_found", map[string]any{"upstream_code": re.Err.Code})
+			finish("not_found", intField("upstream_code", int64(re.Err.Code)))
 			return nil, mcp.ResourceNotFound(uri)
 		}
 		return nil, g.upstreamFailure(upName, "resources/read", d.RuleID, err, d.Output, finish)
@@ -340,20 +343,22 @@ func (g *Gateway) ReadResource(ctx context.Context, c *mcp.Caller, uri string) (
 	out := map[string]any{"contents": kept}
 	rep := d.Output.ApplyContents(out)
 	if rep.Refused != "" {
-		finish("result_refused", map[string]any{"result": rep.Decision(), "result_pattern": rep.Refused,
-			"response_bytes": rep.BytesBefore, "withheld": withheld})
+		finish("result_refused", strField("result", rep.Decision()), strField("result_pattern", rep.Refused),
+			intField("response_bytes", int64(rep.BytesBefore)), intField("withheld", int64(withheld)))
 		return nil, rpcErr(http.StatusOK, mcp.CodeResultRefused,
 			map[string]any{"rule_id": d.RuleID, "pattern": rep.Refused},
 			"the contents of the resource were refused by rule %s: they matched %s", d.RuleID, rep.Refused)
 	}
-	extra := map[string]any{"response_bytes": rep.BytesAfter, "redactions": rep.Redactions, "truncated": rep.Truncated}
+	rec.set(intField("response_bytes", int64(rep.BytesAfter)))
+	rec.set(intField("redactions", int64(rep.Redactions)))
+	rec.set(boolField("truncated", rep.Truncated))
 	if withheld > 0 {
-		extra["withheld"] = withheld
+		rec.set(intField("withheld", int64(withheld)))
 	}
 	if d.Output.Denies() {
-		extra["result"] = rep.Decision()
+		rec.str("result", rep.Decision())
 	}
-	finish("ok", extra)
+	finish("ok")
 	if rep.Redactions > 0 {
 		g.m.Counter("toolgate_redactions_total", "", "Secrets redacted from tool results.").Add(uint64(rep.Redactions))
 	}

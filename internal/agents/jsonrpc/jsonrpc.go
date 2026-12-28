@@ -219,23 +219,3 @@ func Marshal(v any) ([]byte, error) {
 	}
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
-
-// DecodeValue parses one JSON value, keeping numbers as json.Number so that
-// re-encoding reproduces them exactly.
-func DecodeValue(data []byte) (any, error) {
-	if err := CheckStructure(data); err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-// Canonical re-encodes a decoded value deterministically: object keys sorted,
-// numbers as received, no insignificant whitespace. Equal values give equal
-// bytes, which is what argument hashes need.
-func Canonical(v any) ([]byte, error) { return Marshal(v) }

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/laiwf94/authz/internal/agents/argmac"
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/identity"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
@@ -210,24 +209,27 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	start := g.now()
 	id := c.Principal.(*identity.Identity)
 	p := g.opt.Policy.Current()
-	rec := callRecord{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method, "policy": p.Hash, "protocol": c.Version}
+	rec := newRecord(strField("agent", id.AgentID), strField("owner", id.Owner), strField("auth", id.Method),
+		strField("policy", p.Hash), strField("protocol", c.Version))
+	defer rec.release()
 	if id.KeyID != "" {
-		rec["key_id"] = id.KeyID
+		rec.str("key_id", id.KeyID)
 	}
 	upName, promptName := "", ""
 	refuse := func(outcome string, e *mcp.Error) (map[string]any, error) {
-		if rec["decision"] == nil {
-			rec["decision"] = "deny"
+		if !rec.has("decision") {
+			rec.str("decision", "deny")
 		}
-		rec["stage"], rec["outcome"] = "refused", outcome
-		_ = g.audit(ctx, "prompt_get", rec)
+		rec.str("stage", "refused")
+		rec.str("outcome", outcome)
+		_ = g.auditRecord(ctx, "prompt_get", rec)
 		g.count("toolgate_prompt_gets_total", metrics.Labels("upstream", upName, "prompt", promptName, "outcome", outcome), "Prompt gets by outcome.")
 		return nil, e
 	}
 	unknown := func() (map[string]any, error) {
 		// The name came from the agent: cut short in the record and
 		// kept out of metric labels.
-		rec["requested_prompt"] = truncate(name, 128)
+		rec.str("requested_prompt", truncate(name, 128))
 		upName, promptName = "", ""
 		return refuse("unknown_prompt", rpcErr(http.StatusOK, jsonrpc.CodeInvalidParams, map[string]any{"prompt": truncate(name, 128)},
 			"unknown prompt: %s", truncate(name, 128)))
@@ -243,7 +245,7 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	}
 	prompts, err := g.promptsOf(ctx, u)
 	if err != nil {
-		rec["requested_prompt"] = truncate(name, 128)
+		rec.str("requested_prompt", truncate(name, 128))
 		return refuse("upstream_unavailable", rpcErr(http.StatusBadGateway, mcp.CodeUpstreamError, nil, "upstream %s is unavailable", up))
 	}
 	pr, ok := prompts[pn]
@@ -251,35 +253,36 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 		return unknown()
 	}
 	upName, promptName = up, pn
-	rec["upstream"], rec["prompt"] = upName, promptName
+	rec.str("upstream", upName)
+	rec.str("prompt", promptName)
 	subj := subjectOf(id)
 	if !g.opt.Pins.Prompts().Trusted(name, pr.hash) {
-		rec["rule_id"] = "prompt-quarantine"
+		rec.str("rule_id", "prompt-quarantine")
 		return refuse("quarantined", rpcErr(http.StatusOK, mcp.CodeToolQuarantined, map[string]any{"prompt": name},
 			"prompt %s changed its definition and is quarantined until an administrator reviews it", name))
 	}
 	if err := checkPromptArgs(pr.def, args); err != nil {
-		rec["rule_id"] = "prompt-arguments"
+		rec.str("rule_id", "prompt-arguments")
 		return refuse("invalid_arguments", rpcErr(http.StatusOK, jsonrpc.CodeInvalidParams, nil, "%v", err))
 	}
 	if len(args) > 0 {
 		canon, _ := jsonrpc.Canonical(args) // a map of strings always encodes
-		rec["args_hmac"] = argmac.Sum(g.opt.AuditKey, canon)
+		rec.str("args_hmac", g.argsHMAC(canon))
 		if g.opt.AuditKeyID != "" {
-			rec["args_key"] = g.opt.AuditKeyID
+			rec.str("args_key", g.opt.AuditKeyID)
 		}
 	}
 	d := p.DecidePrompt(start, subj, upName, promptName)
-	rec["rule_id"] = d.RuleID
+	rec.str("rule_id", d.RuleID)
 	if d.ConstraintRuleID != "" {
-		rec["constraint_rule_id"] = d.ConstraintRuleID
+		rec.str("constraint_rule_id", d.ConstraintRuleID)
 	}
 	if !d.Allowed {
-		rec["reason"] = d.Reason
+		rec.str("reason", d.Reason)
 		return refuse("denied", rpcErr(http.StatusOK, mcp.CodePolicyDenied,
 			map[string]any{"rule_id": d.RuleID, "reason": d.Reason}, "denied by policy: %s", d.Reason))
 	}
-	rec["decision"] = "allow"
+	rec.str("decision", "allow")
 	lim := g.limitsFor(id.AgentID)
 	if refused, wait := g.take(ctx, Take{Kind: TakeRate, Key: platformlimit.Key("prompt", id.AgentID, upName), Rate: lim.tool()}); refused >= 0 {
 		g.count("toolgate_rate_limited_total", `scope="prompt"`, "Requests refused by a rate limit.")
@@ -295,24 +298,25 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 		e.RetryAfter = wait
 		return refuse("quota_exceeded", e)
 	}
-	rec["stage"] = "started"
-	if err := g.audit(ctx, "prompt_get", rec); err != nil {
+	rec.str("stage", "started")
+	if err := g.auditRecord(ctx, "prompt_get", rec); err != nil {
 		g.refund(context.WithoutCancel(ctx), quota)
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so prompts are refused")
 	}
-	finish := func(outcome string, extra map[string]any) {
-		rec["stage"], rec["outcome"] = "completed", outcome
-		rec["latency_ms"] = g.now().Sub(start).Milliseconds()
-		for k, v := range extra {
-			rec[k] = v
+	finish := func(outcome string, extra ...field) {
+		rec.str("stage", "completed")
+		rec.str("outcome", outcome)
+		rec.set(intField("latency_ms", g.now().Sub(start).Milliseconds()))
+		for _, f := range extra {
+			rec.set(f)
 		}
-		_ = g.audit(ctx, "prompt_get", rec)
+		_ = g.auditRecord(ctx, "prompt_get", rec)
 		g.count("toolgate_prompt_gets_total", metrics.Labels("upstream", upName, "prompt", promptName, "outcome", outcome), "Prompt gets by outcome.")
 	}
 	if !u.sem.Acquire(ctx, slotWait) {
 		g.refund(context.WithoutCancel(ctx), quota)
-		finish("upstream_busy", nil)
+		finish("upstream_busy")
 		e := rpcErr(http.StatusTooManyRequests, mcp.CodeUpstreamBusy, nil, "upstream %s is at its concurrency limit", upName)
 		e.RetryAfter = time.Second
 		return nil, e
@@ -321,7 +325,7 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	bt, ok, retry := u.br.allow()
 	if !ok {
 		g.refund(context.WithoutCancel(ctx), quota)
-		finish("upstream_open", nil)
+		finish("upstream_open")
 		return nil, breakerOpenErr(upName, retry)
 	}
 	cctx, cancel := context.WithTimeout(ctx, u.cfg.Timeout())
@@ -337,16 +341,19 @@ func (g *Gateway) GetPrompt(ctx context.Context, c *mcp.Caller, name string, arg
 	}
 	rep := d.Output.ApplyMessages(out)
 	if rep.Refused != "" {
-		finish("result_refused", map[string]any{"result": rep.Decision(), "result_pattern": rep.Refused, "response_bytes": rep.BytesBefore})
+		finish("result_refused", strField("result", rep.Decision()), strField("result_pattern", rep.Refused),
+			intField("response_bytes", int64(rep.BytesBefore)))
 		return nil, rpcErr(http.StatusOK, mcp.CodeResultRefused,
 			map[string]any{"rule_id": d.RuleID, "pattern": rep.Refused},
 			"the prompt's messages were refused by rule %s: they matched %s", d.RuleID, rep.Refused)
 	}
-	extra := map[string]any{"response_bytes": rep.BytesAfter, "redactions": rep.Redactions, "truncated": rep.Truncated}
+	rec.set(intField("response_bytes", int64(rep.BytesAfter)))
+	rec.set(intField("redactions", int64(rep.Redactions)))
+	rec.set(boolField("truncated", rep.Truncated))
 	if d.Output.Denies() {
-		extra["result"] = rep.Decision()
+		rec.str("result", rep.Decision())
 	}
-	finish("ok", extra)
+	finish("ok")
 	if rep.Redactions > 0 {
 		g.m.Counter("toolgate_redactions_total", "", "Secrets redacted from tool results.").Add(uint64(rep.Redactions))
 	}

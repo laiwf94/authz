@@ -40,6 +40,7 @@ type scanner struct {
 	keys    [][]byte // the keys of every open object, outermost first
 	frames  []objFrame
 	scratch []byte // unescaped keys that held an escape
+	whole   string // DecodeValue's copy of data
 	err     error
 }
 

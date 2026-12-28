@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
@@ -237,12 +239,27 @@ func payloadSize(result map[string]any) int {
 	return n
 }
 
+// encodedSize is the length of v's encoding, or 0 when v cannot be encoded.
 func encodedSize(v any) int {
-	b, err := jsonrpc.Marshal(v)
+	bp := buffers.Get().(*[]byte)
+	defer putBuffer(bp)
+	b, err := jsonrpc.AppendCanonical((*bp)[:0], v)
+	*bp = b
 	if err != nil {
 		return 0
 	}
 	return len(b)
+}
+
+// buffers holds the scratch buffers results and previews are encoded into.
+var buffers = sync.Pool{New: func() any { b := make([]byte, 0, 1024); return &b }}
+
+// putBuffer returns a buffer to the pool unless an unusual payload grew it.
+func putBuffer(bp *[]byte) {
+	if cap(*bp) <= 64<<10 {
+		*bp = (*bp)[:0]
+		buffers.Put(bp)
+	}
 }
 
 func (g *Guard) redact(key string, v any, r *Report) any {
@@ -346,6 +363,11 @@ func binaryPayload(m map[string]any, k string) bool {
 
 func (g *Guard) redactString(s string, r *Report) string {
 	for _, re := range g.patterns {
+		// Most strings match no pattern: finding that out costs no
+		// allocation, where a replacement pass copies the string.
+		if !re.MatchString(s) {
+			continue
+		}
 		s = re.ReplaceAllStringFunc(s, func(string) string {
 			r.Redactions++
 			return Placeholder
@@ -424,45 +446,95 @@ var sensitiveKey = regexp.MustCompile(`(?i)(pass(word|wd)?|secret|token|api[_-]?
 
 // Preview renders arguments for the audit log: values under sensitive-looking
 // keys and every built-in secret shape are replaced, and the text is cut to
-// maxChars characters.
+// maxChars characters. It is the canonical encoding of the arguments with
+// those values replaced, written into a pooled buffer, so the string it
+// returns is its only allocation unless a value is redacted.
 func Preview(args any, maxChars int) string {
 	var r Report
-	v := previewValue(args, previewGuard, &r)
-	b, err := jsonrpc.Marshal(v)
+	bp := buffers.Get().(*[]byte)
+	defer putBuffer(bp)
+	st := previewStates.Get().(*previewState)
+	defer st.put()
+	b, err := st.append((*bp)[:0], args, previewGuard, &r)
+	*bp = b
 	if err != nil {
 		return ""
 	}
-	s := string(b)
-	if utf8.RuneCountInString(s) <= maxChars {
-		return s
+	// The encoding is valid UTF-8: JSON strings are written that way.
+	cut, n := 0, 0
+	for cut < len(b) && n < maxChars {
+		_, size := utf8.DecodeRune(b[cut:])
+		cut += size
+		n++
 	}
-	runes := []rune(s)
-	return string(runes[:maxChars]) + "…"
+	if cut == len(b) {
+		return string(b)
+	}
+	return string(b[:cut]) + "…"
 }
 
-func previewValue(v any, g *Guard, r *Report) any {
+// previewState holds the sorted keys of the objects being previewed,
+// innermost last.
+type previewState struct{ keys []string }
+
+var previewStates = sync.Pool{New: func() any { return &previewState{keys: make([]string, 0, 64)} }}
+
+func (st *previewState) put() {
+	if cap(st.keys) <= 1024 {
+		clear(st.keys[:cap(st.keys)])
+		st.keys = st.keys[:0]
+		previewStates.Put(st)
+	}
+}
+
+// append writes the preview of v: strings through g's patterns, values under
+// sensitive keys as Placeholder, a nil object or array as an empty one, and a
+// value of any other Go type as the name of its type.
+func (st *previewState) append(dst []byte, v any, g *Guard, r *Report) ([]byte, error) {
 	switch t := v.(type) {
 	case string:
-		return g.redactString(t, r)
+		return jsonrpc.AppendString(dst, g.redactString(t, r)), nil
 	case map[string]any:
-		m := make(map[string]any, len(t))
-		for k, e := range t {
+		base := len(st.keys)
+		for k := range t {
+			st.keys = append(st.keys, k)
+		}
+		keys := st.keys[base:]
+		slices.Sort(keys)
+		dst = append(dst, '{')
+		var err error
+		for i, k := range keys {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = jsonrpc.AppendString(dst, k)
+			dst = append(dst, ':')
 			if sensitiveKey.MatchString(k) {
-				m[k] = Placeholder
+				dst = jsonrpc.AppendString(dst, Placeholder)
 				continue
 			}
-			m[k] = previewValue(e, g, r)
+			if dst, err = st.append(dst, t[k], g, r); err != nil {
+				break
+			}
 		}
-		return m
+		clear(keys)
+		st.keys = st.keys[:base]
+		return append(dst, '}'), err
 	case []any:
-		a := make([]any, len(t))
+		dst = append(dst, '[')
+		var err error
 		for i, e := range t {
-			a[i] = previewValue(e, g, r)
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if dst, err = st.append(dst, e, g, r); err != nil {
+				break
+			}
 		}
-		return a
+		return append(dst, ']'), err
 	case json.Number, bool, nil:
-		return t
+		return jsonrpc.AppendCanonical(dst, t)
 	default:
-		return fmt.Sprintf("%T", t)
+		return jsonrpc.AppendString(dst, fmt.Sprintf("%T", t)), nil
 	}
 }
