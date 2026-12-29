@@ -91,6 +91,17 @@ func (l *Lag) apply(rev storage.Revision) {
 	}
 }
 
+// rebase starts the lag again at rev, for a follower whose diverged copy
+// a checkpoint replaced: the heads it heard of belonged to another
+// leader's log.
+func (l *Lag) rebase(rev storage.Revision) {
+	t := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.applied, l.head, l.at = rev, rev, t
+	l.pending = l.pending[:0]
+}
+
 // LagStatus is a Lag read at one moment.
 type LagStatus struct {
 	// Applied is the newest revision the follower has applied.

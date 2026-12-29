@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"math/rand/v2"
+	"net/url"
 	"sync"
 	"time"
 
@@ -37,7 +38,7 @@ type RestoreFunc func(rev storage.Revision, items iter.Seq2[storage.Item, error]
 // the transport's), and an *ApplyError wrapping restore's own error
 // otherwise.
 func (c *Client) Checkpoint(ctx context.Context, restore RestoreFunc) (storage.Revision, error) {
-	o, err := c.open(ctx, "checkpoint", "")
+	o, err := c.open(ctx, func(q url.Values) { q.Set("checkpoint", "") })
 	if err != nil {
 		return 0, err
 	}
@@ -175,15 +176,18 @@ func (f *Follower) Store() storage.MVCC {
 // Run follows the leader until ctx ends or an error retrying cannot fix:
 // ErrAhead, ErrUnauthorized, an *ApplyError from applying a change or
 // restoring a checkpoint, or a request the leader refuses as malformed.
-// A store behind the leader's minimum revision is replaced by a
-// checkpoint, as often as it falls behind; a checkpoint that fails to
+// Every stream presents the epoch the store holds (see Promote), so a
+// leader can tell a follower that holds writes of a stale leader
+// (ErrDiverged) and a follower can fence a stale leader. A store behind
+// the leader's minimum revision, or diverged from its log, is replaced
+// by a checkpoint, as often as that happens; a checkpoint that fails to
 // download is asked for again with backoff.
 func (f *Follower) Run(ctx context.Context) error {
 	backoff := f.Client.minBackoff()
 	lag := f.Lag()
 	for {
 		st := f.Store()
-		_, err := f.Client.Follow(ctx, st.Head(), func(fr Frame) error {
+		_, err := f.Client.follow(ctx, st.Head(), func() (EpochStart, error) { return StoreEpoch(st) }, func(fr Frame) error {
 			switch fr.Kind {
 			case FrameChange:
 				if err := Apply(st, fr.Change); err != nil {
@@ -201,7 +205,8 @@ func (f *Follower) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !errors.Is(err, ErrBehind) {
+		diverged := errors.Is(err, ErrDiverged)
+		if !diverged && !errors.Is(err, ErrBehind) {
 			return err
 		}
 		start := time.Now()
@@ -250,7 +255,11 @@ func (f *Follower) Run(ctx context.Context) error {
 		f.store = fresh
 		f.mu.Unlock()
 		old.Close()
-		lag.apply(rev)
+		if diverged {
+			lag.rebase(rev)
+		} else {
+			lag.apply(rev)
+		}
 		if f.OnCheckpoint != nil {
 			f.OnCheckpoint(rev, time.Since(start))
 		}

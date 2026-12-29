@@ -56,6 +56,20 @@
 // A Follower applies the stream to its store and, on ErrBehind, restores a
 // checkpoint into a new store, switches to it and streams on from there.
 //
+// # Epochs and promotion
+//
+// The log records who leads it: EpochKey holds its epoch history and
+// FenceKey the epoch that fenced its leader, both in storage.SpaceMeta.
+// Promote turns a stopped follower's store into a leader's by committing
+// a new epoch. A leader writes through a Fence, which refuses writes with
+// ErrFenced once it has seen a newer epoch: from POST <url>?fence=<epoch>
+// (Client.Fence, sent by the new leader), or from a follower that
+// presents a newer epoch when it opens a stream, which is refused with
+// stale_leader (ErrStaleLeader). Every stream a Follower opens presents
+// its copy's epoch, so a leader can also refuse one whose copy holds
+// writes its own log never had, with diverged (ErrDiverged), and the
+// follower replaces its copy with a checkpoint.
+//
 // # Leaders
 //
 // Each stream is a Subscription: it waits on the source's Wait and reads

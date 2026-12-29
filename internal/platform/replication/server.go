@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,8 @@ const (
 	CodeUnauthenticated = "unauthenticated"  // ErrUnauthorized
 	CodeInvalidArgument = "invalid_argument"
 	CodeUnavailable     = "unavailable"
+	CodeStaleLeader     = "stale_leader" // ErrStaleLeader
+	CodeDiverged        = "diverged"     // ErrDiverged
 )
 
 // StreamError is the reason a leader refused or ended a stream.
@@ -59,6 +62,10 @@ func (e *StreamError) Unwrap() error {
 		return ErrAhead
 	case CodeUnauthenticated:
 		return ErrUnauthorized
+	case CodeStaleLeader:
+		return ErrStaleLeader
+	case CodeDiverged:
+		return ErrDiverged
 	}
 	return nil
 }
@@ -92,6 +99,12 @@ type ServerOptions struct {
 	// items frame is cut: a frame holds items up to it, or one larger
 	// item. Default DefaultCheckpointFrameSize.
 	CheckpointFrameSize int
+	// Fence, when set, is the leader's epoch guard: the server answers
+	// fence requests with it, a follower that presents a newer epoch
+	// fences it, and once it is fenced the server refuses streams and
+	// checkpoints and ends the open streams. Without one the server
+	// still checks a follower's epoch against the history Source holds.
+	Fence *Fence
 	// Logger receives one line per stream that ends with an error.
 	// Default slog.Default().
 	Logger *slog.Logger
@@ -121,6 +134,21 @@ type ServerOptions struct {
 // (unavailable) when the source fails or compacts past the revision
 // while it is read. A checkpoint counts against MaxStreams and ends on
 // Close like a stream.
+//
+// A follower presents the epoch its copy holds with epoch, epoch_base and
+// epoch_id (see EpochStart). The server refuses the stream with 409
+// stale_leader when the epoch is newer than the leader's, which fences
+// the leader when the server has a Fence, and with 409 diverged when the
+// follower holds revisions past what its epoch shares with the leader's
+// history, so it needs a checkpoint. A fenced leader answers every stream
+// and checkpoint with 409 stale_leader and ends the streams it has open
+// with a stale_leader error frame.
+//
+// POST with ?fence=<epoch> tells the leader that epoch was promoted
+// elsewhere; one newer than its own fences it (Fence.Observe). It
+// answers 200 with {"epoch","fenced"}: the leader's epoch and the epoch
+// that fenced it, 0 when none has; 404 without a Fence. Any other POST is
+// refused with 405.
 type Server struct {
 	o      ServerOptions
 	sums   [][sha256.Size]byte
@@ -214,9 +242,9 @@ func refuse(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		refuse(w, http.StatusMethodNotAllowed, CodeInvalidArgument, "use GET")
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		refuse(w, http.StatusMethodNotAllowed, CodeInvalidArgument, "use GET, or POST to fence")
 		return
 	}
 	if !s.authorized(r) {
@@ -225,8 +253,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if r.Method == http.MethodPost {
+		s.serveFence(w, q)
+		return
+	}
+	if q.Has("fence") {
+		w.Header().Set("Allow", http.MethodPost)
+		refuse(w, http.StatusMethodNotAllowed, CodeInvalidArgument, "fence with POST")
+		return
+	}
+	if by, fenced := s.fenced(); fenced {
+		refuse(w, http.StatusConflict, CodeStaleLeader, fmt.Sprintf("this leader was fenced by epoch %d", by))
+		return
+	}
 	if q.Has("checkpoint") {
-		if q.Has("after") || q.Get("checkpoint") != "" {
+		if q.Has("after") || q.Get("checkpoint") != "" || q.Has(epochParam) {
 			refuse(w, http.StatusBadRequest, CodeInvalidArgument, "ask for a checkpoint with ?checkpoint and nothing else")
 			return
 		}
@@ -242,6 +283,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		refuse(w, http.StatusBadRequest, CodeInvalidArgument, "after must be a revision")
 		return
+	}
+	fe, presented, err := parseEpochQuery(q.Get, q.Has)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, CodeInvalidArgument, err.Error())
+		return
+	}
+	if presented {
+		if status, code, msg := s.checkEpoch(fe, storage.Revision(after)); status != 0 {
+			refuse(w, status, code, msg)
+			return
+		}
 	}
 	if !s.enter() {
 		refuse(w, http.StatusServiceUnavailable, CodeUnavailable, "no more replication streams are accepted")
@@ -351,6 +403,10 @@ func (st *stream) run(ctx context.Context, sub *Subscription) error {
 			cancel()
 		} else {
 			err = context.DeadlineExceeded
+		}
+		if by, fenced := st.s.fenced(); fenced {
+			// Nothing numbered at or after the fence marker leaves.
+			return st.fail(CodeStaleLeader, fmt.Errorf("%w: fenced by epoch %d", ErrStaleLeader, by))
 		}
 		switch {
 		case ctx.Err() != nil:
@@ -482,4 +538,83 @@ func (st *stream) checkpoint(ctx context.Context, snap storage.Reader, c Checkpo
 		return c.Items, err
 	}
 	return c.Items, st.flush()
+}
+
+func (s *Server) fenced() (uint64, bool) {
+	if s.o.Fence == nil {
+		return 0, false
+	}
+	return s.o.Fence.Fenced()
+}
+
+// epochs is the history the leader serves under: its Fence's, or what
+// Source holds at its head.
+func (s *Server) epochs() (Epochs, error) {
+	if s.o.Fence != nil {
+		return s.o.Fence.Epochs(), nil
+	}
+	snap, err := s.o.Source.Snapshot(s.o.Source.Head())
+	if err != nil {
+		return nil, err
+	}
+	return ReadEpochs(snap)
+}
+
+// checkEpoch judges a follower that presents epoch fe and asks for the
+// changes after revision after, and returns the refusal, if any.
+func (s *Server) checkEpoch(fe EpochStart, after storage.Revision) (status int, code, msg string) {
+	hist, err := s.epochs()
+	if err != nil {
+		return http.StatusServiceUnavailable, CodeUnavailable, err.Error()
+	}
+	own := hist.Current()
+	if fe.Epoch > own.Epoch {
+		if s.o.Fence != nil {
+			if _, err := s.o.Fence.Observe(fe.Epoch); err != nil {
+				s.o.Logger.Error("replication: fencing this leader", "epoch", fe.Epoch, "error", err.Error())
+			}
+		}
+		return http.StatusConflict, CodeStaleLeader, fmt.Sprintf("the follower has seen epoch %d; this leader's is %d", fe.Epoch, own.Epoch)
+	}
+	if shared, limited := hist.Shared(fe); limited && after > shared {
+		return http.StatusConflict, CodeDiverged, fmt.Sprintf("revision %d of epoch %d is past revision %d, the last this leader's history (epoch %d) shares with it", after, fe.Epoch, shared, own.Epoch)
+	}
+	return 0, "", ""
+}
+
+// FenceState is a fence request's answer.
+type FenceState struct {
+	// Epoch is the leader's epoch.
+	Epoch uint64 `json:"epoch"`
+	// Fenced is the epoch that fenced the leader, or 0.
+	Fenced uint64 `json:"fenced"`
+}
+
+func (s *Server) serveFence(w http.ResponseWriter, q url.Values) {
+	if !q.Has("fence") {
+		w.Header().Set("Allow", http.MethodGet)
+		refuse(w, http.StatusMethodNotAllowed, CodeInvalidArgument, "streams and checkpoints use GET; POST only fences")
+		return
+	}
+	if s.o.Fence == nil {
+		refuse(w, http.StatusNotFound, CodeInvalidArgument, "this server has no fence")
+		return
+	}
+	if len(q) != 1 {
+		refuse(w, http.StatusBadRequest, CodeInvalidArgument, "fence with ?fence=<epoch> and nothing else")
+		return
+	}
+	epoch, err := strconv.ParseUint(q.Get("fence"), 10, 64)
+	if err != nil || epoch == 0 {
+		refuse(w, http.StatusBadRequest, CodeInvalidArgument, "fence must be an epoch above 0")
+		return
+	}
+	if _, err := s.o.Fence.Observe(epoch); err != nil {
+		// Fenced in memory all the same; say so, and that the marker failed.
+		s.o.Logger.Error("replication: fencing this leader", "epoch", epoch, "error", err.Error())
+	}
+	by, _ := s.o.Fence.Fenced()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(FenceState{Epoch: s.o.Fence.Epoch().Epoch, Fenced: by})
 }

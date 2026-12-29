@@ -83,7 +83,17 @@ type Client struct {
 // ErrCorrupt, an *ApplyError wrapping fn's error, a *StatusError, a
 // *StreamError, ctx's error, or the transport's.
 func (c *Client) Stream(ctx context.Context, after storage.Revision, fn func(Frame) error) (storage.Revision, error) {
-	o, err := c.open(ctx, "after", strconv.FormatUint(uint64(after), 10))
+	return c.stream(ctx, after, nil, fn)
+}
+
+// stream is Stream presenting epoch, when not nil, as the follower's.
+func (c *Client) stream(ctx context.Context, after storage.Revision, epoch *EpochStart, fn func(Frame) error) (storage.Revision, error) {
+	o, err := c.open(ctx, func(q url.Values) {
+		q.Set("after", strconv.FormatUint(uint64(after), 10))
+		if epoch != nil {
+			setEpochQuery(q, *epoch)
+		}
+	})
 	if err != nil {
 		return after, err
 	}
@@ -137,11 +147,11 @@ func (o *opened) close() {
 	o.cancel(nil)
 }
 
-// open sends the request with query parameter key set to value and reads
+// open sends the request with the query parameters set sets and reads
 // the preamble. The stream's context is cancelled with ErrStalled when no
 // frame arrives for IdleTimeout; the caller resets the watchdog after
 // every frame and closes what open returns.
-func (c *Client) open(ctx context.Context, key, value string) (_ *opened, err error) {
+func (c *Client) open(ctx context.Context, set func(url.Values)) (_ *opened, err error) {
 	idle := c.IdleTimeout
 	if idle <= 0 {
 		idle = DefaultIdleTimeout
@@ -151,9 +161,10 @@ func (c *Client) open(ctx context.Context, key, value string) (_ *opened, err er
 		return nil, fmt.Errorf("replication: leader URL: %w", err)
 	}
 	q := u.Query()
-	q.Del("after")
-	q.Del("checkpoint")
-	q.Set(key, value)
+	for _, k := range []string{"after", "checkpoint", "fence", epochParam, epochBaseParam, epochIDParam} {
+		q.Del(k)
+	}
+	set(q)
 	u.RawQuery = q.Encode()
 
 	sctx, cancel := context.WithCancelCause(ctx)
@@ -232,14 +243,16 @@ func refusal(resp *http.Response) error {
 }
 
 // Terminal reports whether Follow stops on err rather than retrying: the
-// follower is behind the retention window or ahead of the leader, its
-// token is refused, its own apply failed, or the leader refused the
-// request as malformed.
+// follower is behind the retention window, ahead of the leader or
+// diverged from it, its token is refused, its own apply failed, or the
+// leader refused the request as malformed. A stale leader is retried, so
+// a follower picks up again once its leader address leads to the current
+// leader.
 func Terminal(err error) bool {
 	var ae *ApplyError
 	var se *StatusError
 	switch {
-	case errors.Is(err, ErrBehind), errors.Is(err, ErrAhead), errors.Is(err, ErrUnauthorized), errors.As(err, &ae):
+	case errors.Is(err, ErrBehind), errors.Is(err, ErrAhead), errors.Is(err, ErrDiverged), errors.Is(err, ErrUnauthorized), errors.As(err, &ae):
 		return true
 	case errors.As(err, &se):
 		return se.Status >= 400 && se.Status < 500 && se.Status != http.StatusTooManyRequests && se.Status != http.StatusRequestTimeout
@@ -253,10 +266,24 @@ func Terminal(err error) bool {
 // ctx's error, or with the first error Terminal reports, such as ErrBehind
 // for a follower that must start again from a checkpoint.
 func (c *Client) Follow(ctx context.Context, after storage.Revision, fn func(Frame) error) (storage.Revision, error) {
+	return c.follow(ctx, after, nil, fn)
+}
+
+// follow is Follow presenting, when epoch is not nil, the epoch it returns
+// at the start of every stream.
+func (c *Client) follow(ctx context.Context, after storage.Revision, epoch func() (EpochStart, error), fn func(Frame) error) (storage.Revision, error) {
 	minB, maxB := c.minBackoff(), c.maxBackoff()
 	backoff := minB
 	for {
-		last, err := c.Stream(ctx, after, func(f Frame) error {
+		var ep *EpochStart
+		if epoch != nil {
+			e, err := epoch()
+			if err != nil {
+				return after, &ApplyError{Err: err}
+			}
+			ep = &e
+		}
+		last, err := c.stream(ctx, after, ep, func(f Frame) error {
 			backoff = minB
 			return fn(f)
 		})
@@ -294,4 +321,39 @@ func (c *Client) maxBackoff() time.Duration {
 		return max(DefaultMaxBackoff, minB)
 	}
 	return c.MaxBackoff
+}
+
+// Fence tells the leader at the client's URL that epoch was promoted
+// elsewhere, as a newly promoted leader tells the one it replaced; a
+// leader whose epoch is older is fenced at once and refuses writes from
+// then on. It returns the leader's answer: its epoch and the epoch that
+// fenced it, 0 when its own is not older.
+func (c *Client) Fence(ctx context.Context, epoch uint64) (FenceState, error) {
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return FenceState{}, fmt.Errorf("replication: leader URL: %w", err)
+	}
+	u.RawQuery = url.Values{"fence": {strconv.FormatUint(epoch, 10)}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
+	if err != nil {
+		return FenceState{}, fmt.Errorf("replication: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return FenceState{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return FenceState{}, refusal(resp)
+	}
+	var st FenceState
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&st); err != nil {
+		return FenceState{}, fmt.Errorf("replication: fence answer: %w", err)
+	}
+	return st, nil
 }

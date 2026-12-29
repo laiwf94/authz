@@ -1441,6 +1441,87 @@ that the mcp probe keeps the breakers. `TestLagReadiness` covers the
 probe members, and the settings tests the new member's rules in the
 environment and the section.
 
+**Promotion and epochs.** A leader's log records who leads it, in two
+keys of `storage.SpaceMeta` that travel with every stream and checkpoint:
+`replication.EpochKey` holds the epoch history, and
+`replication.FenceKey` the epoch that fenced the store's leader. Each
+entry of the history is an `EpochStart`: the epoch's number, its base
+(the newest revision the promoted store shared with the old leader) and
+a random id that tells two promotions with the same number apart. A
+store never promoted is in epoch 0, from revision 0.
+
+`replication.Promote(store)` is the manual promotion. The operator stops
+a follower, and Promote commits a new entry to its store's history. The
+new epoch is numbered past every epoch the store has seen, its own and
+any fence marker's, and based on the store's head. The commit is
+conditional on the history not changing, so two promotions of one store
+cannot both win.
+
+A leader guards its store with a `replication.Fence` (`NewFence`), and
+its writes go through `Fence.Store()`. `Fence.Observe(epoch)` takes in
+an epoch seen elsewhere. One newer than the leader's fences it: the
+fence marker is committed first, and every write numbered after it fails
+with `ErrFenced`. A leader restarted on the store comes back fenced,
+because `NewFence` reads the marker. The fenced store is a
+`storage.Pipeliner` when the store is one, and `Enqueue` numbers a write
+only while the leader is not fenced, so each write lands either before
+the marker or not at all. Only Promote and Observe write the two keys;
+a batch or condition through the fence that names them is refused.
+
+The leader learns of a newer epoch in two ways. The new leader can tell
+it straight away: `Client.Fence(ctx, epoch)` sends `POST
+<url>?fence=<epoch>`, and the old leader answers with its epoch and the
+epoch that fenced it. Or the first follower of the new epoch reaches
+it: every stream a `Follower` opens presents the epoch its copy holds
+(`epoch`, `epoch_base`, `epoch_id`). A leader whose own epoch is older
+fences itself and refuses the stream with 409 `stale_leader`
+(`ErrStaleLeader`). Followers retry that error, so a follower picks up
+again once its leader address leads to the new leader. A fenced leader
+refuses every stream and checkpoint the same way. It also ends its open
+streams with a `stale_leader` error frame and sends nothing numbered at
+or after its marker.
+
+A leader also checks that the follower's copy continues its own log.
+`Epochs.Shared` gives the newest revision the follower's epoch certainly
+shares with the leader's history:
+- if the leader holds the same epoch (same number, base and id), that is
+  the base of the next epoch it holds, or no limit when there is none;
+- otherwise it is the lower of the follower's base and the base of the
+  leader's first epoch at or past that number.
+
+A follower asking for changes past that revision holds writes the leader
+never had, such as those a stale leader took after the promotion. It is
+refused with 409 `diverged` (`ErrDiverged`). `Follower.Run` then
+replaces its copy with a checkpoint and streams on, as it does when it
+falls behind the retention window. Its `Lag` starts again at the
+checkpoint, since the heads it heard belonged to the other log. A server
+without a Fence makes the same checks against the history its source
+holds, but cannot be fenced.
+
+Two promotions from one history, on two machines, both take the next
+number with different ids. Neither fences the other, and each one's
+followers that reach the other are found diverged and start again from
+its checkpoint. Epochs keep the old leader's writes from reaching the
+new leader's followers; they do not choose a leader. That is the Raft
+work of W13 and W14.
+
+`TestPromotion` runs a leader and two followers. One follower stops,
+and the old leader takes writes that only the other sees. The stopped
+follower is promoted. Then the test fences the old leader, once with a
+fence request and once with a follower of the new epoch, and checks:
+- the old leader refuses writes, streams and checkpoints;
+- the other follower moves to the new leader and replaces its diverged
+  copy with one checkpoint;
+- the old leader rejoins as a follower the same way.
+
+`TestFence` and `TestFencePipelines` cover the fence on a memory store
+and a disk store, the marker across a restart, a marker that cannot be
+written and promotion past a fence. `TestPromote` covers numbering and
+the race between two promotions. `TestEpochsShared` and
+`TestEpochsEncoding` cover the history. `TestFencingEndsOpenStreams` and
+`TestServerEpochWithoutFence` cover streams, and `TestServerEpochRequests`
+covers malformed epoch and fence requests.
+
 ### Gateway followers
 
 A forward-auth replica answers `/auth` beside the proxy from the leader's
