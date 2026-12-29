@@ -1039,6 +1039,84 @@
       }
     },
     {
+      "name": "mcp/approval-pending ns/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/pending",
+      "stat": "ns/op",
+      "floor": 0.1
+    },
+    {
+      "name": "mcp/approval-pending B/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/pending",
+      "stat": "B/op",
+      "floor": 0.02,
+      "slack": 16
+    },
+    {
+      "name": "mcp/approval-pending allocs/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/pending",
+      "stat": "allocs/op",
+      "floor": 0.01,
+      "slack": 0.5
+    },
+    {
+      "name": "mcp/approval-approved ns/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/approved",
+      "stat": "ns/op",
+      "floor": 0.1
+    },
+    {
+      "name": "mcp/approval-approved B/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/approved",
+      "stat": "B/op",
+      "floor": 0.02,
+      "slack": 16
+    },
+    {
+      "name": "mcp/approval-approved allocs/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallApproval/approved",
+      "stat": "allocs/op",
+      "floor": 0.01,
+      "slack": 0.5
+    },
+    {
+      "name": "mcp/tool-call-streaming ns/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallStreaming",
+      "stat": "ns/op",
+      "floor": 0.1
+    },
+    {
+      "name": "mcp/tool-call-streaming B/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallStreaming",
+      "stat": "B/op",
+      "floor": 0.02,
+      "slack": 16
+    },
+    {
+      "name": "mcp/tool-call-streaming allocs/op",
+      "source": "go",
+      "package": "internal/agents/gateway",
+      "bench": "BenchmarkToolCallStreaming",
+      "stat": "allocs/op",
+      "floor": 0.01,
+      "slack": 0.5
+    },
+    {
       "name": "serve/check p50",
       "source": "serve",
       "op": "check",

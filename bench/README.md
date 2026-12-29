@@ -279,13 +279,13 @@ go run ./bench/cmd/authzgate compare -base ../base -head . -o gate.json
 which fails the job if the change makes any number in `thresholds.json`
 significantly worse than the base by more than that number's band.
 
-**What is gated.** Thirty numbers, for each of the three paths:
+**What is gated.** Thirty-nine numbers, for each of the three paths:
 
 | Path | Numbers |
 | --- | --- |
 | check | `BenchmarkInProcessCheck` raw, engine and engine with a token, `BenchmarkCheckDeepFolders/depth=10`, `BenchmarkCheckCached`: ns/op, B/op and allocs/op each |
 | forward-auth | `BenchmarkDecide` (1,000 path and claim rules) and `BenchmarkForwardAuth` (the `/auth` handler with a session): ns/op, B/op, allocs/op |
-| MCP | `BenchmarkToolCall` (an allowed call end to end, audit records and upstream round trip included) and `BenchmarkToolCallDenied`: ns/op, B/op, allocs/op |
+| MCP | `BenchmarkToolCall` (an allowed call end to end, audit records and upstream round trip included), `BenchmarkToolCallDenied`, `BenchmarkToolCallApproval/pending` (a call joining a request that waits for approval, answered -31004), `BenchmarkToolCallApproval/approved` (the whole approval: the call that opens the request, the approval through the admin API and the call that uses the grant) and `BenchmarkToolCallStreaming` (an allowed call whose upstream answers as an event stream of eight progress events and the result): ns/op, B/op, allocs/op |
 | check under load | `authz serve` in memory with the 100k dataset, `check=90,bulk_check=10` open loop at 500/s for 8 s after a 2 s warmup, Zipf 1.1: check p50 and p99, bulk check p99, corrected for coordinated omission |
 
 Each Go benchmark runs from its package's test binary, built once per tree
