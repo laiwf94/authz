@@ -25,6 +25,14 @@
 // ("authz ctl schema write file"). The context given to a subcommand is
 // cancelled on SIGINT and SIGTERM; SIGHUP is left alone so subcommands that
 // reload on it can subscribe to it themselves.
+//
+// AUTHZ_CPU_PROFILE, when set, names a file the dispatcher writes a CPU
+// profile of the whole run to, whatever the subcommand, in pprof's format.
+// The profile is complete once the subcommand returns, after a clean stop
+// on SIGTERM or SIGINT; a killed process leaves it truncated. It is how
+// cmd/authz/default.pgo, the profile every "go build ./cmd/authz" uses for
+// profile-guided optimisation, is recorded: bench/cmd/authzpgo runs the
+// gateway under load with it set.
 package main
 
 import (
@@ -34,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"syscall"
@@ -91,20 +100,53 @@ var legacyNames = map[string]runFunc{
 
 // Exit codes of the dispatcher itself. Subcommands document their own.
 const (
-	exitOK    = 0
-	exitUsage = 2
+	exitOK      = 0
+	exitProfile = 1 // AUTHZ_CPU_PROFILE could not be written
+	exitUsage   = 2
 )
+
+// cpuProfileEnv names the file a CPU profile of the run is written to.
+const cpuProfileEnv = "AUTHZ_CPU_PROFILE"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	var code int
-	if legacy, ok := legacyNames[filepath.Base(os.Args[0])]; ok {
-		code = legacy(ctx, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
-	} else {
-		code = dispatch(ctx, commands, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
-	}
+	code := withCPUProfile(os.Getenv(cpuProfileEnv), os.Stderr, func() int {
+		if legacy, ok := legacyNames[filepath.Base(os.Args[0])]; ok {
+			return legacy(ctx, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
+		}
+		return dispatch(ctx, commands, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
+	})
 	stop()
 	os.Exit(code)
+}
+
+// withCPUProfile runs run with the CPU profiler writing to path, or just
+// runs it when path is empty. A profile that cannot be started stops the
+// run before it begins, so a measurement never silently goes without one;
+// one that cannot be finished turns a clean exit into exitProfile.
+func withCPUProfile(path string, stderr io.Writer, run func() int) int {
+	if path == "" {
+		return run()
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		fmt.Fprintf(stderr, "authz: %s: %v\n", cpuProfileEnv, err)
+		return exitProfile
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		f.Close()
+		fmt.Fprintf(stderr, "authz: %s: %v\n", cpuProfileEnv, err)
+		return exitProfile
+	}
+	code := run()
+	pprof.StopCPUProfile()
+	if err := f.Close(); err != nil {
+		fmt.Fprintf(stderr, "authz: %s: %v\n", cpuProfileEnv, err)
+		if code == exitOK {
+			code = exitProfile
+		}
+	}
+	return code
 }
 
 func lookup(cmds []command, name string) (command, bool) {

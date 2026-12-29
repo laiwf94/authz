@@ -1,0 +1,244 @@
+// Command authzpgo records cmd/authz/default.pgo, the CPU profile every
+// `go build ./cmd/authz` optimises with, and measures what it buys
+// (bench/pgo).
+//
+//	authzpgo run     [flags]   record the profile, then measure both builds
+//	authzpgo measure [flags]   measure both builds with the profile -o already describes
+//
+// run builds the tree without a profile, runs `authz mcp` in front of
+// `authz mcpfake` with the published MCP scenario's configuration at
+// -record-rate for -record-duration with AUTHZ_CPU_PROFILE set, and
+// writes the profile to -profile. Both commands then build the tree with
+// -pgo=off and with the profile, and measure each for -rounds rounds,
+// alternating which goes first: a run at -rate for latency and the
+// gateway's CPU time per call, and a search for the highest rate it
+// sustains with p99 within -slo. The result goes to -o, which a run
+// manifest names in its pgo member so BENCHMARKS.md reports it.
+//
+// The gateway is pinned to -gateway-cpus and the fake and authzbench to
+// -load-cpus with taskset, so the load never competes with what it
+// measures. Measure from a clean checkout: the commit recorded is the
+// checked-out one, with -dirty when the tree has changes.
+//
+// The exit status is 0 on success, 1 when a build or a measurement fails,
+// and 2 on a usage error.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/laiwf94/authz/bench/pgo"
+	"github.com/laiwf94/authz/bench/publish"
+	"github.com/laiwf94/authz/bench/report"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, publish.OS{})
+	stop()
+	os.Exit(code)
+}
+
+const usage = "usage: authzpgo run|measure [flags]; authzpgo <command> -h for the flags"
+
+// noDocker answers docker with "not used", since nothing here runs in
+// a container, and runs everything else.
+type noDocker struct{ publish.Executor }
+
+func (x noDocker) Output(ctx context.Context, c publish.Cmd) ([]byte, error) {
+	if len(c.Args) > 0 && c.Args[0] == "docker" {
+		return []byte("not used"), nil
+	}
+	return x.Executor.Output(ctx, c)
+}
+
+// measureFunc and recordFunc are bench/pgo's, replaced in tests.
+var (
+	recordFunc  = pgo.Record
+	measureFunc = pgo.Measure
+	commitFunc  = func(ctx context.Context, root string) (string, error) {
+		return publish.Commit(ctx, publish.OS{Dir: root})
+	}
+)
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish.Executor) int {
+	if len(args) == 0 || (args[0] != "run" && args[0] != "measure") {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "help" || args[0] == "--help") {
+			fmt.Fprintln(stdout, usage)
+			return 0
+		}
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	cmd := args[0]
+	d := pgo.Defaults()
+	fs := flag.NewFlagSet("authzpgo "+cmd, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	tree := fs.String("tree", ".", "the module root to build")
+	work := fs.String("work", "", "scratch directory (default: a new temporary one, removed after)")
+	out := fs.String("o", "bench/pgo.json", "the result, relative to the tree")
+	profile := fs.String("profile", "cmd/authz/default.pgo", "the profile, relative to the tree")
+	machine := fs.String("machine", "local", "the machine's name, as the report should give it")
+	rounds := fs.Int("rounds", 5, "rounds per build")
+	recordRate := fs.Int("record-rate", 500, "run: calls per second while recording")
+	recordFor := fs.Duration("record-duration", 60*time.Second, "run: how long to record")
+	fs.StringVar(&d.GatewayCPUs, "gateway-cpus", d.GatewayCPUs, "CPUs authz mcp runs on (taskset list; empty: unpinned)")
+	fs.StringVar(&d.LoadCPUs, "load-cpus", d.LoadCPUs, "CPUs mcpfake and authzbench run on")
+	fs.IntVar(&d.Workers, "workers", d.Workers, "authzbench workers")
+	fs.IntVar(&d.Rate, "rate", d.Rate, "calls per second of the fixed-rate run")
+	fs.DurationVar(&d.Warmup, "warmup", d.Warmup, "warmup before the fixed-rate run and the recording")
+	fs.DurationVar(&d.Duration, "duration", d.Duration, "length of the fixed-rate run")
+	fs.DurationVar(&d.SLO, "slo", d.SLO, "p99 a throughput search run must stay within")
+	fs.IntVar(&d.SearchStart, "search-start", d.SearchStart, "first rate of the throughput search")
+	fs.IntVar(&d.SearchMax, "search-max", d.SearchMax, "highest rate the search tries")
+	fs.Float64Var(&d.Resolution, "resolution", d.Resolution, "the search stops within this share of the rate found")
+	fs.DurationVar(&d.SearchWarmup, "search-warmup", d.SearchWarmup, "warmup of each search run")
+	fs.DurationVar(&d.SearchDuration, "search-duration", d.SearchDuration, "length of each search run")
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "authzpgo: unexpected arguments:", fs.Args())
+		return 2
+	}
+	for _, p := range []string{*out, *profile} {
+		if !filepath.IsLocal(p) {
+			fmt.Fprintf(stderr, "authzpgo: %s: give a path inside the tree, relative to it\n", p)
+			return 2
+		}
+	}
+	root, err := filepath.Abs(*tree)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	d.Tree, d.Log = root, stderr
+	if *work == "" {
+		if *work, err = os.MkdirTemp("", "authzpgo-"); err != nil {
+			fmt.Fprintln(stderr, "authzpgo:", err)
+			return 1
+		}
+		defer os.RemoveAll(*work)
+	}
+	d.Work = *work
+	if err := d.Check(); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 2
+	}
+	if d.GatewayCPUs != "" {
+		if _, err := x.Output(ctx, publish.Cmd{Args: []string{"taskset", "-c", d.GatewayCPUs, "true"}}); err != nil {
+			fmt.Fprintf(stderr, "authzpgo: cannot pin to CPUs %s with taskset (%v); pass -gateway-cpus= -load-cpus= to run unpinned\n", d.GatewayCPUs, err)
+			return 1
+		}
+	}
+	commit, err := commitFunc(ctx, root)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	hw, err := publish.Detect(ctx, noDocker{x}, "/", *machine)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	hw.Docker = ""
+
+	outPath := filepath.Join(root, *out)
+	var rec report.PGOProfile
+	var commands []string
+	line := strings.TrimSpace("go run ./bench/cmd/authzpgo " + cmd + " " + strings.Join(flagLine(fs), " "))
+	switch cmd {
+	case "run":
+		r, err := recordFunc(ctx, d, filepath.Join(root, *profile), commit, *recordRate, *recordFor)
+		if err != nil {
+			fmt.Fprintln(stderr, "authzpgo: record:", err)
+			return 1
+		}
+		rec = r.Profile
+		rec.Path = filepath.ToSlash(*profile)
+		commands = []string{line}
+	case "measure":
+		var prev report.PGO
+		b, err := os.ReadFile(outPath)
+		if err == nil {
+			err = json.Unmarshal(b, &prev)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "authzpgo: measure needs the recording %s describes: %v\n", *out, err)
+			return 1
+		}
+		if prev.Profile.Path != filepath.ToSlash(*profile) {
+			fmt.Fprintf(stderr, "authzpgo: %s describes %s, not %s\n", *out, prev.Profile.Path, *profile)
+			return 1
+		}
+		rec = prev.Profile
+		// Keep how the profile was recorded; replace how it was measured.
+		for _, c := range prev.Commands {
+			if strings.Contains(c, "authzpgo run ") {
+				commands = append(commands, c)
+			}
+		}
+		commands = append(commands, line)
+	}
+	res, err := measureFunc(ctx, d, rec, *rounds)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo: measure:", err)
+		return 1
+	}
+	res.Date = time.Now().UTC().Format(time.DateOnly)
+	res.Commit = commit
+	res.Hardware = hw
+	res.About = fmt.Sprintf("The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, "+
+		"through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, %d workers.", d.Workers)
+	res.Commands = commands
+	if err := res.Check(); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	b, err := json.MarshalIndent(res, "", " ")
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	if err := os.WriteFile(outPath, append(b, '\n'), 0o644); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	off, on := res.Builds[0].Summary(), res.Builds[1].Summary()
+	fmt.Fprintf(stdout, "%s: p99 %.3f -> %.3f ms, CPU per call %.1f -> %.1f µs, sustained %d -> %d/s\n", *out,
+		float64(off.P99)/1e6, float64(on.P99)/1e6, float64(off.CPUPerCall)/1e3, float64(on.CPUPerCall)/1e3, off.Sustained, on.Sustained)
+	return 0
+}
+
+// flagLine is the flags set on the command line, sorted, leaving out
+// -work and -tree, which name directories on this machine.
+func flagLine(fs *flag.FlagSet) []string {
+	var set []string
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "work" || f.Name == "tree" {
+			return
+		}
+		set = append(set, "-"+f.Name+"="+f.Value.String())
+	})
+	slices.Sort(set)
+	return set
+}

@@ -40,6 +40,11 @@ type Run struct {
 	Images    string     `json:"images,omitempty"`
 	Scenarios []Scenario `json:"scenarios"`
 	Targets   []Target   `json:"targets,omitempty"`
+	// PGO, if set, is the profile-guided build's measurement
+	// (bench/pgo.json, written by authzpgo measure). It is measured on
+	// its own schedule, when the profile is recorded again, not by every
+	// run, so it keeps its own date, commit and hardware.
+	PGO string `json:"pgo,omitempty"`
 }
 
 // Hardware is the machine the run was made on.
@@ -134,6 +139,7 @@ type Data struct {
 	Dir       string // the manifest's directory
 	Scenarios []*ScenarioData
 	Images    map[string]collect.ImageSize
+	PGO       *PGO // nil without one
 }
 
 // ScenarioData is a scenario with its products' results.
@@ -180,6 +186,16 @@ func Read(path string) (*Data, error) {
 		for _, s := range sizes {
 			d.Images[imageKey(s.Reference)] = s
 		}
+	}
+	if run.PGO != "" {
+		var p PGO
+		if err := readJSON(d.path(run.PGO), &p); err != nil {
+			return nil, err
+		}
+		if err := p.Check(); err != nil {
+			return nil, fmt.Errorf("%s: %w", run.PGO, err)
+		}
+		d.PGO = &p
 	}
 	for _, sc := range run.Scenarios {
 		sd := &ScenarioData{Scenario: sc}

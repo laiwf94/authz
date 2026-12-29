@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,6 +48,12 @@ type Plan struct {
 	Scenarios []PlanScenario   `json:"scenarios"`
 	Targets   []report.Target  `json:"targets,omitempty"`
 	Defaults  PlanMeasurements `json:"defaults"`
+	// PGO, if set, is the profile-guided build's measurement, relative
+	// to the repository root (bench/pgo.json). It is recorded by
+	// authzpgo, not by this run, and kept outside the results directory,
+	// which a run starts by emptying; run.json names it so the report
+	// carries it.
+	PGO string `json:"pgo,omitempty"`
 }
 
 // PlanDataset is the seeded dataset every product is loaded with.
@@ -175,6 +182,9 @@ func (p *Plan) Check() error {
 	}
 	if _, err := memoryLabel(p.Limits.Memory); err != nil {
 		return err
+	}
+	if p.PGO != "" && (filepath.IsAbs(p.PGO) || !filepath.IsLocal(p.PGO)) {
+		return fmt.Errorf("pgo %q: a path inside the repository, relative to its root", p.PGO)
 	}
 	if len(p.Scenarios) == 0 {
 		return errors.New("no scenarios")

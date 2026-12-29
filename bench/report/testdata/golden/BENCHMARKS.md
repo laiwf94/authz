@@ -84,6 +84,37 @@ Each product was offered 200 requests per second of `mcp_call=1` for 30s after a
 
 </details>
 
+## Profile-guided build
+
+authz is built with profile-guided optimisation: `go build ./cmd/authz` picks up `cmd/authz/default.pgo`, a CPU profile of `authz mcp` recorded at 500 calls per second for 1m0s (2,345 samples, at commit `4567def`), and the compiler inlines and lays out the hot paths it shows. Here the same tree, at commit `4567def`, is built with and without it and measured on local, 4 vCPUs (AMD EPYC 7763), built with go1.27.4, on 2026-12-02. The scenario is the published MCP one. The gateway is pinned to 2 vCPUs, the MCP fake and the load generator to the others.
+
+Latency and CPU per call come from 200 calls per second for 30s after a 5s warmup; sustained throughput is the highest rate a search found with nothing left unsent, errors within authzbench's limit and p99 within 10 ms, divided by the gateway's vCPUs. Each figure is the median of 3 rounds, the two builds alternating in each. The fake alone, beside the load generator, sustained 6000/s in the same search: no build can be measured above that.
+
+| Build | binary | p50 | p99 | CPU per call | sustained per vCPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| without the profile (`-pgo=off`) | 12.0 MB | 2.00 ms | 5.00 ms | 400 µs | 1000/s |
+| with the profile (`-pgo=cmd/authz/default.pgo`) | 12.5 MB | 1.80 ms | 4.50 ms | 360 µs | 1150/s |
+| change | +4.0% | -10.0% | -10.0% | -10.0% | +15.0% |
+
+<details><summary>Every round</summary>
+
+| Round | Build | p50 ms | p99 ms | CPU per call µs | sustained /s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | without the profile | 2.00 | 5.00 | 400 | 2000 |
+| 1 | with the profile | 1.80 | 4.50 | 360 | 2300 |
+| 2 | without the profile | 2.10 | 5.50 | 410 | 2100 |
+| 2 | with the profile | 2.20 | 5.60 | 420 | 2000 |
+| 3 | without the profile | 1.90 | 4.80 | 390 | 1900 |
+| 3 | with the profile | 1.70 | 4.40 | 350 | 2400 |
+
+</details>
+
+The profile was recorded and the builds measured with:
+
+```
+go run ./bench/cmd/authzpgo run -rounds=3
+```
+
 ## Footprint
 
 Cold start is the median time from exec to the first 200; image size is what a pull downloads for linux/amd64.

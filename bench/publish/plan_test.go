@@ -15,6 +15,8 @@ func TestCheck(t *testing.T) {
 		want string
 	}{
 		{func(p *Plan) { p.Title = "" }, "no title"},
+		{func(p *Plan) { p.PGO = "/abs/pgo.json" }, "pgo"},
+		{func(p *Plan) { p.PGO = "../pgo.json" }, "pgo"},
 		{func(p *Plan) { p.Dataset.Size = "" }, "no dataset size"},
 		{func(p *Plan) { p.Limits.CPUs = 0 }, "limits"},
 		{func(p *Plan) { p.Limits.Memory = "4 GB" }, "memory limit"},

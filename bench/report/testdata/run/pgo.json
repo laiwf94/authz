@@ -1,0 +1,86 @@
+{
+ "date": "2026-12-02",
+ "commit": "4567def",
+ "hardware": {
+  "machine": "local",
+  "cpu": "AMD EPYC 7763",
+  "vcpus": 4,
+  "memory": "",
+  "os": "",
+  "kernel": "",
+  "docker": "",
+  "cgroup": "",
+  "go": "go1.27.4"
+ },
+ "about": "The scenario is the published MCP one.",
+ "gateway_cpus": 2,
+ "rate_per_s": 200,
+ "warmup": "5s",
+ "duration": "30s",
+ "slo_p99_ms": 10,
+ "load_ceiling_per_s": 6000,
+ "profile": {
+  "path": "cmd/authz/default.pgo",
+  "sha256": "abababababababababababababababababababababababababababababababab",
+  "bytes": 123456,
+  "commit": "4567def",
+  "rate_per_s": 500,
+  "duration": "1m0s",
+  "samples": 2345
+ },
+ "commands": [
+  "go run ./bench/cmd/authzpgo run -rounds=3"
+ ],
+ "builds": [
+  {
+   "name": "without the profile",
+   "flag": "-pgo=off",
+   "binary_bytes": 12000000,
+   "rounds": [
+    {
+     "p50_ns": 2000000,
+     "p99_ns": 5000000,
+     "cpu_per_call_ns": 400000,
+     "sustained_per_s": 2000
+    },
+    {
+     "p50_ns": 2100000,
+     "p99_ns": 5500000,
+     "cpu_per_call_ns": 410000,
+     "sustained_per_s": 2100
+    },
+    {
+     "p50_ns": 1900000,
+     "p99_ns": 4800000,
+     "cpu_per_call_ns": 390000,
+     "sustained_per_s": 1900
+    }
+   ]
+  },
+  {
+   "name": "with the profile",
+   "flag": "-pgo=cmd/authz/default.pgo",
+   "binary_bytes": 12480000,
+   "rounds": [
+    {
+     "p50_ns": 1800000,
+     "p99_ns": 4500000,
+     "cpu_per_call_ns": 360000,
+     "sustained_per_s": 2300
+    },
+    {
+     "p50_ns": 2200000,
+     "p99_ns": 5600000,
+     "cpu_per_call_ns": 420000,
+     "sustained_per_s": 2000
+    },
+    {
+     "p50_ns": 1700000,
+     "p99_ns": 4400000,
+     "cpu_per_call_ns": 350000,
+     "sustained_per_s": 2400
+    }
+   ]
+  }
+ ]
+}

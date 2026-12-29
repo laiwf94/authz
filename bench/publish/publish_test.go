@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -725,5 +726,44 @@ func TestSum(t *testing.T) {
 	}
 	if _, err := sum("1s", "x"); err == nil {
 		t.Error("bad duration: no error")
+	}
+}
+
+// A plan naming the profile-guided build's measurement carries it into
+// run.json, relative to run.json, and the report includes it; the run
+// does not touch the file, which lives outside the results it empties.
+func TestRunCarriesPGO(t *testing.T) {
+	x := &fake{t: t, failRate: 4000}
+	plan := testPlan(ready(t))
+	p := newPublisher(t, plan, x)
+	src, err := os.ReadFile("../report/testdata/run/pgo.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgo := filepath.Join(filepath.Dir(p.Results), "pgo.json")
+	if err := os.WriteFile(pgo, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan.PGO = pgo
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var run report.Run
+	b, err := os.ReadFile(filepath.Join(p.Results, "run.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &run)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.PGO != "../pgo.json" {
+		t.Fatalf("run.json pgo %q, want ../pgo.json", run.PGO)
+	}
+	if after, err := os.ReadFile(pgo); err != nil || !bytes.Equal(after, src) {
+		t.Fatalf("the measurement changed: %v", err)
+	}
+	md, err := os.ReadFile(p.Report)
+	if err != nil || !strings.Contains(string(md), "## Profile-guided build") {
+		t.Fatalf("report without the section: %v", err)
 	}
 }
