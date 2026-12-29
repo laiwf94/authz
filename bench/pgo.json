@@ -1,0 +1,110 @@
+{
+ "date": "2026-12-29",
+ "commit": "51b0bd644e17",
+ "hardware": {
+  "machine": "local",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "vcpus": 4,
+  "memory": "16 GB",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v5796",
+  "docker": "",
+  "cgroup": "v1",
+  "go": "go1.27.5"
+ },
+ "about": "The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers.",
+ "gateway_cpus": 2,
+ "rate_per_s": 200,
+ "warmup": "5s",
+ "duration": "30s",
+ "slo_p99_ms": 10,
+ "load_ceiling_per_s": 6750,
+ "profile": {
+  "path": "cmd/authz/default.pgo",
+  "sha256": "0ecafe2aa4a918b40a48ab7da4c755b4176716018fcfacd5ee6cd091f99cf5c9",
+  "bytes": 72162,
+  "commit": "51b0bd644e17",
+  "rate_per_s": 500,
+  "duration": "1m0s",
+  "samples": 1916
+ },
+ "commands": [
+  "go run ./bench/cmd/authzpgo run"
+ ],
+ "builds": [
+  {
+   "name": "without the profile",
+   "flag": "-pgo=off",
+   "binary_bytes": 27407723,
+   "rounds": [
+    {
+     "p50_ns": 1868799,
+     "p99_ns": 3031039,
+     "cpu_per_call_ns": 758333,
+     "sustained_per_s": 4125
+    },
+    {
+     "p50_ns": 1967103,
+     "p99_ns": 4923391,
+     "cpu_per_call_ns": 798333,
+     "sustained_per_s": 4250
+    },
+    {
+     "p50_ns": 1980415,
+     "p99_ns": 3082239,
+     "cpu_per_call_ns": 798333,
+     "sustained_per_s": 4250
+    },
+    {
+     "p50_ns": 2285567,
+     "p99_ns": 29458431,
+     "cpu_per_call_ns": 955000,
+     "sustained_per_s": 242
+    },
+    {
+     "p50_ns": 2281471,
+     "p99_ns": 3676159,
+     "cpu_per_call_ns": 995000,
+     "sustained_per_s": 906
+    }
+   ]
+  },
+  {
+   "name": "with the profile",
+   "flag": "-pgo=cmd/authz/default.pgo",
+   "binary_bytes": 27691629,
+   "rounds": [
+    {
+     "p50_ns": 1890303,
+     "p99_ns": 3014655,
+     "cpu_per_call_ns": 773333,
+     "sustained_per_s": 4000
+    },
+    {
+     "p50_ns": 1884159,
+     "p99_ns": 2910207,
+     "cpu_per_call_ns": 770000,
+     "sustained_per_s": 3375
+    },
+    {
+     "p50_ns": 1946623,
+     "p99_ns": 3190783,
+     "cpu_per_call_ns": 775000,
+     "sustained_per_s": 4250
+    },
+    {
+     "p50_ns": 2091007,
+     "p99_ns": 3475455,
+     "cpu_per_call_ns": 873333,
+     "sustained_per_s": 1812
+    },
+    {
+     "p50_ns": 2269183,
+     "p99_ns": 3717119,
+     "cpu_per_call_ns": 960000,
+     "sustained_per_s": 3375
+    }
+   ]
+  }
+ ]
+}

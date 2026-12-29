@@ -169,6 +169,41 @@ Throughput per vCPU is the highest rate a product sustained in its sweep with no
 
 </details>
 
+## Profile-guided build
+
+authz is built with profile-guided optimisation: `go build ./cmd/authz` picks up `cmd/authz/default.pgo`, a CPU profile of `authz mcp` recorded at 500 calls per second for 1m0s (1,916 samples, at commit `51b0bd644e17`), and the compiler inlines and lays out the hot paths it shows. Here the same tree, at commit `51b0bd644e17`, is built with and without it and measured on local, 4 vCPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), built with go1.27.5, on 2026-12-29. The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers. The gateway is pinned to 2 vCPUs, the MCP fake and the load generator to the others.
+
+Latency and CPU per call come from 200 calls per second for 30s after a 5s warmup; sustained throughput is the highest rate a search found with nothing left unsent, errors within authzbench's limit and p99 within 10 ms, divided by the gateway's vCPUs. Each figure is the median of 5 rounds, the two builds alternating in each. The fake alone, beside the load generator, sustained 6750/s in the same search: no build can be measured above that.
+
+| Build | binary | p50 | p99 | CPU per call | sustained per vCPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| without the profile (`-pgo=off`) | 27.4 MB | 1.98 ms | 3.68 ms | 798 µs | 2062/s |
+| with the profile (`-pgo=cmd/authz/default.pgo`) | 27.7 MB | 1.95 ms | 3.19 ms | 775 µs | 1687/s |
+| change | +1.0% | -1.7% | -13.2% | -2.9% | -18.2% |
+
+<details><summary>Every round</summary>
+
+| Round | Build | p50 ms | p99 ms | CPU per call µs | sustained /s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | without the profile | 1.87 | 3.03 | 758 | 4125 |
+| 1 | with the profile | 1.89 | 3.01 | 773 | 4000 |
+| 2 | without the profile | 1.97 | 4.92 | 798 | 4250 |
+| 2 | with the profile | 1.88 | 2.91 | 770 | 3375 |
+| 3 | without the profile | 1.98 | 3.08 | 798 | 4250 |
+| 3 | with the profile | 1.95 | 3.19 | 775 | 4250 |
+| 4 | without the profile | 2.29 | 29.5 | 955 | 242 |
+| 4 | with the profile | 2.09 | 3.48 | 873 | 1812 |
+| 5 | without the profile | 2.28 | 3.68 | 995 | 906 |
+| 5 | with the profile | 2.27 | 3.72 | 960 | 3375 |
+
+</details>
+
+The profile was recorded and the builds measured with:
+
+```
+go run ./bench/cmd/authzpgo run
+```
+
 ## Footprint
 
 Cold start is the median time from exec to the first 200; image size is what a pull downloads for linux/amd64.

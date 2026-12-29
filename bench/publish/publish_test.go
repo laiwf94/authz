@@ -640,6 +640,12 @@ func TestCommittedPlanRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan.Dataset.Size = "100k"
+	// The plan's paths are relative to the repository root, where a real
+	// run works; this test works two levels down.
+	if plan.PGO == "" {
+		t.Fatal("the committed plan names no profile-guided build measurement")
+	}
+	plan.PGO = filepath.Join("..", "..", plan.PGO)
 	start := "http://localhost:18280/oauth/v2/authorize?client_id=3141592"
 	x := &fake{t: t, out: map[string]string{"cat": start + "\n"}}
 	p := newPublisher(t, plan, x)
@@ -671,7 +677,7 @@ func TestCommittedPlanRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"Forward-auth decisions", "OIDC sign-ins", "authz gateway", "oauth2-proxy", "Keycloak",
-		"Zitadel", "forward-auth p99 under 1 ms"} {
+		"Zitadel", "forward-auth p99 under 1 ms", "## Profile-guided build"} {
 		if !strings.Contains(string(md), want) {
 			t.Errorf("BENCHMARKS.md lacks %q", want)
 		}

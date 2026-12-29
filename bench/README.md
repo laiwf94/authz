@@ -20,6 +20,7 @@ report.
 | `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89); measures write throughput through an authz binary (#92) |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
+| `cmd/authzpgo`, `pgo` | Records `cmd/authz/default.pgo`, the profile every authz build is optimised with, from the gateway under the MCP scenario, and measures the build with and without it into `pgo.json` (#105) |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
 | `image-baseline.json` | Image size baseline for the CI image gate (week 1) |
 
@@ -680,3 +681,61 @@ the competitors' favour. A cold start is `docker compose up` of an
 existing, stopped container to its first 200, so it includes docker's own
 start and, for authz, replaying its write-ahead log with the dataset in
 it; it is the same for every product.
+
+## The profile-guided build
+
+```
+go run ./bench/cmd/authzpgo run       # record cmd/authz/default.pgo, then measure both builds into bench/pgo.json
+go run ./bench/cmd/authzpgo measure   # measure again with the committed profile
+make bench-report                     # BENCHMARKS.md's "Profile-guided build" section from bench/pgo.json
+```
+
+`go build ./cmd/authz` uses `cmd/authz/default.pgo` for profile-guided
+optimisation by default (`-pgo=auto`), and so do the Dockerfile and the
+release builds, which build that package. `authzpgo` makes and checks that
+profile. It needs Linux, `taskset` and four CPUs; `-gateway-cpus=
+-load-cpus=` runs unpinned where there are fewer.
+
+**Recording** (`run`) builds the tree with `-pgo=off` and starts
+`authz mcpfake` and `authz mcp` in front of it with the published MCP
+scenario's configuration (`products/mcp/authz-mcp.json`, its upstream
+pointed at the local fake, `products/mcp/authz-mcp-policy.json`, and a
+signed audit log) and `AUTHZ_CPU_PROFILE` set, which makes the binary
+profile itself from start to a clean stop. authzbench offers it the
+scenario's calls, `fake.echo` and `fake.translate` in the 2026-07-28
+revision with the benchmark's agent key, at `-record-rate` (500 a second,
+what the gateway sustained per two vCPUs in the published sweep) for
+`-record-duration` (a minute) after the warmup; then SIGTERM, and the
+profile becomes `-profile`. A recording that falls behind is refused, and
+so is a profile without samples.
+
+**Measuring** builds the tree twice, with `-pgo=off` and with the profile,
+and runs `-rounds` rounds (5), the two builds alternating which goes first
+so drift on the machine falls on both. In a round a build gets a fresh
+stack and:
+
+- a fixed-rate run at `-rate` (200 a second, the published scenario's)
+  for `-duration` after a separate warmup run, giving p50 and p99
+  (corrected for coordinated omission, as everywhere here) and the
+  gateway's user and system CPU time per call, read from
+  `/proc/<pid>/stat` around the run;
+- a throughput search: from `-search-start` the rate doubles until a run
+  fails or misses `-slo` (10 ms p99), then the gap is halved until it is
+  within `-resolution` (5%) of the highest rate that kept it. Each run is
+  `-search-warmup` then `-search-duration`.
+
+The gateway runs on `-gateway-cpus` (0 and 1) and the fake and authzbench
+on `-load-cpus` (2 and 3), so the client never takes CPU from what it
+measures. The fake is always the `-pgo=off` build's, so both gateways call
+the same upstream. Before the rounds the same search runs straight at the
+fake: the rate the load side sustains on its own is the ceiling of what a
+gateway can be measured at, and the report says when a build comes within
+10% of it.
+
+`pgo.json` keeps every round, the profile's digest, size, sample count
+and how it was recorded, both binaries' sizes, the machine and the
+commit; `measure` refuses a profile whose digest is not the one
+recorded. It lives beside `thresholds.json` rather than in `results/`,
+which a published run empties first: `publish.json` names it, so every
+run's `run.json` carries it and BENCHMARKS.md reports the medians, the
+change and every round.

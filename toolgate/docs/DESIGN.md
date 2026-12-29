@@ -876,6 +876,34 @@ audit record, so the budgets are skipped under `-race` and `-tags
 secretscan`. CI's test job runs them, with the other allocation tests of
 `internal/agents`, in a step of their own without either.
 
+Builds of `./cmd/authz` are profile-guided: `cmd/authz/default.pgo` is a CPU
+profile of `authz mcp` serving the published MCP scenario at 500 calls a
+second for a minute, and `go build` uses it by default, so the Dockerfile
+and the release builds do too. `go run ./bench/cmd/authzpgo run` records it
+again (the binary profiles itself when `AUTHZ_CPU_PROFILE` names a file) and
+measures the build with and without it, five rounds alternating, the gateway
+pinned to two CPUs and the fake and the load generator to the other two;
+BENCHMARKS.md's "Profile-guided build" section has the result, and
+bench/README.md the method. The first measurement (29 December 2026, commit
+51b0bd6) found no gain beyond the noise of the machine. In rounds 1 and
+3 the two builds' p99 at 200 calls a second were within 0.11 ms of each
+other; in round 2 the build without the profile had 4.92 ms against 2.91.
+CPU per call differed by 2 to 4%, lower with the profile in two rounds of
+three, and sustained rates were 4,125 and 4,000, 4,250 and 3,375, then
+4,250 each. In rounds 4 and 5 the machine got noisy and both builds'
+sustained rates dropped (242 and 906 a second without the profile, 1,812
+and 3,375 with it), so the medians (p99 3.68 to 3.19 ms, CPU per call 798
+to 775 µs, sustained 4,125 to 3,375 a second) say more about that noise
+than about the profile. The profile shows why little is left to gain: 30% of the
+gateway's CPU is in system calls and futex waits (socket I/O and the audit
+log's writes and fsyncs), which the compiler cannot touch, and the Go code
+it can optimise is spread thin, no single function above 1.3% (JSON
+decoding, header parsing, allocation and map access lead). The profile
+costs 1% in binary size. It stays because it costs nothing at run time and
+keeps the hot paths' inlining tied to how the gateway is really used. The
+places to look for real gains are fewer system calls per call (batching
+audit fsyncs across concurrent calls) and fewer allocations.
+
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
 `initialize`, keeps the session, and re-initializes once when the server says

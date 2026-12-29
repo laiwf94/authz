@@ -949,6 +949,13 @@ reverse index and faster engine (week 11) are the plan's answers;
 [bench/README.md](bench/README.md) has the harness and the CI regression
 gate that holds the gains.
 
+authz is built with profile-guided optimisation from `cmd/authz/default.pgo`,
+a CPU profile of `authz mcp` under the MCP scenario. BENCHMARKS.md's
+"Profile-guided build" section compares the builds with and without it, and
+`go run ./bench/cmd/authzpgo run` records the profile and measures the
+builds again. On the first measurement the gain was within the noise of
+the machine: the gateway spends most of its CPU in system calls.
+
 ## Code map
 
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model, the

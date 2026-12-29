@@ -275,5 +275,6 @@
    "metric": "image",
    "max": 25
   }
- ]
+ ],
+ "pgo": "../pgo.json"
 }
