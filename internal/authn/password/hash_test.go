@@ -128,7 +128,7 @@ func TestNewDefaultParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(enc, "$argon2id$v=19$m=65536,t=5,p=1$") {
+	if !strings.HasPrefix(enc, "$argon2id$v=19$m=65536,t=7,p=1$") {
 		t.Errorf("encoded %q", enc)
 	}
 	h, err := password.Parse(enc, password.DefaultLimits)

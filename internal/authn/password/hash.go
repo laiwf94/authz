@@ -5,7 +5,7 @@
 // PHC string format, $argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<key>,
 // with a 16-byte random salt and a 32-byte key. Each tenant chooses its own
 // parameters (Params); a tenant that has not chosen any uses the Store's
-// defaults, DefaultParams (64 MiB, 5 passes, 1 lane), which Tune chose
+// defaults, DefaultParams (64 MiB, 7 passes, 1 lane), which Tune chose
 // for a 250 ms hash on the reference machine. Parameters below OWASP's
 // equivalent argon2id configurations are refused.
 //
@@ -88,14 +88,15 @@ type Params struct {
 	Threads uint8 `json:"threads"`
 }
 
-// DefaultParams are 64 MiB, 5 passes and 1 lane: RFC 9106's second
+// DefaultParams are 64 MiB, 7 passes and 1 lane: RFC 9106's second
 // recommended memory, with the passes Tune finds for DefaultTarget (250
-// ms) on the reference machine, the 4-vCPU runner class the benchmarks
-// are recorded on (docs/DIRECTORY.md, "Cost of a sign-in"). Against RFC
-// 9106's own option (3 passes over 4 lanes) a guess costs an attacker 5/3
-// as much work, and a busy server signs in four times as many users a
-// second, since one lane keeps a sign-in on one core.
-var DefaultParams = Params{Time: 5, MemoryKiB: 64 * 1024, Threads: 1}
+// ms) on the reference machine, the 4-vCPU runner class CI and the
+// benchmarks run on (265 ms there; docs/DIRECTORY.md, "Cost of a
+// sign-in"). Against RFC 9106's own option (3 passes over 4 lanes) a
+// guess costs an attacker 7/3 as much work, and a busy server signs in
+// four times as many users a second for the same time per hash, since
+// one lane keeps a sign-in on one core.
+var DefaultParams = Params{Time: 7, MemoryKiB: 64 * 1024, Threads: 1}
 
 // Bounds on the parameters a tenant may choose.
 const (
