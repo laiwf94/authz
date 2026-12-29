@@ -405,16 +405,36 @@ func init() {
 			"Failing until the lockout answers, for an account and for a name nobody has, to tell them apart by when and how they lock",
 			func(t *testing.T) {
 				w := newPasswordWorld(t, map[string]any{"user_failures": 3, "address_failures": 1000, "lock": "1m"}, false)
+				// Retry-After counts down in real time: a lock that is
+				// a second older answers one less. So each 429 is written
+				// as "lock" when its Retry-After is the minute less the
+				// whole seconds that can have passed since the lock (from
+				// the start of the try that locked to the end of this
+				// one), and as its value otherwise.
 				var seqs []string
 				for _, name := range []string{"alice", "mallory"} {
-					var seq []string
+					var (
+						seq    []string
+						locked time.Time
+					)
 					for range 4 {
+						start := time.Now()
 						a := w.try(name, sprayPassword, nil)
-						seq = append(seq, strconv.Itoa(a.status)+" "+a.header.Get("Retry-After"))
+						ra := a.header.Get("Retry-After")
+						if a.status == http.StatusTooManyRequests {
+							if locked.IsZero() {
+								locked = start
+							}
+							n, err := strconv.Atoi(ra)
+							if since := time.Since(locked); err == nil && n <= 60 && n >= 60-int(since/time.Second)-1 {
+								ra = "lock"
+							}
+						}
+						seq = append(seq, strconv.Itoa(a.status)+" "+ra)
 					}
 					seqs = append(seqs, strings.Join(seq, ", "))
 				}
-				if seqs[0] != seqs[1] || !strings.HasSuffix(seqs[0], "429 60") {
+				if seqs[0] != seqs[1] || !strings.HasSuffix(seqs[0], "429 lock") {
 					t.Fatalf("an account locks as %q, a name nobody has as %q", seqs[0], seqs[1])
 				}
 			}),
