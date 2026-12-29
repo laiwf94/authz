@@ -930,6 +930,11 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		log.Info("shutting down")
 		return err
 	case <-stopped:
+		if ctx.Err() != nil {
+			// The stream runs on ctx, so it stops when ctx ends: that is
+			// the shutdown, not a stream that failed (#307).
+			break
+		}
 		// The follower can no longer follow (the leader refused its
 		// key, or its copy is ahead of the leader's): it stops rather
 		// than serve a copy that no longer moves.
