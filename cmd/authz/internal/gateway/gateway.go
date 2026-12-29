@@ -6,6 +6,7 @@
 //	authz gateway check [-online] [file]   validate a configuration without starting the gateway
 //	authz gateway genkey                   print a new cookie key
 //	authz gateway gensigningkey            print a new P-256 signing key in PEM
+//	authz gateway tune-passwords           time argon2id here and print the parameters for a 250 ms hash
 //
 // Identity providers and apps are described in a JSON file (see
 // docs/DESIGN.md and examples/wicket.json). Everything else comes from the
@@ -134,10 +135,13 @@ const usageText = `usage: %[1]s
        %[1]s -config file
        %[1]s check [-online] [-timeout 10s] [config.json]
        %[1]s genkey | gensigningkey
+       %[1]s tune-passwords [-target 250ms] [-memory 64] [-threads 1]
 
 Runs the single sign-on gateway (formerly wicket) with no arguments. "check"
 validates a configuration without starting it, "genkey" prints a new cookie
-key and "gensigningkey" a new P-256 signing key in PEM. Apps and identity
+key and "gensigningkey" a new P-256 signing key in PEM. "tune-passwords"
+times argon2id on this machine and prints the passwords.argon2id member
+whose hash takes closest to the target. Apps and identity
 providers are described in the JSON file named by WICKET_CONFIG; everything
 else comes from the environment:
 
@@ -288,6 +292,8 @@ func cli(ctx context.Context, prog string, args []string, getenv func(string) st
 		return 0
 	case "check":
 		return checkCmd(ctx, prog, args[1:], getenv, stdout, stderr)
+	case "tune-passwords":
+		return tuneCmd(ctx, prog, args[1:], stdout, stderr)
 	}
 	if err := subcommand(args[0], stdout); err != nil {
 		fmt.Fprintf(stderr, "%s: %v; run \"%s -h\" for help\n", prog, err, prog)
@@ -319,7 +325,7 @@ func subcommand(name string, out io.Writer) error {
 		}
 		return pem.Encode(out, &pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	}
-	return fmt.Errorf("unknown command %q (commands: check, genkey, gensigningkey)", name)
+	return fmt.Errorf("unknown command %q (commands: check, genkey, gensigningkey, tune-passwords)", name)
 }
 
 type settings struct {
@@ -685,7 +691,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	if err := stored.openOrgs(cookies, clk); err != nil {
 		return err
 	}
-	if err := stored.openDirectory(follower != nil, clk); err != nil {
+	if err := stored.openDirectory(follower != nil, clk, cfg.Passwords); err != nil {
 		return err
 	}
 	sessions := stored.sessions

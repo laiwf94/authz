@@ -16,6 +16,7 @@ import (
 
 	"github.com/laiwf94/authz/internal/authn/breach"
 	"github.com/laiwf94/authz/internal/authn/lockout"
+	"github.com/laiwf94/authz/internal/authn/password"
 )
 
 func withPasswords(section string) string {
@@ -249,5 +250,32 @@ func TestPasswordsLockout(t *testing.T) {
 	} {
 		r := Check([]byte(withPasswords(`{"lockout": `+tc.section+`}`)), getenvSecret)
 		expect(t, r.Problems, want{"$.passwords.lockout." + tc.path, SeverityError, tc.msg})
+	}
+}
+
+func TestPasswordsArgon2id(t *testing.T) {
+	r := Check([]byte(goodDoc), getenvSecret)
+	if o := r.Config.Passwords.StoreOptions(); o != (password.Options{}) {
+		t.Fatalf("store options without a section: %+v", o)
+	}
+	r = Check([]byte(withPasswords(`{"argon2id": {"time": 4, "memory_kib": 131072, "threads": 2}, "max_concurrent_hashes": 8}`)), getenvSecret)
+	expect(t, r.Problems)
+	wantOpts := password.Options{Defaults: password.Params{Time: 4, MemoryKiB: 128 * 1024, Threads: 2}, MaxConcurrent: 8}
+	if o := r.Config.Passwords.StoreOptions(); o != wantOpts {
+		t.Fatalf("store options %+v, want %+v", o, wantOpts)
+	}
+	for _, tc := range []struct{ section, path, msg string }{
+		{`{"argon2id": {"time": 0, "memory_kib": 65536, "threads": 1}}`, "argon2id.time", "between 1 and 16"},
+		{`{"argon2id": {"time": 17, "memory_kib": 65536, "threads": 1}}`, "argon2id.time", "between 1 and 16"},
+		{`{"argon2id": {"time": 3, "memory_kib": 4096, "threads": 1}}`, "argon2id.memory_kib", "between 7168 and 1048576"},
+		{`{"argon2id": {"time": 3, "memory_kib": 2097152, "threads": 1}}`, "argon2id.memory_kib", "between 7168 and 1048576"},
+		{`{"argon2id": {"time": 3, "memory_kib": 65536}}`, "argon2id.threads", "set time, memory_kib and threads together"},
+		{`{"argon2id": {"time": 3, "memory_kib": 65536, "threads": 17}}`, "argon2id.threads", "between 1 and 16"},
+		{`{"argon2id": {"time": 1, "memory_kib": 19456, "threads": 1}}`, "argon2id.time", "at least 35840"},
+		{`{"max_concurrent_hashes": -1}`, "max_concurrent_hashes", "between 0 and 1024"},
+		{`{"max_concurrent_hashes": 1025}`, "max_concurrent_hashes", "between 0 and 1024"},
+	} {
+		r := Check([]byte(withPasswords(tc.section)), getenvSecret)
+		expect(t, r.Problems, want{"$.passwords." + tc.path, SeverityError, tc.msg})
 	}
 }

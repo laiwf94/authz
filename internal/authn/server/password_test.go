@@ -47,7 +47,7 @@ const (
 // pwHarness runs the gateway with a password provider over the directory
 // of the default tenant.
 type pwHarness struct {
-	t      *testing.T
+	t      testing.TB
 	srv    *Server
 	pub    *httptest.Server
 	public string
@@ -60,7 +60,7 @@ type pwHarness struct {
 	cfg    map[string]any
 }
 
-func newPWHarness(t *testing.T, lockoutCfg map[string]any) *pwHarness {
+func newPWHarness(t testing.TB, lockoutCfg map[string]any) *pwHarness {
 	t.Helper()
 	h := &pwHarness{t: t, clk: pclock.NewFake(time.Now().Truncate(time.Second)), logs: &syncBuffer{}, dir: t.TempDir()}
 	h.pub = httptest.NewUnstartedServer(nil)
@@ -226,7 +226,7 @@ func (b *pwBrowser) form(rd string) (string, string) {
 	return pwFormFields(b.h.t, body)
 }
 
-func pwFormFields(t *testing.T, body string) (string, string) {
+func pwFormFields(t testing.TB, body string) (string, string) {
 	t.Helper()
 	action, fields := formFields(strings.Replace(body, `<form class="login" method="post"`, `<form method="post"`, 1))
 	if action == "" || fields.Get("state") == "" {

@@ -330,7 +330,8 @@ func (ss *sessionStorage) openOrgs(keys *seal.Keyring, now func() time.Time) err
 // sign-in counters in the registry's MVCC, for password providers. It
 // needs that MVCC (a data directory or tenancy) and a leader: a follower
 // cannot count failures in its copy, so it serves no password sign-ins.
-func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time) error {
+// pw sets the passwords' argon2id defaults and hashing concurrency.
+func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time, pw config.Passwords) error {
 	if ss.tenants == nil || follower {
 		return nil
 	}
@@ -339,7 +340,9 @@ func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time) err
 	if err != nil {
 		return err
 	}
-	pws, err := password.NewStore(ss.tenants, password.Options{Clock: clk})
+	o := pw.StoreOptions()
+	o.Clock = clk
+	pws, err := password.NewStore(ss.tenants, o)
 	if err != nil {
 		return fmt.Errorf("passwords: %w", err)
 	}
@@ -368,6 +371,13 @@ func tenancyChanges(started, cur *config.Config) []string {
 	}
 	if started.Tenancy.Enabled() && started.PublicURL != cur.PublicURL {
 		out = append(out, "public_url")
+	}
+	// The password store is built once, with these.
+	if started.Passwords.Argon2id != cur.Passwords.Argon2id {
+		out = append(out, "passwords.argon2id")
+	}
+	if started.Passwords.MaxConcurrentHashes != cur.Passwords.MaxConcurrentHashes {
+		out = append(out, "passwords.max_concurrent_hashes")
 	}
 	return out
 }

@@ -41,3 +41,9 @@ var (
 
 // MaxPaceKinds is how many kinds a tenant times.
 const MaxPaceKinds = maxPaceKinds
+
+// WithMeasure is o timing hashes with measure instead of computing them.
+func WithMeasure(o TuneOptions, measure func(Params) time.Duration) TuneOptions {
+	o.measure = measure
+	return o
+}

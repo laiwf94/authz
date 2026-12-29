@@ -3,11 +3,14 @@ package gateway
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/authn/lockout"
+	"github.com/laiwf94/authz/internal/authn/password"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
@@ -22,7 +25,7 @@ func TestOpenDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ss.openDirectory(false, time.Now); err != nil || ss.directory != nil {
+	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil || ss.directory != nil {
 		t.Fatalf("session log: %+v %v", ss.directory, err)
 	}
 	ss.close()
@@ -32,10 +35,10 @@ func TestOpenDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ss.openDirectory(true, time.Now); err != nil || ss.directory != nil {
+	if err := ss.openDirectory(true, time.Now, config.Passwords{}); err != nil || ss.directory != nil {
 		t.Fatalf("follower: %+v %v", ss.directory, err)
 	}
-	if err := ss.openDirectory(false, time.Now); err != nil || ss.directory == nil {
+	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil || ss.directory == nil {
 		t.Fatalf("data directory: %+v %v", ss.directory, err)
 	}
 	d := ss.directory
@@ -56,7 +59,7 @@ func TestOpenDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ss.close()
-	if err := ss.openDirectory(false, time.Now); err != nil {
+	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil {
 		t.Fatal(err)
 	}
 	d = ss.directory
@@ -65,5 +68,35 @@ func TestOpenDirectory(t *testing.T) {
 	}
 	if st, err := d.Lockout.Check(tenant.Default, lockout.Attempt{Username: "alice"}, pol); err != nil || !st.Locked {
 		t.Fatalf("lock after a restart: %+v %v", st, err)
+	}
+}
+
+// TestOpenDirectoryPasswordSettings: passwords.argon2id is the default
+// tenant's parameters, and a reload that changes it or the hashing
+// concurrency says they apply on restart.
+func TestOpenDirectoryPasswordSettings(t *testing.T) {
+	plain := tenancyConfig(t, nil)
+	st := settings{dataDir: t.TempDir()}
+	ss, err := openSessionStorage(st, plain, nil, nil, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.close()
+	pw := config.Passwords{Argon2id: config.Argon2id{Time: 5, MemoryKiB: password.MinMemoryKiB, Threads: 1}, MaxConcurrentHashes: 2}
+	if err := ss.openDirectory(false, time.Now, pw); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := ss.directory.Passwords.Params(tenant.Default); err != nil || p != pw.Argon2id.Params() {
+		t.Fatalf("parameters %s, %v; want %s", p, err, pw.Argon2id.Params())
+	}
+
+	next := *plain
+	if got := tenancyChanges(plain, &next); len(got) != 0 {
+		t.Fatalf("unchanged: %v", got)
+	}
+	next.Passwords.Argon2id.Time = 6
+	next.Passwords.MaxConcurrentHashes = 4
+	if got := tenancyChanges(plain, &next); !slices.Equal(got, []string{"passwords.argon2id", "passwords.max_concurrent_hashes"}) {
+		t.Fatalf("changes %v", got)
 	}
 }

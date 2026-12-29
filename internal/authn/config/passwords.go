@@ -11,6 +11,7 @@ import (
 
 	"github.com/laiwf94/authz/internal/authn/breach"
 	"github.com/laiwf94/authz/internal/authn/lockout"
+	"github.com/laiwf94/authz/internal/authn/password"
 )
 
 // Breached-password check values.
@@ -20,6 +21,8 @@ const (
 	// MaxBreachMinCount bounds min_count: a password seen more often than
 	// this is common by any measure.
 	MaxBreachMinCount = 1_000_000
+	// MaxConcurrentHashes bounds max_concurrent_hashes.
+	MaxConcurrentHashes = 1024
 )
 
 // Passwords configures the passwords of directory users
@@ -31,6 +34,65 @@ type Passwords struct {
 	// Lockout throttles password sign-ins that keep failing, per
 	// username and per client address.
 	Lockout Lockout `json:"lockout"`
+	// Argon2id are the parameters new hashes take in tenants that have
+	// not chosen their own; zero is password.DefaultParams. "authz
+	// gateway tune-passwords" prints the ones for this machine.
+	Argon2id Argon2id `json:"argon2id"`
+	// MaxConcurrentHashes is the most password hashes computed at once,
+	// others waiting their turn; it bounds the memory hashing takes to
+	// this many times argon2id's memory_kib. Zero is the number of CPUs.
+	MaxConcurrentHashes int `json:"max_concurrent_hashes"`
+}
+
+// Argon2id are argon2id's cost parameters (password.Params). Either all
+// three members are set or none is.
+type Argon2id struct {
+	// Time is the number of passes over memory.
+	Time int `json:"time"`
+	// MemoryKiB is the memory one hash takes, in KiB.
+	MemoryKiB int `json:"memory_kib"`
+	// Threads is the number of lanes.
+	Threads int `json:"threads"`
+}
+
+// Params is a as password.Params; zero when a is unset. Members out of
+// range, which validation refuses, are clamped.
+func (a Argon2id) Params() password.Params {
+	return password.Params{Time: uint32(min(max(a.Time, 0), password.MaxTime)),
+		MemoryKiB: uint32(min(max(a.MemoryKiB, 0), password.MaxMemoryKiB)), Threads: uint8(min(max(a.Threads, 0), password.MaxThreads))}
+}
+
+func (a Argon2id) validate(pc *Result) {
+	const path = "$.passwords.argon2id"
+	if a == (Argon2id{}) {
+		return
+	}
+	bad := false
+	for _, m := range []struct {
+		name     string
+		v        int
+		min, max int
+	}{
+		{"time", a.Time, 1, password.MaxTime},
+		{"memory_kib", a.MemoryKiB, password.MinMemoryKiB, password.MaxMemoryKiB},
+		{"threads", a.Threads, 1, password.MaxThreads},
+	} {
+		if m.v < m.min || m.v > m.max {
+			pc.Errorf(path+"."+m.name, "must be between %d and %d (set time, memory_kib and threads together)", m.min, m.max)
+			bad = true
+		}
+	}
+	if bad {
+		return
+	}
+	if err := a.Params().Validate(); err != nil {
+		pc.Errorf(path+".time", "memory_kib x time must be at least %d, the least work OWASP allows", password.MinWorkKiB)
+	}
+}
+
+// StoreOptions are p's settings of a password store.
+func (p Passwords) StoreOptions() password.Options {
+	return password.Options{Defaults: p.Argon2id.Params(), MaxConcurrent: p.MaxConcurrentHashes}
 }
 
 // Lockout is how failed password sign-ins are throttled (package
@@ -133,6 +195,10 @@ func (b Breach) set() bool { return b != Breach{} }
 
 func (c *Config) validatePasswords(pc *Result) {
 	c.Passwords.Lockout.validate(pc)
+	c.Passwords.Argon2id.validate(pc)
+	if n := c.Passwords.MaxConcurrentHashes; n < 0 || n > MaxConcurrentHashes {
+		pc.Errorf("$.passwords.max_concurrent_hashes", "must be between 0 and %d", MaxConcurrentHashes)
+	}
 	b := &c.Passwords.Breach
 	const path = "$.passwords.breach"
 	n := 0

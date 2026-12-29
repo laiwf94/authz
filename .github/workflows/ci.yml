@@ -65,7 +65,11 @@ jobs:
       # Then 10,000 tenants on one node (#91): tenant routing (resolving a
       # request's tenant, checking it, finding its sessions and runtime)
       # under 1 us, the median of five runs, and an idle tenant under 4 KB
-      # of resident memory, the median of three.
+      # of resident memory, the median of three. Then a password sign-in
+      # with the default argon2id parameters, tuned to 250 ms on this
+      # runner class, under 500 ms, the median of five (#94); with it the
+      # cost of each kind of stored hash, and what tune-passwords finds on
+      # the runner, printed for docs/DIRECTORY.md.
       - name: Benchmark limits
         shell: bash
         run: |
@@ -76,6 +80,10 @@ jobs:
             | go run scripts/bench-limit.go -limit 'BenchmarkTenantRouting:ns=1000'
           go test -run '^$' -bench '^BenchmarkTenantMemory$' -benchtime 1x -count 3 ./cmd/authz/internal/gateway \
             | go run scripts/bench-limit.go -limit 'BenchmarkTenantMemory:rss-B/tenant=4096'
+          go test -run '^$' -bench '^BenchmarkPasswordLogin$' -benchmem -count 5 ./internal/authn/server \
+            | go run scripts/bench-limit.go -limit 'BenchmarkPasswordLogin/serial:ns=500000000'
+          go test -run '^$' -bench '^BenchmarkMatches$' -benchtime 3x ./internal/authn/password
+          go run ./cmd/authz gateway tune-passwords
       # Allocations per request on every MCP gateway path, held to
       # internal/agents/gateway/testdata/alloc-budgets.json: one more
       # allocation on any path fails (#105). With them, the agents' other

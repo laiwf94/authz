@@ -127,6 +127,102 @@ an oracle, spraying from one address, from a botnet and across an IPv6
 /64, and getting round the lockout by spelling, forged `X-Forwarded-For`
 and bursts.
 
+## Cost of a sign-in
+
+New passwords are hashed with argon2id. A tenant that has not chosen its
+own parameters takes the gateway's, `passwords.argon2id`, and without
+that member the package default: 64 MiB, 5 passes, 1 lane
+(`$argon2id$v=19$m=65536,t=5,p=1$...`). That default was tuned to take
+250 ms on the reference machine, the 4-vCPU runner class the benchmarks
+are recorded on. 250 ms is short enough that a user barely notices it,
+and long enough that every guess costs an attacker the same.
+
+The memory is RFC 9106's second recommended option. The lanes are not:
+Go's argon2 runs each lane on its own goroutine, so more lanes make one
+sign-in on an idle machine faster, but a busy server no faster. With 4
+lanes a 250 ms hash takes about a second of processor time, and a
+4-core node signs in 4 users a second; with 1 lane it signs in 16. The
+passes are what is left to reach the target. Against RFC 9106's own
+option (3 passes over 4 lanes, 46 ms here), each guess costs 5/3 as much
+memory-hard work.
+
+Hashes made before a change of parameters, including those made with
+the old default (3 passes, 4 lanes), are replaced at their users' next
+sign-in, like imported ones.
+
+### Tuning for your machine
+
+`authz gateway tune-passwords` times argon2id where it runs and prints
+the member to paste into the configuration:
+
+```
+$ authz gateway tune-passwords
+m=65536,t=1,p=1        51.5ms
+m=65536,t=2,p=1        98.6ms
+m=65536,t=5,p=1        239.7ms
+m=65536,t=6,p=1        286.9ms
+argon2id m=65536,t=5,p=1 takes 239.7ms (median of 5) against a target of 250ms, on 4 CPUs (linux/amd64)
+{"passwords":{"argon2id":{"time":5,"memory_kib":65536,"threads":1}}}
+```
+
+It follows RFC 9106, section 4: it fixes the lanes (`-threads`, 1) and
+the memory budget (`-memory`, in MiB, 64), then times one and two passes.
+From those it predicts the passes that reach the target (`-target`,
+250ms), then times that number and its neighbours and keeps the one
+closest to the target. If even one pass over the budget is slower than
+the target, it halves the memory until one is not. It never goes below
+OWASP's least work (7 MiB, and memory times passes of at least 35 MiB).
+On a machine fast enough that 16 passes, the most, still falls short, it
+says so: raise `-memory`. Run it on the machine the gateway runs on,
+with nothing else busy.
+
+```json
+"passwords": {
+  "argon2id": {"time": 5, "memory_kib": 65536, "threads": 1},
+  "max_concurrent_hashes": 4
+}
+```
+
+`argon2id` takes `time` (1 to 16), `memory_kib` (7168 to 1048576) and
+`threads` (1 to 16) together, with memory times passes of at least 35840
+KiB. `max_concurrent_hashes` is the most hashes computed at once, others
+waiting their turn. It bounds the memory hashing takes to that many times
+`memory_kib`: 256 MiB with the defaults on 4 cores. 0 is the number of
+CPUs. Both apply when `authz gateway` starts; a reload that changes
+them says so in the log.
+
+### Numbers
+
+`BenchmarkPasswordLogin` (`internal/authn/server`) signs in through
+the hosted pages with the default parameters: the sign-in page, the form
+post (lockout check, user lookup, argon2id, session) and the redirect
+with a session cookie. CI holds `serial` under 500 ms, the median of five
+runs, and prints the rest with what `tune-passwords` finds on the runner.
+`BenchmarkMatches` (`internal/authn/password`) checks one password
+against each kind of stored hash. On a 4-core 2.8 GHz Xeon, with
+`-benchtime 4s` (in shorter runs `parallel` loses some of its rate to
+starting and stopping its goroutines):
+
+| | per operation | memory |
+|---|---|---|
+| sign-in, one at a time (`serial`) | 238 ms | 67 MB |
+| refused sign-in, unknown name, paced (`refused`) | 262 ms | 67 MB |
+| sign-ins, all cores busy (`parallel`) | 15.9 a second | 67 MB each |
+| argon2id, default (64 MiB, t=5, p=1) | 237 ms | 67 MB |
+| argon2id, RFC 9106 second option (64 MiB, t=3, p=4) | 46 ms | 67 MB |
+| argon2id, OWASP lowest (19 MiB, t=2, p=1) | 28 ms | 20 MB |
+| bcrypt, cost 10 | 66 ms | 5 KB |
+| bcrypt, cost 12 | 265 ms | 5 KB |
+| scrypt, passlib default (ln=16, r=8, p=1) | 163 ms | 67 MB |
+| PBKDF2-SHA256, 1,000,000 rounds (Django 5.2) | 470 ms | 1 KB |
+
+Nearly all of a sign-in is the hash: the page, the form, the lockout
+counters, the directory reads and the session together take a millisecond or two.
+A refusal takes a little longer than a success, because it waits for the
+pace of the slowest kind of hash checked in the tenant
+([above](#signing-in-with-a-password)), which is the mean plus four
+deviations.
+
 ## Breached passwords
 
 A password that has turned up in a breach is the first one an attacker
