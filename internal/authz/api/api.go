@@ -128,6 +128,14 @@ type Config struct {
 	// not failed by lag: a follower that lags is alive and catching up.
 	// 0 means no limit.
 	MaxLag time.Duration
+	// Fence, on a leader that replicates its store, is the guard its
+	// writes go through (replication.Fence). /readyz and /healthz give the
+	// leader's epoch; once a newer epoch promoted elsewhere has fenced it,
+	// they give that epoch as fenced_by and /readyz answers 503 with
+	// status "fenced", so a load balancer stops sending it requests, and
+	// every write is answered 503 with code "fenced". /healthz is not
+	// failed: a restart comes back fenced, so restarting does not help.
+	Fence *replication.Fence
 }
 
 // Server is the HTTP API.
@@ -148,6 +156,7 @@ type Server struct {
 	leader  string
 	lag     *replication.Lag
 	maxLag  time.Duration
+	fence   *replication.Fence
 	mux     *http.ServeMux
 	// followWait is how long a follower holds a read for a newer revision;
 	// 0 or less redirects it at once.
@@ -165,7 +174,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{st: cfg.Store, tokens: cfg.Tokens, log: cfg.Logger, m: cfg.Metrics,
 		quantum: cfg.Quantum, timeout: cfg.Timeout, audit: cfg.Audit, limit: cfg.KeyLimit, leader: strings.TrimSuffix(cfg.Leader, "/"),
-		lag: cfg.Lag, maxLag: cfg.MaxLag}
+		lag: cfg.Lag, maxLag: cfg.MaxLag, fence: cfg.Fence}
 	if cfg.AuditChecks {
 		if cfg.Audit == nil {
 			return nil, errors.New("api: AuditChecks needs an audit log")
@@ -507,6 +516,9 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, 499, "canceled", "the client went away")
 	case errors.Is(err, store.ErrReadOnly):
 		writeError(w, r, http.StatusServiceUnavailable, "follower", "this server is a read-only follower")
+	case errors.Is(err, store.ErrFenced):
+		writeError(w, r, http.StatusServiceUnavailable, "fenced",
+			"this leader was fenced by a newer epoch promoted elsewhere; send writes to the new leader")
 	case errors.Is(err, store.ErrUnavailable):
 		s.log.ErrorContext(r.Context(), "store unavailable", "request_id", r.Context().Value(requestIDKey), "error", err.Error())
 		writeError(w, r, http.StatusServiceUnavailable, "unavailable", "storage is unavailable; retry later")
@@ -592,6 +604,14 @@ func (s *Server) health(w http.ResponseWriter, ready bool) {
 		// The revision is the newest one the follower has applied.
 		body["role"], body["leader"] = "follower", s.leader
 	}
+	var fencedBy uint64
+	if s.fence != nil {
+		body["epoch"] = s.fence.Epoch().Epoch
+		if by, ok := s.fence.Fenced(); ok {
+			fencedBy = by
+			body["fenced_by"] = by
+		}
+	}
 	var lagErr error
 	if s.lag != nil {
 		limit := time.Duration(0)
@@ -612,6 +632,9 @@ func (s *Server) health(w http.ResponseWriter, ready bool) {
 	case lagErr != nil:
 		body["status"] = "replication lag"
 		body["error"] = lagErr.Error()
+	case ready && fencedBy != 0:
+		body["status"] = "fenced"
+		body["error"] = fmt.Sprintf("epoch %d was promoted elsewhere; this leader takes no writes", fencedBy)
 	default:
 		writeJSON(w, http.StatusOK, body)
 		return

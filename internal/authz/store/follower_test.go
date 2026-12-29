@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -343,4 +344,57 @@ func TestFollowerBaseAndCheckpoint(t *testing.T) {
 	pump(t, lm, cp)
 	syncTo(t, follower, rev)
 	sameAt(t, leader, follower)
+}
+
+// A leader's store over a replication.Fence refuses every write with
+// ErrFenced, not ErrUnavailable, once a newer epoch has fenced it, and
+// keeps what it had.
+func TestFencedLeader(t *testing.T) {
+	m := memstore.New()
+	fence, err := replication.NewFence(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := NewTenants(fence.Store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(Options{Storage: ts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.WriteSchema(testSchema); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.Write(touch(t, "doc:a#viewer@user:x"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fenced, err := fence.Observe(1); !fenced || err != nil {
+		t.Fatalf("Observe: %v %v", fenced, err)
+	}
+	refused := map[string]error{
+		"Write": func() error { _, err := st.Write(touch(t, "doc:b#viewer@user:x"), nil); return err }(),
+		"WriteOnce": func() error {
+			_, _, err := st.WriteOnce("k1", touch(t, "doc:b#viewer@user:x"), nil)
+			return err
+		}(),
+		"WriteSchema": func() error { _, err := st.WriteSchema(testSchema); return err }(),
+		"DeleteByFilter": func() error {
+			_, err := st.DeleteByFilter(DeleteRequest{Filter: Filter{ResourceType: "doc"}})
+			return err
+		}(),
+	}
+	for name, err := range refused {
+		if !errors.Is(err, ErrFenced) || errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s on a fenced leader: %v, want ErrFenced", name, err)
+		}
+	}
+	if st.Head() != before {
+		t.Fatalf("head %d after refused writes, want %d", st.Head(), before)
+	}
+	if msg := refused["Write"].Error(); !strings.Contains(msg, "fenced by epoch 1") {
+		t.Errorf("the error does not name the epoch: %s", msg)
+	}
 }

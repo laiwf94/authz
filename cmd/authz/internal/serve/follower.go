@@ -141,16 +141,18 @@ func leaderURL(follow string) string {
 }
 
 // newReplicationServer serves m, the leader's disk store, to followers
-// presenting one of keys.
-func newReplicationServer(m storage.MVCC, keys []string, log *slog.Logger) (*replication.Server, error) {
-	return replication.NewServer(replication.ServerOptions{Source: m, Tokens: keys, Logger: log.With("component", "replication")})
+// presenting one of keys, guarded by the leader's fence: a follower or a
+// promotion of a newer epoch fences it.
+func newReplicationServer(m storage.MVCC, fence *replication.Fence, keys []string, log *slog.Logger) (*replication.Server, error) {
+	return replication.NewServer(replication.ServerOptions{Source: m, Fence: fence, Tokens: keys, Logger: log.With("component", "replication")})
 }
 
 // withReplication puts the replication stream at ReplicationPath in
-// front of the API.
+// front of the API, with the fence requests a promotion sends (POST).
 func withReplication(apiHandler http.Handler, repl *replication.Server) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET "+ReplicationPath, repl)
+	mux.Handle("POST "+ReplicationPath, repl)
 	mux.Handle("/", apiHandler)
 	return mux
 }

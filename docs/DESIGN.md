@@ -1522,6 +1522,36 @@ the race between two promotions. `TestEpochsShared` and
 `TestServerEpochWithoutFence` cover streams, and `TestServerEpochRequests`
 covers malformed epoch and fence requests.
 
+**Promotion in authz serve.** A leader on a disk store writes through a
+`replication.Fence`. Its replication server answers fence requests
+(`POST /v1/replication?fence=<epoch>`, with a replication key). A write
+the fence refuses becomes `store.ErrFenced`, which the API answers with
+`503` and code `fenced`. `/readyz` and `/healthz` give the leader's
+`epoch`, and the fencing epoch as `fenced_by` once there is one. From
+then on `/readyz` answers `503` with status `fenced`. `/healthz` does not
+fail, because a restart comes back fenced.
+
+`authz serve promote` reads a stopped follower's configuration. It takes
+the replica's lock, so it fails while the follower runs. It commits
+`replication.Promote` to the copy that `CURRENT` names, and writes
+`data_dir/PROMOTED` (the epoch, synced and renamed into place). Then it
+sends the epoch to `follow`, or to `-leader`.
+
+The replica directory is promoted in place. `authz serve` without
+`follow` opens the copy that `CURRENT` names, syncing every commit as a
+leader's disk store does. A follower refuses a promoted directory.
+
+A crash between the epoch commit and the marker leaves the copy
+unmarked. Promoting it again commits one more epoch, which no follower
+has seen, so this is harmless. Running promote on a marked copy only
+repeats the fence request.
+
+The command exits 3 when the copy is promoted but the old leader was not
+fenced: either the old leader could not be reached, or it already has an
+epoch as new as this one. `TestPromote`, `TestPromoteUnfenced`,
+`TestPromoteRefuses`, `TestPromoteConfigFile` and `TestFencedLeader`
+cover this.
+
 ### Gateway followers
 
 A forward-auth replica answers `/auth` beside the proxy from the leader's

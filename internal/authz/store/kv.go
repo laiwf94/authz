@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/laiwf94/authz/internal/authz/schema"
+	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -172,6 +173,8 @@ func storageErr(err error) error {
 		return fmt.Errorf("%w: %v", ErrSnapshotExpired, err)
 	case errors.Is(err, storage.ErrFutureRevision):
 		return ErrFutureRevision
+	case errors.Is(err, replication.ErrFenced):
+		return fmt.Errorf("%w: %v", ErrFenced, err)
 	case errors.Is(err, tenant.ErrDisabled), errors.Is(err, tenant.ErrNotFound):
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}

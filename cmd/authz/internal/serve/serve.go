@@ -105,8 +105,11 @@ import (
 const Summary = "run the authorization (relationships and checks) API"
 
 const usage = `usage: authz serve [-config file]
+       authz serve promote [-config file] [-leader url]
 
 Runs the authorization API: schema, relationships, checks, lookups and watch.
+"promote" makes a stopped follower's copy on disk the leader and fences the
+old leader; "authz serve promote -h" says how.
 
   -config file  read the serve section of the platform configuration file
                 (default: $AUTHZ_CONFIG). Every member can be overridden by
@@ -212,6 +215,9 @@ func Run(ctx context.Context, args []string, getenv func(string) string, _ io.Re
 			return 0
 		}
 		return 2
+	}
+	if fs.NArg() > 0 && fs.Arg(0) == "promote" {
+		return promoteCmd(ctx, fs.Args()[1:], getenv, stdout, stderr)
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "authz serve: unexpected argument %q; configuration comes from -config or the environment\n", fs.Arg(0))
@@ -524,13 +530,25 @@ func checkLayout(dir, storage string, follower bool) error {
 	if err != nil {
 		return err
 	}
+	promoted := false
+	if hasReplica {
+		if promoted, err = isPromoted(dir); err != nil {
+			return err
+		}
+	}
 	switch {
 	case follower && (hasLog || hasDisk):
 		return fmt.Errorf("%s holds a store of its own, not a follower's copy of its leader's store; a follower needs a directory of its own", dir)
+	case follower && promoted:
+		return fmt.Errorf("%s holds a follower's copy that was promoted (epoch %s); it leads now: start it without follow, or follow with a new directory", dir, promotedEpoch(dir))
 	case follower:
 		return nil
+	case promoted && storage != StorageDisk:
+		return fmt.Errorf("%s holds a promoted copy of a disk store; it needs storage %q", dir, StorageDisk)
+	case promoted:
+		return nil
 	case hasReplica:
-		return fmt.Errorf("%s holds a follower's copy of its leader's store; it is read with follow, or use a new directory", dir)
+		return fmt.Errorf("%s holds a follower's copy of its leader's store; it is read with follow, promoted with \"authz serve promote\", or use a new directory", dir)
 	case storage == StorageDisk && hasLog:
 		return fmt.Errorf("%s holds a write-ahead log, not a disk store; it needs storage %q, or a new directory for %q", dir, StorageLog, StorageDisk)
 	case storage != StorageDisk && hasDisk:
@@ -540,45 +558,78 @@ func checkLayout(dir, storage string, follower bool) error {
 }
 
 // openStore opens the store cfg describes, and with StorageDisk returns
-// the disk store under it, which a leader replicates. With StorageDisk the
-// disk store fsyncs every commit before it returns, as the write-ahead log
-// does. The function returned closes both.
-func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, func(), error) {
+// the disk store under it, which a leader replicates, and the fence its
+// writes go through: once a newer epoch promoted elsewhere fences it, the
+// store refuses writes (store.ErrFenced). With StorageDisk the disk store
+// fsyncs every commit before it returns, as the write-ahead log does; it
+// is a follower's promoted copy when data_dir holds one (PromotedFile).
+// The function returned closes both.
+func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, *replication.Fence, func(), error) {
 	if cfg.dataDir != "" {
 		if err := checkLayout(cfg.dataDir, cfg.storage, false); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 	if cfg.storage != StorageDisk {
 		st, err := store.Open(store.Options{Dir: cfg.dataDir, Retention: cfg.retention})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		return st, nil, func() { st.Close() }, nil
+		return st, nil, nil, func() { st.Close() }, nil
 	}
 	start := time.Now()
-	ds, err := diskstore.Open(cfg.dataDir, diskstore.Options{})
+	promoted, err := isPromoted(cfg.dataDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
+	}
+	var (
+		ds        storage.MVCC
+		closeDisk func() error
+	)
+	if promoted {
+		ds, closeDisk, err = openPromoted(cfg.dataDir)
+	} else {
+		var d *diskstore.Store
+		if d, err = diskstore.Open(cfg.dataDir, diskstore.Options{}); err == nil {
+			ds, closeDisk = d, d.Close
+		}
+	}
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	fence, err := replication.NewFence(ds)
+	if err != nil {
+		closeDisk()
+		return nil, nil, nil, nil, err
 	}
 	// The relationships are the default tenant's; a disk store written
 	// before tenancy has them moved there the first time it opens.
-	ts, err := store.NewTenants(ds)
+	ts, err := store.NewTenants(fence.Store())
 	if err != nil {
-		ds.Close()
-		return nil, nil, nil, err
+		closeDisk()
+		return nil, nil, nil, nil, err
 	}
 	st, err := store.Open(store.Options{Storage: ts, Retention: cfg.retention})
 	if err != nil {
-		ds.Close()
-		return nil, nil, nil, err
+		closeDisk()
+		return nil, nil, nil, nil, err
 	}
-	stats := ds.Stats()
-	log.Info("store on disk", "data_dir", cfg.dataDir, "revision", uint64(st.Head()), "segments", stats.Segments,
-		"segment_bytes", stats.SegmentBytes, "log_files", stats.LogFiles, "open_seconds", time.Since(start).Seconds())
-	return st, ds, func() {
+	attrs := []any{"data_dir", cfg.dataDir, "revision", uint64(st.Head()), "epoch", fence.Epoch().Epoch}
+	if promoted {
+		attrs = append(attrs, "promoted_copy", true)
+	}
+	if s, ok := ds.(interface{ Stats() diskstore.Stats }); ok {
+		stats := s.Stats()
+		attrs = append(attrs, "segments", stats.Segments, "segment_bytes", stats.SegmentBytes, "log_files", stats.LogFiles)
+	}
+	attrs = append(attrs, "open_seconds", time.Since(start).Seconds())
+	log.Info("store on disk", attrs...)
+	if by, ok := fence.Fenced(); ok {
+		log.Warn("this leader was fenced by a newer epoch promoted elsewhere; it refuses writes", "epoch", fence.Epoch().Epoch, "fenced_by", by)
+	}
+	return st, ds, fence, func() {
 		st.Close()
-		if err := ds.Close(); err != nil {
+		if err := closeDisk(); err != nil {
 			log.Error("closing the disk store failed", "data_dir", cfg.dataDir, "error", err.Error())
 		}
 	}, nil
@@ -664,6 +715,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	var (
 		st       *store.Store
 		disk     storage.MVCC
+		fence    *replication.Fence
 		stopped  <-chan struct{} // a follower's stream stopping
 		followed *follower
 	)
@@ -675,7 +727,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		st, stopped = followed.st, followed.done
 	} else {
 		var closeStore func()
-		if st, disk, closeStore, err = openStore(cfg, log); err != nil {
+		if st, disk, fence, closeStore, err = openStore(cfg, log); err != nil {
 			return fmt.Errorf("opening store: %w", err)
 		}
 		defer closeStore()
@@ -714,14 +766,14 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// exactly grantd's metrics.
 	srv, err := api.New(api.Config{Store: st, Tokens: tokens, APIKeys: cfg.apiKeys, Logger: log,
 		Metrics: reg, StageTiming: h.Metrics != nil, CacheSize: cfg.cacheSize, Audit: auditLog, AuditChecks: cfg.auditChk, KeyLimit: cfg.keyLimit,
-		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow), FollowerWait: followerWait(cfg.followWait), Lag: followed.lag(), MaxLag: cfg.followMaxLag})
+		MaxPendingWrites: cfg.maxPending, Leader: leaderURL(cfg.follow), FollowerWait: followerWait(cfg.followWait), Lag: followed.lag(), MaxLag: cfg.followMaxLag, Fence: fence})
 	if err != nil {
 		return err
 	}
 	var handler http.Handler = srv
 	var repl *replication.Server
 	if disk != nil && len(cfg.replKeys) > 0 {
-		if repl, err = newReplicationServer(disk, cfg.replKeys, log); err != nil {
+		if repl, err = newReplicationServer(disk, fence, cfg.replKeys, log); err != nil {
 			return err
 		}
 		// Closed when serve stops, so open streams do not hold the
@@ -766,7 +818,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	case followed != nil:
 		attrs = append(attrs, "role", "follower", "leader", leaderURL(cfg.follow))
 	case repl != nil:
-		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath, "epoch", fence.Epoch().Epoch)
 	}
 	log.Info("listening", attrs...)
 	if ready != nil {

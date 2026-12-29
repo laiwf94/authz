@@ -46,6 +46,10 @@ var (
 	// ErrReadOnly is a write to a follower's store (Options.Follower),
 	// which only a replication stream changes.
 	ErrReadOnly = errors.New("the store is a read-only follower")
+	// ErrFenced is a write to a leader's store that a newer epoch,
+	// promoted elsewhere, has fenced (replication.ErrFenced): the write
+	// would never reach the followers, so it is refused.
+	ErrFenced = errors.New("the store's leader was fenced by a newer epoch")
 )
 
 // Op is a write operation.

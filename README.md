@@ -219,6 +219,32 @@ $ GRANTD_ADDR=:8082 GRANTD_FOLLOW=http://leader:8080 GRANTD_TOKEN_KEY=$TK \
   authz serve                                                    # follower on disk
 ```
 
+A follower on disk can be promoted when its leader is lost. Stop it, then
+run `authz serve promote` with its configuration. That commits a new epoch
+to the copy, marks the directory with `PROMOTED`, and sends the epoch to the
+old leader in a fence request. Start `authz serve` on the same data
+directory without `GRANTD_FOLLOW` and it leads from the copy. A fenced
+leader answers writes with `503` and code `fenced`. Its `/readyz` answers
+`503` with status `fenced` and gives the newer epoch as `fenced_by`. Both
+stay that way after a restart. If the old leader cannot be reached,
+promote exits 3. Then the old leader is fenced when the first follower of
+the new epoch reaches it, or when promote is run again. Repoint the other
+followers' `GRANTD_FOLLOW` at the new leader. A follower that streamed
+writes the new leader never had downloads a checkpoint.
+
+```console
+$ GRANTD_FOLLOW=http://leader:8080 GRANTD_REPLICATION_KEYS=$RK GRANTD_TOKEN_KEY=$TK   GRANTD_STORAGE=disk GRANTD_DATA_DIR=/var/lib/authz-follower authz serve promote
+{
+  "data_dir": "/var/lib/authz-follower",
+  "epoch": 1,
+  "base": 4821,
+  "already_promoted": false,
+  "old_leader": "http://leader:8080",
+  "old_leader_fenced": true,
+  "old_leader_fenced_by": 1
+}
+```
+
 The gateway has forward-auth followers too. A gateway with
 `WICKET_DATA_DIR` and `WICKET_REPLICATION_KEYS` is a leader. A gateway with
 `WICKET_FOLLOW` set to the leader's public URL, one of the keys and the
