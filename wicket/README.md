@@ -262,6 +262,11 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `GET /admin/tenants/{tenant}/orgs/{org}/invitations[/{id}]` | The organization's invitations (or one), each with its state: `pending`, `accepted`, `revoked` or `expired`. |
 | `POST /admin/tenants/{tenant}/orgs/{org}/invitations` `{"email","roles","ttl_seconds","invited_by"}` | Make an invitation; 201 with its `token` and `url`, the accept page at the organization's address, shown only here. |
 | `DELETE /admin/tenants/{tenant}/orgs/{org}/invitations/{id}` | Revoke an invitation; an accepted one is 409 `already_accepted`. |
+| `GET`, `POST /admin/tenants/{tenant}/users` | A page of the tenant's directory users (`?after=&limit=`), or create one, with its `password` or an imported `password_hash` ([docs/DIRECTORY.md](../docs/DIRECTORY.md#managing-users-and-groups)). |
+| `GET`, `PATCH`, `DELETE /admin/tenants/{tenant}/users/{id}` | One user with its groups and how its password is stored; change the members the body names; delete it with its password and memberships. |
+| `PUT`, `DELETE /admin/tenants/{tenant}/users/{id}/password` `{"password"}` or `{"hash"}` | Set or import the user's password, or remove it. |
+| `GET`, `POST /admin/tenants/{tenant}/groups`; `GET`, `DELETE .../groups/{id}` | The directory's groups: list, create, one with its direct members, delete. |
+| `PUT`, `DELETE /admin/tenants/{tenant}/groups/{id}/members/{user or group}/{member}` | Add a user or a nested group to a group, or remove it. |
 | `GET /metrics` | Prometheus metrics. |
 
 With tenancy on, `tenant` (`acme` or `acme/eng`) makes a call work on

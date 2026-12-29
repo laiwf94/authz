@@ -663,6 +663,48 @@ link the roadmap issue they come from.
     changes another tenant's rows. `TestGatewayTenancyEndToEnd` runs two
     tenants with separate providers and an organization invitation
     through the binary, across a restart.
+- **A user directory with passwords** ([#94](https://github.com/laiwf94/authz/issues/94)).
+  The gateway can sign in users of its own, without an upstream identity
+  provider. [docs/DIRECTORY.md](docs/DIRECTORY.md) covers it.
+  - `internal/authn/directory` keeps each tenant's users, groups (nested,
+    with cycles and chains deeper than 8 refused) and custom attributes,
+    checked against a per-tenant attribute schema. Usernames and email
+    addresses are unique per tenant.
+  - `internal/authn/password` hashes with argon2id, by default 64 MiB,
+    7 passes and 1 lane: tuned to 250 ms on the CI runner class.
+    `passwords.argon2id` changes them, and `passwords.max_concurrent_hashes`
+    bounds the memory used for hashing. Hashes from other systems
+    (argon2id, argon2i, bcrypt, scrypt and PBKDF2 in PHC, passlib or
+    Django form) are checked as they are and replaced with argon2id at the
+    user's next sign-in. So is any hash made with older parameters.
+    `authz gateway tune-passwords [-target 250ms]` finds the passes for
+    a machine.
+  - A provider of type `password` shows a username and password form on
+    the hosted sign-in page and starts a normal session, with the user's
+    groups (nested ones included). A gateway needs a data directory, or
+    tenancy, to keep the directory.
+  - Every refusal reads the same and takes as long as the others, whatever
+    hash the user has, or if there is no such user. Failed sign-ins lock
+    an account and a client address, for times that double
+    (`passwords.lockout`). The counts are kept in the store, and a burst of
+    concurrent guesses gets no more tries than guesses sent one at a time.
+  - `internal/authn/breach` checks a password against breached-password
+    data by k-anonymity: a local Pwned Passwords file or range directory,
+    or an HTTPS range API. `passwords.breach` configures it, off by
+    default. It is not applied yet where passwords are set; that comes
+    with the password policy.
+  - The directory admin API, under `/admin/tenants/{tenant}/users` and
+    `/groups`, creates, reads, changes, lists and deletes users and
+    groups. It manages group members, and sets, imports or removes a
+    user's password. A user's record says how its password is stored
+    (algorithm, imported, current), never the hash. New audit events:
+    `directory_written` and `directory_request_rejected`.
+  - The attack corpus gains user enumeration (refusal answers, timing,
+    the lockout as an oracle), password spraying and lockout bypass.
+    `BenchmarkPasswordLogin` holds a sign-in under 500 ms in CI.
+    `TestDirectoryEndToEnd` runs users, nested groups, a password
+    sign-in and the rehash of an imported bcrypt hash through the
+    binary, across a restart and a change of parameters.
 
 ### Agent gateway (agents)
 

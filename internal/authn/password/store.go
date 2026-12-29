@@ -286,6 +286,56 @@ func (s *Store) Credential(tenantID, id string) (Credential, error) {
 	return c, err
 }
 
+// Status is what may be shown of a stored password: how it is hashed,
+// never the hash.
+type Status struct {
+	Algorithm Algorithm
+	// Digest is PBKDF2's hash function.
+	Digest string
+	// Imported is set when the hash came from another system and has
+	// not been replaced since.
+	Imported bool
+	// Current is set when the hash is argon2id with the tenant's current
+	// parameters; one that is not is replaced at the next sign-in.
+	Current bool
+	Updated time.Time
+}
+
+// Status returns how user id's password is stored, or ErrNoPassword.
+func (s *Store) Status(tenantID, id string) (Status, error) {
+	sc, err := scopeOf(tenantID)
+	if err != nil {
+		return Status{}, err
+	}
+	if err := validUser(id); err != nil {
+		return Status{}, err
+	}
+	var (
+		c Credential
+		p Params
+	)
+	err = s.ts.View(sc, func(tx *tenant.Tx) error {
+		if p, err = s.params(tx); err != nil {
+			return err
+		}
+		var ok bool
+		c, ok, err = getCredential(tx, id)
+		if err == nil && !ok {
+			err = ErrNoPassword
+		}
+		return err
+	})
+	if err != nil {
+		return Status{}, err
+	}
+	h, err := Parse(c.Hash, s.limits)
+	if err != nil {
+		return Status{}, fmt.Errorf("stored password of %s: %w", id, err)
+	}
+	return Status{Algorithm: h.Algorithm, Digest: h.Digest, Imported: c.Imported,
+		Current: h.Current(p), Updated: c.Updated}, nil
+}
+
 // Remove deletes user id's password. Removing a password that is not
 // set is not an error.
 func (s *Store) Remove(tenantID, id string) error {

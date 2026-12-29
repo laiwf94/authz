@@ -364,12 +364,18 @@ func (s *Server) handleRevokeInvitation(w http.ResponseWriter, r *http.Request) 
 // readOrgBody reads a JSON body of at most maxOrgBody bytes, or writes
 // why it is refused.
 func readOrgBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	return readJSONBody(w, r, maxOrgBody)
+}
+
+// readJSONBody reads a JSON body of at most limit bytes, or writes why
+// it cannot.
+func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
 		writeError(w, r, http.StatusBadRequest, "invalid_argument", "Content-Type must be application/json")
 		return nil, false
 	}
 	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, maxOrgBody)); err != nil {
+	if _, err := buf.ReadFrom(http.MaxBytesReader(w, r.Body, limit)); err != nil {
 		writeError(w, r, http.StatusRequestEntityTooLarge, "invalid_argument", "request body is too large or unreadable")
 		return nil, false
 	}

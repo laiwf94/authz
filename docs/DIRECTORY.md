@@ -5,6 +5,71 @@ with no upstream identity provider of their own (roadmap
 [#94](https://github.com/laiwf94/authz/issues/94)). The directory itself is
 `internal/authn/directory`, and passwords are `internal/authn/password`.
 
+## Managing users and groups
+
+The gateway's admin listener (the admin token when one is set) keeps
+each tenant's directory. `{tenant}` is `default` without tenancy:
+
+```sh
+A=http://127.0.0.1:4181/admin/tenants/default
+H='Content-Type: application/json'
+
+# Groups nest: everyone in devs is in eng too.
+curl -sX POST $A/groups -H "$H" -d '{"id":"eng","display_name":"Engineering"}'
+curl -sX POST $A/groups -H "$H" -d '{"id":"devs"}'
+curl -sX PUT  $A/groups/eng/members/group/devs
+
+# A user with a password, and one with a hash from another system.
+curl -sX POST $A/users -H "$H" -d '{"id":"u-alice","username":"alice",
+  "email":"alice@example.com","email_verified":true,"password":"..."}'
+curl -sX POST $A/users -H "$H" -d '{"username":"bob","password_hash":"$2b$12$..."}'
+curl -sX PUT  $A/groups/devs/members/user/u-alice
+```
+
+| Call | Does |
+| ---- | ---- |
+| `POST /users` | Creates a user: `username` (required), `id` (a random one when left out), `email`, `email_verified`, `display_name`, `disabled`, `attributes`, and either `password` or `password_hash`. 201 with the user and how its password is stored. The password is checked before anything is written, and a user whose password then cannot be stored is removed again, so a create makes both or neither. |
+| `GET /users?after=&limit=` | A page of users by ID (100, at most 1,000) and `next`, the `after` of the next page, empty after the last. |
+| `GET /users/{id}` | The user, `groups` (every group it is in, through nested groups, as a sign-in sees them) and `password`: `algorithm`, `digest` for PBKDF2, `imported`, `current` (argon2id with the tenant's parameters) and `updated`, or `null` without one. Never the hash. |
+| `PATCH /users/{id}` | Changes the members the body names; `attributes` replaces them all. A new email address is unverified unless the body says otherwise. |
+| `DELETE /users/{id}` | Deletes the user, its password and its memberships. |
+| `PUT /users/{id}/password` | `{"password": "..."}` hashes and stores a new password; `{"hash": "..."}` imports one in any format the store reads (argon2id, argon2i, bcrypt, scrypt, PBKDF2 in PHC, passlib or Django form), replaced at the user's next sign-in. |
+| `DELETE /users/{id}/password` | The user can no longer sign in with a password. |
+| `POST /groups`, `GET /groups`, `GET /groups/{id}`, `DELETE /groups/{id}` | Groups: `id`, `display_name`, `description`, `attributes`; one group comes with its direct `members`, each `user:<id>` or `group:<id>`. |
+| `PUT /groups/{id}/members/{user or group}/{member}`, `DELETE ...` | Adds a user or a nested group, or removes it. Adding one already there is not an error; a nesting that would make a cycle is 409 `nesting_cycle`, one deeper than 8 groups 409 `nesting_too_deep`. |
+
+Refusals say why: 400 `invalid_argument`, `attributes_invalid` (the
+tenant's attribute schema), `unsupported_hash` or `hash_too_costly` (an
+imported hash whose cost is beyond the store's limits, such as bcrypt
+above 16), 404 `not_found`, and 409 `already_exists` for a taken ID,
+username or email address. A tenant that does not exist is 404
+`tenant_not_found`. A follower answers reads with 404, since it keeps
+no directory, and refuses writes with 409, as it does every admin write.
+
+Each change is audited as `authn.directory_written` (`kind` user, group,
+member or password; `op` create, update, delete, add, remove, set or
+import, with the algorithm of an imported hash), and each refusal as
+`authn.directory_request_rejected` with its reason. Neither a password
+nor a hash is ever logged or audited.
+
+Disabling or deleting a user stops its sign-ins at once. Sessions it
+already has last until they expire or are revoked with
+`POST /admin/sessions/revoke {"subject": "<user ID>", "provider": "<password provider>"}`.
+
+The password a call sets is not yet held to the tenant's password
+policy (length, breached passwords and history): that comes with the
+policy itself, the next task of
+[#94](https://github.com/laiwf94/authz/issues/94).
+
+`TestDirectoryEndToEnd` (`cmd/authz`) runs all of this through the built
+binary: `authz gateway` with a data directory and a password provider,
+users and nested groups made through these calls, one with a password and
+one with an imported bcrypt hash, both signing in on the hosted page and
+let into an app that needs the outer group, the bcrypt hash replaced by
+argon2id at its first sign-in, everything still there after a restart,
+and new argon2id parameters moving a user's hash to them at the next
+sign-in. It checks no log line holds a password or a hash.
+
 ## Signing in with a password
 
 An app signs in directory users through a provider of type `password`:

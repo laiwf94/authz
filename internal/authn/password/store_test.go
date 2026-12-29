@@ -269,6 +269,9 @@ func TestRehashImported(t *testing.T) {
 			if c, _ := e.s.Credential("acme", "alice"); !c.Imported || c.Hash != v.encoded {
 				t.Errorf("imported credential %+v", c)
 			}
+			if st, err := e.s.Status("acme", "alice"); err != nil || !st.Imported || st.Current || st.Algorithm != v.alg {
+				t.Errorf("imported status %+v %v", st, err)
+			}
 			if _, err := e.s.Verify(ctx, "acme", "alice", v.password+"!"); !errors.Is(err, password.ErrMismatch) {
 				t.Errorf("wrong password: %v", err)
 			}
@@ -289,6 +292,10 @@ func TestRehashImported(t *testing.T) {
 			}
 			if h := e.hash(t, "acme", "alice"); !h.Current(cheap) {
 				t.Errorf("rehashed to %s %s", h.Algorithm, h.Argon2)
+			}
+			if st, err := e.s.Status("acme", "alice"); err != nil || st.Imported || !st.Current ||
+				st.Algorithm != password.Argon2id || !st.Updated.Equal(t0.Add(time.Minute)) {
+				t.Errorf("rehashed status %+v %v", st, err)
 			}
 			if r, err := e.s.Verify(ctx, "acme", "alice", v.password); err != nil || r.Rehashed {
 				t.Errorf("second Verify = %+v, %v", r, err)
@@ -444,6 +451,59 @@ func TestCorruptRows(t *testing.T) {
 	put("acme", `{"time":1,"memory_kib":64,"threads":0}`, directory.PasswordParamsRow)
 	if _, err := e.s.Verify(ctx, "acme", "alice", "U*U"); !errors.Is(err, password.ErrRehash) || errors.Is(err, password.ErrMismatch) {
 		t.Errorf("rehash with unusable parameters: %v", err)
+	}
+}
+
+// TestStatus: Status says how a password is stored and whether it is
+// current, follows the tenant's parameters, and refuses what Credential
+// refuses.
+func TestStatus(t *testing.T) {
+	e := newEnv(t, nil, password.Options{})
+	if _, err := e.s.Status("acme", "alice"); !errors.Is(err, password.ErrNoPassword) {
+		t.Errorf("no password: %v", err)
+	}
+	if _, err := e.s.Status("acme", ""); !errors.Is(err, password.ErrInvalid) {
+		t.Errorf("empty ID: %v", err)
+	}
+	if _, err := e.s.Status("no such", "alice"); err == nil {
+		t.Error("malformed tenant")
+	}
+	e.set(t, "acme", "alice", horse)
+	st, err := e.s.Status("acme", "alice")
+	if err != nil || st.Algorithm != password.Argon2id || st.Imported || !st.Current || !st.Updated.Equal(t0) {
+		t.Fatalf("set: %+v %v", st, err)
+	}
+	// New parameters make the stored hash outdated, not the user's.
+	if err := e.s.SetParams("acme", password.Params{Time: cheap.Time + 1, MemoryKiB: cheap.MemoryKiB, Threads: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.s.Status("acme", "alice"); err != nil || st.Current {
+		t.Errorf("after new parameters: %+v %v", st, err)
+	}
+	if st, err := e.s.Status("globex", "alice"); !errors.Is(err, password.ErrNoPassword) {
+		t.Errorf("other tenant: %+v %v", st, err)
+	}
+	if err := e.s.Import("acme", "bob", "pbkdf2_sha256$1000$c2FsdA$ZmFrZWZha2VmYWtlZmFrZWZha2VmYWtlZmFrZWZha2U="); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.s.Status("acme", "bob"); err != nil || st.Algorithm != password.PBKDF2 || st.Digest != "sha256" || !st.Imported {
+		t.Errorf("imported PBKDF2: %+v %v", st, err)
+	}
+	put := func(v string, parts ...string) {
+		t.Helper()
+		if _, err := e.ts.Update(tenant.In("acme"), func(tx *tenant.Tx) error {
+			return tx.Put(storage.SpaceDirectory, []byte(v), parts...)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(`{"hash":"$2a$05$short"}`, directory.PasswordRow, "alice")
+	if _, err := e.s.Status("acme", "alice"); !errors.Is(err, password.ErrInvalid) {
+		t.Errorf("malformed stored hash: %v", err)
+	}
+	put(`{"time":"x"}`, directory.PasswordParamsRow)
+	if _, err := e.s.Status("acme", "bob"); !errors.Is(err, password.ErrInvalid) {
+		t.Errorf("corrupt parameters: %v", err)
 	}
 }
 

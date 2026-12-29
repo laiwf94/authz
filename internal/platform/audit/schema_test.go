@@ -71,6 +71,10 @@ func mixedEvents() []struct {
 			OrgInvitationAccepted{ID: "0f", Provider: "corp", Email: "bob@example.com", Roles: []string{"dev"}}},
 		{Envelope{Tenant: "acme/eng", Subject: "invitation", Action: "org_invitation.accept", Decision: Deny},
 			OrgRequestRejected{Kind: "accept", Reason: "invalid_token"}},
+		{Envelope{Tenant: "acme", Actor: "admin", Subject: "group:eng", Action: "directory_member.add"},
+			DirectoryWritten{Kind: "member", ID: "eng", Op: "add", Member: "user:u1"}},
+		{Envelope{Tenant: "acme", Actor: "admin", Subject: "user:u1", Action: "directory_password.import", Decision: Deny},
+			DirectoryRequestRejected{Kind: "password", ID: "u1", Op: "import", Reason: "invalid_argument", Error: "password: unsupported hash format"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }
