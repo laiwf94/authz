@@ -321,6 +321,10 @@ func TestFollowerSettings(t *testing.T) {
 	if err := load("AUTHZ_MCP_FOLLOW", "https://leader.example:8080/", "AUTHZ_MCP_REPLICATION_KEYS", replKey); err != nil {
 		t.Fatalf("a follower: %v", err)
 	}
+	// A follower may keep its copy on disk.
+	if err := load("AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey, "AUTHZ_MCP_DATA_DIR", filepath.Join(s.dir, "data")); err != nil {
+		t.Fatalf("a follower on disk: %v", err)
+	}
 	for want, kv := range map[string][]string{
 		"AUTHZ_MCP_REPLICATION_KEYS: is required with AUTHZ_MCP_FOLLOW":   {"AUTHZ_MCP_FOLLOW", "http://leader:8080"},
 		"AUTHZ_MCP_FOLLOW: \"ftp://leader\" must be an http or https URL": {"AUTHZ_MCP_FOLLOW", "ftp://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey},
@@ -328,8 +332,6 @@ func TestFollowerSettings(t *testing.T) {
 		"must not have a query":                                           {"AUTHZ_MCP_FOLLOW", "http://leader/?x=1", "AUTHZ_MCP_REPLICATION_KEYS", replKey},
 		"has no host":                                                     {"AUTHZ_MCP_FOLLOW", "http:///x", "AUTHZ_MCP_REPLICATION_KEYS", replKey},
 		"is not a URL":                                                    {"AUTHZ_MCP_FOLLOW", "http://[::1", "AUTHZ_MCP_REPLICATION_KEYS", replKey},
-		"AUTHZ_MCP_DATA_DIR: a follower keeps its copy": {"AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey,
-			"AUTHZ_MCP_DATA_DIR", filepath.Join(s.dir, "data")},
 		"AUTHZ_MCP_FOLLOW_MAX_LAG: must be 0s (no limit) or at least 2s": {"AUTHZ_MCP_FOLLOW", "http://leader", "AUTHZ_MCP_REPLICATION_KEYS", replKey,
 			"AUTHZ_MCP_FOLLOW_MAX_LAG", "1500ms"},
 		"AUTHZ_MCP_FOLLOW_MAX_LAG: only a follower lags behind a leader; it needs AUTHZ_MCP_FOLLOW": {"AUTHZ_MCP_FOLLOW_MAX_LAG", "30s"},
@@ -399,7 +401,7 @@ func TestStartFollowerOverOtherStores(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	serve := func(m storage.MVCC) string {
 		t.Helper()
-		repl, err := newReplicationServer(m, []string{replKey}, log)
+		repl, err := newReplicationServer(m, nil, []string{replKey}, log)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +411,7 @@ func TestStartFollowerOverOtherStores(t *testing.T) {
 	}
 	empty := memstore.New()
 	defer empty.Close()
-	if _, err := startFollower(t.Context(), serve(empty), replKey, approval.Config{}, log); err == nil ||
+	if _, err := startFollower(t.Context(), serve(empty), replKey, "", approval.Config{}, log); err == nil ||
 		!strings.Contains(err.Error(), "has not been opened by authz mcp with data_dir") {
 		t.Fatalf("a store without the default tenant: %v", err)
 	}
@@ -428,14 +430,14 @@ func TestStartFollowerOverOtherStores(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := startFollower(t.Context(), serve(m), replKey, approval.Config{}, log); err == nil ||
+		if _, err := startFollower(t.Context(), serve(m), replKey, "", approval.Config{}, log); err == nil ||
 			!strings.Contains(err.Error(), "damaged") {
 			t.Fatalf("a store with a damaged row in space %d: %v", sp, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := startFollower(ctx, serve(empty), replKey, approval.Config{}, log); !errors.Is(err, context.Canceled) {
+	if _, err := startFollower(ctx, serve(empty), replKey, "", approval.Config{}, log); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled start: %v", err)
 	}
 }

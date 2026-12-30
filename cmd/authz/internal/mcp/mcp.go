@@ -14,6 +14,7 @@
 //	authz mcp token hash < key                 print the SHA-256 of a static key read from stdin
 //	authz mcp token mint -sub ID [-owner NAME] [-scope "a b"] [-ttl 15m]
 //	                                           print a signed token (needs the config and signing keys)
+//	authz mcp promote [-config FILE] [-leader URL]  promote a stopped follower's copy on disk (promote.go)
 //
 // "authz mcp serve -config file" (or AUTHZ_CONFIG=file) starts the gateway
 // from the mcp section of the platform configuration file instead, and
@@ -59,7 +60,9 @@
 //	                          AUTHZ_MCP_FOLLOW           the agent base URL of such a leader: the gateway is its follower,
 //	                                                     serves agents from a copy of its pins and approvals and sends their
 //	                                                     writes to it, presenting the first replication key, and counts
-//	                                                     rate limits and quotas on it (see follower.go and limits.go)
+//	                                                     rate limits and quotas on it (see follower.go and limits.go);
+//	                                                     with AUTHZ_MCP_DATA_DIR it keeps its copy on disk, which
+//	                                                     "authz mcp promote" can promote (see promote.go)
 //	                          AUTHZ_MCP_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
 //	                                                     /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 //	TOOLGATE_SIGNING_KEYS     AUTHZ_MCP_SIGNING_KEYS     kid=<64 hex>[,kid=<64 hex>...] for signed agent tokens; the first signs new tokens
@@ -143,8 +146,11 @@ const usage = `usage: authz mcp [serve]
        authz mcp policy test [-v] POLICY CASES
        authz mcp policy explain [-json] POLICY CALL
        authz mcp token new | hash | mint -sub ID [-owner NAME] [-scope "a b"] [-ttl 15m]
+       authz mcp promote [-config file] [-leader url]
 
 Runs the MCP gateway (formerly toolgate) with no arguments or "serve".
+"promote" makes a stopped follower's copy on disk the leader and fences
+the old leader; "authz mcp promote -h" says how.
 
   -config file  read the mcp section of the platform configuration file
                 (default: $AUTHZ_CONFIG); the serve and gateway sections are
@@ -212,7 +218,10 @@ different values is an error:
                                                        approvals, sending new pins, approval requests
                                                        and grants used to it, and presenting the first
                                                        replication key; decisions and tool approvals
-                                                       are refused on this admin API (409)
+                                                       are refused on this admin API (409). With
+                                                       AUTHZ_MCP_DATA_DIR it keeps its copy on disk, so
+                                                       a restart streams on from it and "authz mcp
+                                                       promote" can make it the leader
                             AUTHZ_MCP_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may
                                                        be before the admin /readyz answers 503
                                                        (default 0s: no limit; otherwise at least 2s)
@@ -297,6 +306,11 @@ func runAs(ctx context.Context, prog string, args []string, getenv func(string) 
 	if len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		fmt.Fprintf(stderr, "%[1]s: flag %[2]s is not defined; flags follow the subcommand (\"%[1]s token mint -sub ID\")\n%[3]s", prog, args[0], usageFor(prog))
 		return 2
+	}
+	if len(args) > 0 && args[0] == "promote" {
+		// Before the names are merged: a file replaces the TOOLGATE_
+		// variables, as for serve.
+		return promoteCmd(ctx, prog, args[1:], getenv, stdout, stderr)
 	}
 	if len(args) == 0 || args[0] == "serve" {
 		path, code, ok := serveArgs(prog, args, getenv, stderr)
@@ -774,7 +788,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		// A follower's pins and approvals are its leader's, read from a
 		// copy of the leader's store; state_dir keeps only the static
 		// keys.
-		follower, err = startFollower(ctx, cfg.follow, cfg.replKeys[0], gc.ApprovalStoreConfig(time.Now), log)
+		follower, err = startFollower(ctx, cfg.follow, cfg.replKeys[0], cfg.dataDir, gc.ApprovalStoreConfig(time.Now), log)
 		if err != nil {
 			return err
 		}
@@ -787,7 +801,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		defer ds.close()
 		pinStore, approvals, approvalPath = ds.pins, ds.approvals, ""
 		if len(cfg.replKeys) > 0 {
-			if repl, err = newReplicationServer(ds.m, cfg.replKeys, log); err != nil {
+			if repl, err = newReplicationServer(ds.m, ds.fence, cfg.replKeys, log); err != nil {
 				return err
 			}
 			defer repl.Close()
@@ -848,8 +862,14 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	var stopped <-chan struct{} // a follower's stream stopping
 	readyz := gw.ReadyHandler()
 	switch {
-	case repl != nil:
-		agent = leaderHandler(agent, repl, ds, gw.LocalCounters(), log)
+	case ds != nil:
+		// A leader on disk: once a newer epoch fences it, it refuses
+		// agents and writes and fails readiness.
+		agent = fencedAgent(agent, ds.fence)
+		if repl != nil {
+			agent = leaderHandler(agent, repl, ds, gw.LocalCounters(), log)
+		}
+		admin, readyz = fencedAdmin(admin, ds.fence), leaderReady(readyz, ds)
 	case follower != nil:
 		admin, stopped = followerAdmin(admin, follower.leader), follower.done()
 		follower.run.Follower().Lag().Register(reg, "toolgate")
@@ -875,7 +895,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 		"policy", pol.Current().Hash, "audit_records", n, "audit_head", head, "upstreams", len(gc.Upstreams), "issuers", len(gc.Issuers)}
 	switch {
 	case repl != nil:
-		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath, "epoch", ds.fence.Epoch().Epoch)
 	case follower != nil:
 		attrs = append(attrs, "role", "follower", "leader", follower.leader, "revision", uint64(follower.revision()),
 			"follow_max_lag", cfg.maxLag.String())
@@ -887,6 +907,16 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 
 	if cfg.poll > 0 {
 		go pol.Watch(bg, cfg.poll)
+	}
+	if ds != nil {
+		// Calls waiting for an approval on a fenced leader would never
+		// be decided here: they answer "pending" at once, and the agent
+		// resumes on the new leader.
+		go watchFence(bg, ds.fence, func(by uint64) {
+			log.Warn("this leader was fenced by a newer epoch promoted elsewhere; refusing agents and writes",
+				"epoch", ds.fence.Epoch().Epoch, "fenced_by", by)
+			gw.EndWaits()
+		})
 	}
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)

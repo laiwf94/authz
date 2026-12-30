@@ -304,6 +304,22 @@ $ AUTHZ_MCP_DATA_DIR=/var/lib/mcp AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp      
 $ AUTHZ_MCP_FOLLOW=https://mcp.example.com AUTHZ_MCP_REPLICATION_KEYS=$RK authz mcp   # follower
 ```
 
+An MCP follower given `AUTHZ_MCP_DATA_DIR` keeps its copy on disk, so a
+restart streams on from where it stopped, and it can be promoted as the
+other followers can. Stop it and run `authz mcp promote` with its
+configuration, then start `authz mcp` on the same data directory without
+`AUTHZ_MCP_FOLLOW`: it leads with every pin, quarantine, approval request
+and unused grant its copy held. The old leader, once fenced, answers
+agents, approval decisions, definition approvals and its followers' writes
+with `503` and code `fenced`, ends the approval waits it holds so agents
+retry elsewhere, and its admin `/readyz` answers `503` with status
+`fenced`, also after a restart.
+
+```console
+$ AUTHZ_MCP_FOLLOW=https://mcp.example.com AUTHZ_MCP_REPLICATION_KEYS=$RK \
+  AUTHZ_MCP_DATA_DIR=/var/lib/mcp-follower authz mcp promote
+```
+
 `authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
 the address in `AUTHZ_URL` (default `http://localhost:8080`):
 

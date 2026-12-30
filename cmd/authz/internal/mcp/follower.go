@@ -16,19 +16,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/agents/approval"
 	"github.com/laiwf94/authz/internal/agents/gateway"
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/pins"
+	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
+	"github.com/laiwf94/authz/internal/platform/storage/wal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
 // Followers. A follower, "authz mcp" with follow (AUTHZ_MCP_FOLLOW) set to
 // its leader's agent base URL and the first of replication_keys, streams
-// the leader's disk store (ReplicationPath) into a copy in memory, opens
+// the leader's disk store (ReplicationPath) into a copy, in memory or, with
+// data_dir, on disk (promote.go says how such a copy is promoted), opens
 // the pins and approvals in it as a follower's (pins.OpenFollower,
 // approval.OpenFollower), and serves agents from them:
 //
@@ -129,7 +133,11 @@ const codeTooMany = "too_many"
 
 // leaderHandler serves the replication stream and the followers' writes
 // in front of the agent handler. The stream sets its own deadline for
-// every write, so the listener's write timeout does not cut it.
+// every write, so the listener's write timeout does not cut it. Once a
+// newer epoch has fenced the leader, the followers' writes and limits are
+// refused with 503 "fenced": the new leader holds the pins and approvals,
+// and a follower counts its limits on its own until it follows the new
+// leader.
 func leaderHandler(agent http.Handler, repl *replication.Server, ds *dataStore, counters gateway.Counters, log *slog.Logger) http.Handler {
 	z := &zones{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +153,10 @@ func leaderHandler(agent http.Handler, repl *replication.Server, ds *dataStore, 
 			if !repl.Authorized(r) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="replication"`)
 				replError(w, http.StatusUnauthorized, "unauthorized", "missing or unknown replication key")
+				return
+			}
+			if by, fenced := ds.fence.Fenced(); fenced {
+				replError(w, http.StatusServiceUnavailable, codeFenced, fencedMessage(ds.fence.Epoch().Epoch, by))
 				return
 			}
 			if r.URL.Path == LimitsTakePath || r.URL.Path == LimitsRefundPath {
@@ -201,6 +213,11 @@ func leaderWrite(w http.ResponseWriter, r *http.Request, ds *dataStore, log *slo
 			return
 		}
 		trusted, newly, err := ds.pins.Of(req.Kind).Observe(req.Name, req.Definition)
+		if errors.Is(err, replication.ErrFenced) {
+			by, _ := ds.fence.Fenced()
+			replError(w, http.StatusServiceUnavailable, codeFenced, fencedMessage(ds.fence.Epoch().Epoch, by))
+			return
+		}
 		if err != nil {
 			log.Error("pinning a follower's definition failed", "kind", req.Kind.String(), "name", req.Name, "error", err.Error())
 			replError(w, http.StatusServiceUnavailable, "unavailable", "the pin could not be written")
@@ -306,7 +323,9 @@ func (c *leaderClient) Observe(ctx context.Context, kind pins.Kind, name string,
 // followed is a gateway's running follower of its leader's pins and
 // approvals.
 type followed struct {
-	leader    string
+	leader string
+	// replica is the directory of the copy on disk; nil in memory.
+	replica   *diskstore.Replica
 	client    *leaderClient // the follower's writes and limits, sent to the leader
 	run       *replication.Running
 	pins      *pins.Store
@@ -319,25 +338,24 @@ type followerStores struct {
 	approvals *approval.Store
 }
 
-// startFollower streams the leader's store into a copy in memory, waits
-// until it has caught up with the leader's head as the first heartbeat
-// gave it, and opens the default tenant's pins and approvals over it as a
-// follower's. The stream runs until ctx ends or close is called, or stops
-// with an error retrying cannot fix, which done reports.
-func startFollower(ctx context.Context, follow, key string, acfg approval.Config, log *slog.Logger) (*followed, error) {
+// startFollower streams the leader's store into a copy, in memory, or on
+// disk in dataDir when it is set, waits until it has caught up with the
+// leader's head as the first heartbeat gave it, and opens the default
+// tenant's pins and approvals over it as a follower's. The stream runs
+// until ctx ends or close is called, or stops with an error retrying
+// cannot fix, which done reports.
+func startFollower(ctx context.Context, follow, key, dataDir string, acfg approval.Config, log *slog.Logger) (*followed, error) {
 	fl := &followed{leader: leaderURL(follow)}
 	client := &replication.Client{URL: fl.leader + ReplicationPath, Token: key,
 		OnRetry: func(err error, wait time.Duration) {
 			log.Warn("replication stream interrupted; reconnecting", "leader", fl.leader, "error", err.Error(), "retry_in", wait.String())
 		}}
-	restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
-		m, err := memstore.Restore(rev, items)
-		if err != nil {
-			return nil, err
-		}
-		return m, nil
+	first, replica, restore, err := openCopy(dataDir, log)
+	if err != nil {
+		return nil, fmt.Errorf("opening the follower's copy: %w", err)
 	}
-	f := replication.NewFollower(client, memstore.New(), restore)
+	fl.replica = replica
+	f := replication.NewFollower(client, first, restore)
 	var stores atomic.Pointer[followerStores]
 	takeIn := func() {
 		st := stores.Load()
@@ -360,6 +378,7 @@ func startFollower(ctx context.Context, follow, key string, acfg approval.Config
 	}})
 	if err != nil {
 		f.Store().Close()
+		fl.closeReplica()
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil, err
 		}
@@ -369,6 +388,7 @@ func startFollower(ctx context.Context, follow, key string, acfg approval.Config
 	fail := func(err error) (*followed, error) {
 		run.Stop()
 		f.Store().Close()
+		fl.closeReplica()
 		return nil, fmt.Errorf("opening the follower's pins and approvals: %w", err)
 	}
 	ts, err := tenant.New(f.View(), tenant.Options{Spaces: []storage.Space{storage.SpacePins, storage.SpaceApprovals}})
@@ -404,10 +424,56 @@ func startFollower(ctx context.Context, follow, key string, acfg approval.Config
 	return fl, nil
 }
 
-// close stops the stream and closes the copy.
+// close stops the stream, closes the copy and lets go of its directory.
 func (fl *followed) close() error {
 	fl.run.Stop()
-	return fl.run.Follower().Store().Close()
+	err := fl.run.Follower().Store().Close()
+	if rerr := fl.closeReplica(); err == nil {
+		err = rerr
+	}
+	return err
+}
+
+// replicaOptions are the disk options of a follower's copy. Its log is
+// synced in the background: what a power cut loses of the copy's last
+// moment is in the leader's stream, which the follower asks for again
+// from the revision the copy kept.
+var replicaOptions = diskstore.Options{Sync: wal.SyncInterval}
+
+// openCopy opens a follower's copy of its leader's store: a new memory
+// store when dataDir is empty, or the replica in dataDir, kept across
+// restarts, so a follower started again streams on from the revision its
+// copy holds; its restore function puts a checkpoint in a new copy.
+func openCopy(dataDir string, log *slog.Logger) (storage.MVCC, *diskstore.Replica, func(storage.Revision, iter.Seq2[storage.Item, error]) (storage.MVCC, error), error) {
+	if dataDir == "" {
+		restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
+			m, err := memstore.Restore(rev, items)
+			if err != nil {
+				return nil, err
+			}
+			return m, nil
+		}
+		return memstore.New(), nil, restore, nil
+	}
+	if err := promotion.CheckLayout(dataDir, true, PromoteCommand); err != nil {
+		return nil, nil, nil, err
+	}
+	r, m, err := diskstore.OpenReplica(dataDir, replicaOptions)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	log.Info("copy of the leader's pins and approvals on disk", "data_dir", dataDir, "copy", r.Dir(), "revision", uint64(m.Head()))
+	return m, r, r.Restore, nil
+}
+
+// closeReplica lets go of the copy's directory, once the copy is closed.
+func (fl *followed) closeReplica() error {
+	if fl.replica == nil {
+		return nil
+	}
+	err := fl.replica.Close()
+	fl.replica = nil
+	return err
 }
 
 // done is closed when the stream stops; err says why.
@@ -525,9 +591,6 @@ func replicationProblems(follow string, keys []string, dataDir string, maxLag ti
 	}
 	if len(keys) == 0 {
 		out = append(out, [2]string{"replication_keys", "is required with follow: the follower presents the first key to the leader"})
-	}
-	if dataDir != "" {
-		out = append(out, [2]string{"data_dir", "a follower keeps its copy of the leader's pins and approvals in memory; leave data_dir empty with follow"})
 	}
 	return out
 }

@@ -108,7 +108,7 @@ func TestFollowerLagReadiness(t *testing.T) {
 	if code, body := readyz(t, unlimited.admin); code != 200 || body["max_lag_seconds"] != nil || body["lag_seconds"] == nil {
 		t.Fatalf("/readyz of a follower without a limit: %d %v", code, body)
 	}
-	if code, body := readyz(t, lead.admin); code != 200 || body["role"] != nil || body["lag_seconds"] != nil {
+	if code, body := readyz(t, lead.admin); code != 200 || body["role"] != "leader" || body["epoch"] != float64(0) || body["lag_seconds"] != nil {
 		t.Fatalf("/readyz of the leader: %d %v", code, body)
 	}
 	m := adminMetrics(t, limited.admin)

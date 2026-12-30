@@ -1728,8 +1728,8 @@ requests, `TestDataDirFailures` damaged files, and `pins.TestCopyTo*` and
 
 `authz mcp` with `follow` (`AUTHZ_MCP_FOLLOW`), the agent base URL of an
 mcp leader, and `replication_keys`, whose first key it presents, is a
-follower (#95). It streams the leader's disk store into a copy in memory
-with `replication.Follower`, as the gateway's followers do, and opens the
+follower (#95). It streams the leader's disk store into a copy, in memory
+or with `data_dir` on disk, with `replication.Follower`, as the gateway's followers do, and opens the
 default tenant's pins and approvals in it with `pins.OpenFollower` and
 `approval.OpenFollower`. Every batch the stream applies is taken in by
 both stores' `Sync`, which reads the scope's change feed
@@ -1786,8 +1786,8 @@ own stores, under their locks, and answers with its head:
   reload, audit export and static keys stay each gateway's own.
 
 The write endpoints take POST with a replication key, like the stream.
-A follower needs `replication_keys` and no `data_dir`; `state_dir`, if
-set, holds only its static keys. A stream the leader refuses for good
+A follower needs `replication_keys`; `state_dir`, if set, holds only its
+static keys, and `data_dir` keeps its copy on disk (below). A stream the leader refuses for good
 (a wrong key, a copy ahead of the leader) stops the follower, which exits
 with an error rather than serve a copy that no longer moves.
 
@@ -1813,6 +1813,44 @@ stops the leader to see the follower count on its own;
 every answer the follower falls back on, the refunds and the leader's
 refusals, and `gateway.TestCallsCountThroughCounters` which take each
 refusal names.
+
+**Copies on disk and promotion.** A follower given `data_dir` keeps its
+copy in a replica directory (`diskstore.OpenReplica`, log synced in the
+background), as the gateway's followers do, so a restart streams on from
+the revision the copy kept. A leader with `data_dir` opens its store with
+`promotion.OpenLeader`, and the pins and approvals write through its
+`replication.Fence`; the replication server answers fence requests
+(`POST /v1/replication?fence=<epoch>`). `authz mcp promote` is the
+gateway's promote for the mcp gateway: it reads the stopped follower's
+configuration (the mcp section of `-config`, or the `TOOLGATE_` and
+`AUTHZ_MCP_` variables), holds the replica's lock, commits
+`replication.Promote` to the copy, writes `data_dir/PROMOTED` and sends
+the epoch to `follow` or `-leader`, with the same JSON answer and exit
+codes. `authz mcp` without `follow` then leads from the promoted copy in
+place, with its pins, quarantines, requests and unused grants. The
+layouts are kept apart as for the gateway (`promotion.CheckLayout`).
+
+Once a newer epoch fences a leader, every write it would make is lost
+or counted apart from the other gateways, so it refuses them all with
+`503` and code `fenced`: agents' requests to `/mcp`, the followers'
+pin, approval and limit endpoints, and the admin API's decisions and
+approvals of definitions. Its reads, explain, policy reload, audit export
+and static keys are each gateway's own and are answered, and `/healthz`
+stays `200`. A watcher sees the fence within 250 ms and ends the approval
+waits it holds (`Gateway.EndWaits`), so those calls answer pending and
+the agent resumes on the new leader. Its admin `/readyz` adds `role`,
+`epoch` and `revision` to the gateway's own, and answers `503` with
+status `fenced` and `fenced_by`. The fence marker is in the store, so a
+restart comes back fenced. A follower of the old leader falls back to
+counting its limits in its own memory until it follows the new leader.
+`TestMCPPromote` runs a leader and two followers on disk: one is
+restarted and streams on from its copy, the leader grants a request, the
+follower is promoted while the old leader opens a request only the other
+follower sees, and the old leader is fenced before and after a restart.
+The new leader runs the granted call and lacks the late request; the
+other follower, pointed at it, restores a checkpoint and follows its
+decisions. `TestMCPPromoteUnfenced`, `TestMCPPromoteRefuses`,
+`TestMCPPromoteConfigFile` and `TestWatchFence` cover the rest.
 
 ## One binary (authz serve)
 

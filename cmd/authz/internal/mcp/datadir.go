@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/agents/approval"
 	"github.com/laiwf94/authz/internal/agents/pins"
-	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/tenant"
@@ -34,6 +34,12 @@ import (
 // is a leader: it serves the disk store to followers at ReplicationPath on
 // its agent listener (internal/platform/replication), to callers that
 // present one of the keys as their bearer token.
+//
+// The disk store is opened with promotion.OpenLeader: the data directory
+// holds the gateway's own store, or a follower's copy that "authz mcp
+// promote" promoted (promote.go). Every write goes through the store's
+// replication.Fence, so once a newer epoch has fenced the leader its
+// writes fail, also after a restart.
 
 // ReplicationPath is where a leader serves its replication stream and
 // checkpoints, the path every leader of the platform uses.
@@ -50,7 +56,13 @@ const importedSuffix = ".imported"
 // dataStore is the disk store under data_dir and the stores the gateway
 // keeps in it.
 type dataStore struct {
-	m         *diskstore.Store
+	// m is the disk store itself, which the replication server serves.
+	m storage.MVCC
+	// fence guards m: the stores write through fence.Store(), so once a
+	// newer epoch promoted elsewhere fences this leader their writes
+	// fail with replication.ErrFenced.
+	fence     *replication.Fence
+	leader    *promotion.Leader
 	ts        *tenant.Store
 	pins      *pins.Store
 	approvals *approval.Store
@@ -62,21 +74,32 @@ type dataStore struct {
 // the approval store.
 func openDataStore(dir, stateDir string, acfg approval.Config, log *slog.Logger) (*dataStore, error) {
 	start := time.Now()
-	m, err := diskstore.Open(dir, diskstore.Options{})
+	if err := promotion.CheckLayout(dir, false, PromoteCommand); err != nil {
+		return nil, fmt.Errorf("data directory: %w", err)
+	}
+	leader, err := promotion.OpenLeader(dir)
 	if err != nil {
 		return nil, fmt.Errorf("data directory: %w", err)
 	}
-	ds := &dataStore{m: m}
+	ds := &dataStore{m: leader.Disk, fence: leader.Fence, leader: leader}
 	if err := ds.open(stateDir, acfg, log); err != nil {
 		return nil, errors.Join(err, ds.close())
 	}
-	log.Info("pins and approvals on disk", "data_dir", dir, "open_seconds", time.Since(start).Seconds(),
-		"pins", len(ds.pins.List())+len(ds.pins.Prompts().List()), "approvals", len(ds.approvals.List()))
+	attrs := []any{"data_dir", dir, "revision", uint64(ds.m.Head()), "epoch", ds.fence.Epoch().Epoch}
+	if leader.Promoted {
+		attrs = append(attrs, "promoted_copy", true)
+	}
+	log.Info("pins and approvals on disk", append(attrs, "open_seconds", time.Since(start).Seconds(),
+		"pins", len(ds.pins.List())+len(ds.pins.Prompts().List()), "approvals", len(ds.approvals.List()))...)
+	if by, ok := ds.fence.Fenced(); ok {
+		log.Warn("this leader was fenced by a newer epoch promoted elsewhere; it refuses agents and writes",
+			"epoch", ds.fence.Epoch().Epoch, "fenced_by", by)
+	}
 	return ds, nil
 }
 
 func (ds *dataStore) open(stateDir string, acfg approval.Config, log *slog.Logger) error {
-	ts, err := tenant.New(ds.m, tenant.Options{Spaces: []storage.Space{storage.SpacePins, storage.SpaceApprovals}})
+	ts, err := tenant.New(ds.fence.Store(), tenant.Options{Spaces: []storage.Space{storage.SpacePins, storage.SpaceApprovals}})
 	if err != nil {
 		return fmt.Errorf("data directory: %w", err)
 	}
@@ -163,10 +186,12 @@ func (ds *dataStore) close() error {
 	if ds.pins != nil {
 		err = errors.Join(err, ds.pins.Close())
 	}
-	return errors.Join(err, ds.m.Close())
+	return errors.Join(err, ds.leader.Close())
 }
 
-// newReplicationServer serves m to followers presenting one of keys.
-func newReplicationServer(m storage.MVCC, keys []string, log *slog.Logger) (*replication.Server, error) {
-	return replication.NewServer(replication.ServerOptions{Source: m, Tokens: keys, Logger: log.With("component", "replication")})
+// newReplicationServer serves m to followers presenting one of keys,
+// guarded by the leader's fence: a fence request or a follower of a newer
+// epoch fences it.
+func newReplicationServer(m storage.MVCC, fence *replication.Fence, keys []string, log *slog.Logger) (*replication.Server, error) {
+	return replication.NewServer(replication.ServerOptions{Source: m, Fence: fence, Tokens: keys, Logger: log.With("component", "replication")})
 }
