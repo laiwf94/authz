@@ -371,7 +371,9 @@ func TestHistoryCountsImportsSetsAndRemovals(t *testing.T) {
 		}
 	}
 	row, _ := historyRow(t, e, "acme", "alice")
-	if strings.Count(row, "$2") != 1 || strings.Count(row, "$argon2id$") != 1 {
+	// Each hash is a JSON string: count where they start, since a bcrypt
+	// salt can itself begin with "2" (#311).
+	if strings.Count(row, `"$2`) != 1 || strings.Count(row, `"$argon2id$`) != 1 {
 		t.Errorf("history row: %s", row)
 	}
 	// A rehash at sign-in replaces the hash, not the password: nothing
