@@ -42,8 +42,8 @@ import (
 
 // Limits on a policy document.
 const (
-	MaxBytes         = 1 << 20
-	MaxRules         = 1000
+	MaxBytes         = 4 << 20
+	MaxRules         = 10000
 	MaxSelectorItems = 256
 )
 
@@ -166,6 +166,10 @@ type Policy struct {
 	byUpstream map[string][]int
 	wildcard   []int // rules that apply to every upstream
 	checks     bool  // some rule has a relationship check
+	// index finds the tool rules that can apply to a call (index.go).
+	index     *toolIndex
+	toolRules []int // the indexes of the tool rules, in file order
+	filters   *filterCache
 }
 
 // NamedUpstreams lists, sorted, the upstreams that some rule names (not
@@ -270,6 +274,12 @@ func Parse(src []byte) (*Policy, error) {
 	for u, idx := range p.byUpstream {
 		p.byUpstream[u] = mergeSorted(idx, p.wildcard)
 	}
+	for i, r := range p.Rules {
+		if len(r.tools) > 0 {
+			p.toolRules = append(p.toolRules, i)
+		}
+	}
+	p.index, p.filters = buildToolIndex(p.Rules), &filterCache{}
 	return p, nil
 }
 
@@ -501,9 +511,20 @@ func (p *Policy) decideAt(ctx context.Context, now time.Time, s Subject, upstrea
 
 func (p *Policy) decide(k *checker, in *condInput, s Subject, upstream, tool string, args any) Decision {
 	// Every k.tr test guards what only an explanation needs, so that
-	// deciding a call builds no reasons it does not return.
-	cands := p.candidates(upstream)
-	for _, i := range cands {
+	// deciding a call builds no reasons it does not return. An explanation
+	// walks every rule of the upstream, to say why each did not match; a
+	// decision walks only the rules the index finds (index.go).
+	var cands candidates
+	if k.tr != nil {
+		cands.walkAll(p.candidates(upstream))
+	} else {
+		p.toolCandidates(&cands, s, upstream, tool)
+	}
+	for {
+		i, ok := cands.next()
+		if !ok {
+			break
+		}
 		r := p.Rules[i]
 		if r.Effect != Deny {
 			continue
@@ -572,7 +593,12 @@ func (p *Policy) decide(k *checker, in *condInput, s Subject, upstream, tool str
 	var constraintKind constraintKind
 	var unavailable *Rule
 	var unavailableErr error
-	for _, i := range cands {
+	cands.rewind()
+	for {
+		i, ok := cands.next()
+		if !ok {
+			break
+		}
 		r := p.Rules[i]
 		if r.Effect != Allow {
 			continue
@@ -660,10 +686,25 @@ func checkWhy(t CheckTrace) string {
 // Visible reports whether a tool should appear in the subject's tools/list:
 // some allow rule could permit a call to it, and no deny rule without an
 // argument schema or a relationship check forbids every call to it. It
-// never asks the engine.
+// never asks the engine. The first call for an agent builds its list
+// filter, which answers the rest (index.go).
 func (p *Policy) Visible(s Subject, upstream, tool string) bool {
+	if f := p.listFilter(s); !f.big {
+		return f.visible(upstream, tool)
+	}
+	return p.visibleByRules(s, upstream, tool)
+}
+
+// visibleByRules is Visible over the rules the index finds.
+func (p *Policy) visibleByRules(s Subject, upstream, tool string) bool {
 	visible := false
-	for _, i := range p.candidates(upstream) {
+	var cands candidates
+	p.toolCandidates(&cands, s, upstream, tool)
+	for {
+		i, ok := cands.next()
+		if !ok {
+			break
+		}
 		r := p.Rules[i]
 		if !r.matchesSubject(s) || !r.matchesTool(tool) {
 			continue

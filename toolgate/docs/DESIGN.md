@@ -361,10 +361,69 @@ passes. A case naming a rule the policy does not define fails, so renaming a
 rule cannot leave cases checking nothing. The command exits 1 when a case
 fails and 2 when a file does not parse.
 
-Rules are indexed by upstream at compile time (rules
-naming `"*"` are merged into each upstream's list in file order), so a
-decision scans only rules that can apply. A 200-rule policy decides in about
-0.3 µs plus argument validation.
+A policy holds up to 10,000 rules (4 MiB), and a decision does not walk
+them all. At compile time the tool rules are indexed three ways, each list
+in file order (`internal/agents/policy/index.go`):
+
+- by upstream: the rules naming it, merged with those naming `"*"`;
+- by tool: the rules naming it exactly, those naming a prefix of it
+  (`"read_*"`, looked up once for each prefix length the policy uses), and
+  those naming `"*"`;
+- by subject: the rules naming the agent, those naming one of its scopes,
+  and those naming every agent.
+
+A rule can apply to a call only if it is in all three, so a call looks up
+its lists in each dimension and walks their intersection in file order by
+leapfrogging: each dimension in turn gallops forward to the first rule the
+others might share, so a run of rules that one dimension rules out costs
+one search, not one step per rule. The rules the walk finds are tested in
+full as before, deny rules first, so the order of evaluation, and every
+decision, is what a walk over every rule gives. An upstream with 16 rules
+or fewer is walked directly, which is cheaper than the lookups. A dimension
+that would merge more than 8 lists (an agent with many scopes) is left out
+of the intersection, and the walk is then longer but still correct. Each
+index is linear in the policy's selector entries, so memory grows with the
+source, never with a product of upstreams, tools and agents.
+`TestIndexMatchesScan` and `FuzzIndexMatchesScan` decide random calls over
+random policies (overlapping agents, up to 20 scopes, prefixes of many
+lengths, `"*"` everywhere, schemas, checks, when expressions, resource and
+prompt rules) both ways and require equal decisions, checks included.
+
+`tools/list` asks `Visible` once per tool for one agent. Visibility does not
+depend on rule order, so the first ask builds the agent's list filter: per
+upstream, the names and prefixes some allow rule for the agent names, and
+those an unconditional deny rule names. Every later tool is then a few map
+lookups and allocates nothing. Filters are cached on the compiled policy by
+agent id (a change of scopes builds a new one); a filter of more than 32,768
+entries is not kept, and that agent's `Visible` walks the index instead.
+The cache holds at most 262,144 entries and starts again when it would
+exceed them; a reloaded policy starts with an empty cache.
+
+Over a 10,000-rule policy shaped like a large deployment (`tenKPolicy`: 50
+upstreams of 150 per-agent rules, 30 team rules by scope and 10 deny rules,
+then 400 operations rules and 100 deny rules on every upstream), on 4 cores
+(`BenchmarkDecide10k`, before and after the index):
+
+| Call | Walk over every rule | Indexed |
+|---|---|---|
+| allowed, exact tool | 2.9 µs | 0.35 µs |
+| allowed, by prefix | 1.3 µs | 0.31 µs |
+| allowed by scope, argument schema | 4.9 µs | 0.76 µs |
+| allowed by a rule on every upstream | 7.8 µs | 0.31 µs |
+| denied by a rule | 0.29 µs | 0.22 µs |
+| denied by a rule with a schema | 0.65 µs | 0.59 µs |
+| denied by a rule on every upstream | 1.0 µs | 0.23 µs |
+| default deny | 6.8 µs | 0.29 µs |
+| default deny, unknown upstream | 4.1 µs | 0.14 µs |
+| `Visible`, one tool | 9.7 µs | 0.07 µs |
+| `tools/list` filter over 100 tools | 953 µs | 8.2 µs |
+
+Allocations are what they were: one for an allow (its reason), one for a
+rule's denial, none for a default deny (`TestTenThousandRules`). CI holds
+every decision row to 2 µs and the allocation counts exactly. Compiling the
+policy takes about 57 ms and keeps about 9.9 MB (`BenchmarkParse10k`), most
+of it the rules' own selector maps. A 200-rule policy decides in about
+0.25 µs plus argument validation.
 
 An explanation (`authz mcp policy explain`, `POST /admin/explain`) is the
 same evaluation with a trace collector switched on, not a second evaluator
@@ -374,7 +433,7 @@ behind a nil test, so the decision of every `tools/call` builds no reason it
 does not return. `TestDecideUntracedAllocations` holds the untraced path to
 the allocations it had before the collector existed, and
 `BenchmarkExplain` compares the two: over BenchmarkEvaluate's 201-rule
-policy a decision takes about 0.4 µs (one allocation, its reason) and its
+policy a decision takes about 0.25 µs (one allocation, its reason) and its
 explanation about 9 µs, most of it the per-rule notes. When the engine runs
 in process, an explanation explains its relationship checks instead of
 checking them, so each carries the engine's trace; deciding never does.
@@ -1084,7 +1143,7 @@ pass the same checks a gateway applies to any server.
 |---|---|---|
 | Request body | 1 MiB | Read through `MaxBytesReader` before parsing |
 | JSON nesting | 64 | Bounds parser and validator recursion |
-| Policy file / rules | 1 MiB / 1000 | Bounds compile time and memory |
+| Policy file / rules | 4 MiB / 10,000 | Bounds compile time (about 60 ms) and memory (about 10 MB) |
 | Schema depth / subschemas / pattern | 32 / 2048 / 1 KiB | Bounds compile and validation cost |
 | Tools per upstream | 1000 | Bounds pin store and list size |
 | Resources per upstream / URI | 1000 / 2048 bytes | Bounds list size and the cost of matching |

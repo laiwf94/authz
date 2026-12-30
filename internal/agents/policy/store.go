@@ -135,8 +135,8 @@ func (s *Store) reloadLocked(force bool) ReloadResult {
 
 // Watch re-reads the file every interval and applies it when its contents
 // change. Comparing contents rather than size and mtime catches a same-size
-// rewrite within one mtime tick; the file is at most 1 MiB, so reading it
-// every couple of seconds costs nothing. It returns when ctx ends.
+// rewrite within one mtime tick; the file is at most 4 MiB, so reading it
+// every couple of seconds costs little. It returns when ctx ends.
 func (s *Store) Watch(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()

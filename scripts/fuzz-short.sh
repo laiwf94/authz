@@ -57,6 +57,7 @@ TARGETS=(
   "./internal/agents/policy FuzzParse 20s"
   "./internal/agents/policy FuzzCases 20s"
   "./internal/agents/policy FuzzConditions 20s"
+  "./internal/agents/policy FuzzIndexMatchesScan 20s"
   "./internal/agents/identity FuzzAuthenticate$ 20s"
   "./internal/agents/identity FuzzAuthenticateIssuers 20s"
   "./internal/agents/identity FuzzIssuerClaims 20s"
