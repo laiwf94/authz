@@ -326,3 +326,40 @@ func TestFailureOutput(t *testing.T) {
 		t.Errorf("failure of a package not failed:\n%s", b.String())
 	}
 }
+
+// TestRunMap: mapping a run's package paths keeps its failures, so a
+// report of a moved tree still shows what a failed test wrote (#309).
+func TestRunMap(t *testing.T) {
+	in := `{"Action":"pass","Package":"old/a","Test":"TestOK"}
+{"Action":"output","Package":"old/a","Test":"TestFlaky","Output":"    x_test.go:12: got 1, want 2\n"}
+{"Action":"fail","Package":"old/a","Test":"TestFlaky"}
+{"Action":"fail","Package":"old/a"}
+{"Action":"output","Package":"z/b","Output":"panic: boom\n"}
+{"Action":"fail","Package":"z/b"}
+`
+	run, err := Read(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := run.Map(func(p string) string { return strings.Replace(p, "old/", "new/", 1) })
+	if m.Cases[Case{"new/a", "TestOK"}] != Pass || m.Cases[Case{"new/a", "TestFlaky"}] != Fail || len(m.Cases) != 2 {
+		t.Errorf("cases %v", m.Cases)
+	}
+	if want := []string{"new/a", "z/b"}; !reflect.DeepEqual(m.Failed, want) {
+		t.Errorf("failed %v, want %v", m.Failed, want)
+	}
+	if len(m.Failures) != 2 || m.Failures[0].Case != (Case{"new/a", "TestFlaky"}) ||
+		!strings.Contains(m.Failures[0].Output, "got 1, want 2") || m.Failures[1].Case != (Case{"z/b", ""}) {
+		t.Fatalf("failures %+v", m.Failures)
+	}
+	var b strings.Builder
+	Compare([]Case{{"new/a", "TestOK"}}, m).Write(&b, false)
+	for _, s := range []string{"--- FAIL new/a TestFlaky", "x_test.go:12: got 1, want 2", "--- FAIL z/b (package)", "panic: boom"} {
+		if !strings.Contains(b.String(), s) {
+			t.Errorf("report lacks %q:\n%s", s, b.String())
+		}
+	}
+	if run.Cases[Case{"old/a", "TestOK"}] != Pass {
+		t.Error("Map changed the run it mapped")
+	}
+}

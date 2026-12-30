@@ -74,6 +74,25 @@ type Run struct {
 	Failures []Failure
 }
 
+// Map returns a copy of r with every package path, in its cases, failed
+// packages and failures, passed through fn: how a run of a moved tree is
+// compared with a baseline recorded before the move.
+func (r *Run) Map(fn func(string) string) *Run {
+	out := &Run{Cases: make(map[Case]Status, len(r.Cases))}
+	for c, st := range r.Cases {
+		out.Cases[Case{Package: fn(c.Package), Name: c.Name}] = st
+	}
+	for _, p := range r.Failed {
+		out.Failed = append(out.Failed, fn(p))
+	}
+	sort.Strings(out.Failed)
+	for _, f := range r.Failures {
+		f.Package = fn(f.Package)
+		out.Failures = append(out.Failures, f)
+	}
+	return out
+}
+
 // Failure is a failed test, or with an empty Name a package's own failure
 // (a panic, a timeout or a build failure), and the last MaxFailureOutput
 // bytes of its output.

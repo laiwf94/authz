@@ -83,13 +83,7 @@ func main() {
 	if err != nil {
 		fail(2, fmt.Errorf("reading go test -json: %w", err))
 	}
-	mapped := &suitecount.Run{Cases: map[suitecount.Case]suitecount.Status{}}
-	for c, s := range run.Cases {
-		mapped.Cases[suitecount.Case{Package: mapPkg(c.Package), Name: c.Name}] = s
-	}
-	for _, p := range run.Failed {
-		mapped.Failed = append(mapped.Failed, mapPkg(p))
-	}
+	mapped := run.Map(mapPkg)
 
 	if *write {
 		if len(mapped.Failed) > 0 {
