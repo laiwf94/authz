@@ -161,14 +161,16 @@ type TenantConfigRejected struct {
 }
 
 // DirectoryWritten is a change to a tenant's user directory through the
-// admin API. Kind is user, group, member or password. Envelope: tenant,
-// actor "admin", subject "user:<id>" or "group:<id>" (the group a member
-// is added to or removed from), action "directory_<kind>.<op>".
+// admin API. Kind is user, group, member, password or password_policy.
+// Envelope: tenant, actor "admin", subject "user:<id>", "group:<id>" (the
+// group a member is added to or removed from) or "tenant:<id>" (for the
+// tenant's password policy), action "directory_<kind>.<op>".
 type DirectoryWritten struct {
-	Kind string `json:"kind"` // user, group, member, password
+	Kind string `json:"kind"` // user, group, member, password, password_policy
 	ID   string `json:"id"`
 	// Op is create, update or delete for a user or a group; add or
-	// remove for a member; set, import or remove for a password.
+	// remove for a member; set, import or remove for a password; set or
+	// remove for a password policy.
 	Op string `json:"op"`
 	// Member is the member added or removed, "user:<id>" or
 	// "group:<id>".
@@ -184,7 +186,7 @@ type DirectoryRequestRejected struct {
 	Kind   string `json:"kind"`
 	ID     string `json:"id,omitempty"`
 	Op     string `json:"op"`
-	Reason string `json:"reason"` // invalid_argument, not_found, already_exists, ...
+	Reason string `json:"reason"` // invalid_argument, not_found, already_exists, password_too_short, ...
 	Error  string `json:"error,omitempty"`
 }
 

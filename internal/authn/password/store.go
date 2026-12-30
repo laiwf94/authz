@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/laiwf94/authz/internal/authn/breach"
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/platform/clock"
 	"github.com/laiwf94/authz/internal/platform/storage"
@@ -41,6 +43,13 @@ type Options struct {
 	// It bounds memory: at most MaxConcurrent times a tenant's memory
 	// parameter is in use for hashing. Zero is GOMAXPROCS.
 	MaxConcurrent int
+	// Policy is the password policy of a tenant that has not set its
+	// own; Change holds passwords to it. Zero is a policy of the default
+	// lengths that remembers no passwords.
+	Policy Policy
+	// Breach is the breached-password check Change applies. Nil checks
+	// nothing.
+	Breach *breach.Checker
 	// Clock stamps credentials. Nil is the wall clock.
 	Clock clock.Clock
 	// Random is the source of salts. Nil is crypto/rand.
@@ -54,9 +63,12 @@ type Store struct {
 	ts       *tenant.Store
 	defaults Params
 	limits   Limits
-	sem      chan struct{}
-	clk      clock.Clock
-	rand     io.Reader
+	// policyDefault is Options.Policy, resolved.
+	policyDefault Policy
+	breach        *breach.Checker
+	sem           chan struct{}
+	clk           clock.Clock
+	rand          io.Reader
 	// minMem and minWork are the tenant parameter floors; tests lower
 	// them to hash quickly.
 	minMem, minWork uint64
@@ -83,7 +95,10 @@ func newStore(ts *tenant.Store, o Options, minMem, minWork uint64) (*Store, erro
 		return nil, fmt.Errorf("%w: tenant store does not scope the directory", ErrInvalid)
 	}
 	s := &Store{ts: ts, defaults: o.Defaults, limits: o.Limits, clk: clock.Or(o.Clock), rand: o.Random,
-		minMem: minMem, minWork: minWork, wall: time.Now}
+		minMem: minMem, minWork: minWork, wall: time.Now, policyDefault: o.Policy.Resolved(), breach: o.Breach}
+	if err := o.Policy.Validate(); err != nil {
+		return nil, fmt.Errorf("default password policy: %w", err)
+	}
 	if s.defaults == (Params{}) {
 		s.defaults = DefaultParams
 	}
@@ -204,8 +219,8 @@ func (s *Store) hash(ctx context.Context, tenantID, password string, p Params) (
 // Set hashes password with tenantID's parameters and stores it as user
 // id's password, replacing any it had. The user must exist in the
 // directory (ErrNotFound). The password must be valid UTF-8 of 1 to
-// MaxLen bytes; the length, breach and history rules of the tenant's
-// password policy are the caller's to apply first.
+// MaxLen bytes. Set applies no password policy: it is for seeding and
+// tests, and Change is what a flow that lets a password be chosen calls.
 func (s *Store) Set(ctx context.Context, tenantID, id, password string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -259,6 +274,15 @@ func (s *Store) put(sc tenant.Scope, id string, c Credential) error {
 		}
 		if !ok {
 			return fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		old, had, err := getCredential(tx, id)
+		if err != nil {
+			return err
+		}
+		if had {
+			if err := s.retire(tx, id, old.Hash); err != nil {
+				return err
+			}
 		}
 		return tx.Put(storage.SpaceDirectory, b, directory.PasswordRow, id)
 	})
@@ -336,8 +360,9 @@ func (s *Store) Status(tenantID, id string) (Status, error) {
 		Current: h.Current(p), Updated: c.Updated}, nil
 }
 
-// Remove deletes user id's password. Removing a password that is not
-// set is not an error.
+// Remove deletes user id's password; its hash goes into the user's
+// password history, so it still counts against a new one. Removing a
+// password that is not set is not an error.
 func (s *Store) Remove(tenantID, id string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -347,6 +372,17 @@ func (s *Store) Remove(tenantID, id string) error {
 		return err
 	}
 	_, err = s.ts.Update(sc, func(tx *tenant.Tx) error {
+		old, had, err := getCredential(tx, id)
+		switch {
+		case errors.Is(err, ErrInvalid):
+			// A row that does not decode is removed all the same.
+		case err != nil || !had:
+			return err
+		default:
+			if err := s.retire(tx, id, old.Hash); err != nil {
+				return err
+			}
+		}
 		return tx.Delete(storage.SpaceDirectory, directory.PasswordRow, id)
 	})
 	return err

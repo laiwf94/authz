@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"reflect"
@@ -59,6 +60,9 @@ type sessionStorage struct {
 	// nil without tenants and on a follower, whose copy of the store
 	// cannot count failed sign-ins.
 	directory *server.DirectoryLogin
+	// closeBreach closes the breached-password data the directory's
+	// password store reads; nil without a directory.
+	closeBreach io.Closer
 }
 
 // sessionsOf returns the store of scope sc: sessions for the zero scope
@@ -135,6 +139,9 @@ func (s *scopeSessions) each(fn func(tenant.Scope, *session.Store)) {
 // must have closed the stores Tenancy.Sessions opened first.
 func (ss *sessionStorage) close() error {
 	err := ss.sessions.Close()
+	if ss.closeBreach != nil {
+		err = errors.Join(err, ss.closeBreach.Close())
+	}
 	if ss.closeStore != nil {
 		err = errors.Join(err, ss.closeStore())
 	}
@@ -348,7 +355,9 @@ func (ss *sessionStorage) openOrgs(keys *seal.Keyring, now func() time.Time) err
 // sign-in counters in the registry's MVCC, for password providers. It
 // needs that MVCC (a data directory or tenancy) and a leader: a follower
 // cannot count failures in its copy, so it serves no password sign-ins.
-// pw sets the passwords' argon2id defaults and hashing concurrency.
+// pw sets the passwords' argon2id defaults, hashing concurrency, the
+// default password policy and the breached-password check it applies,
+// whose file or directory stays open until close.
 func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time, pw config.Passwords) error {
 	if ss.tenants == nil || follower {
 		return nil
@@ -360,15 +369,21 @@ func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time, pw 
 	}
 	o := pw.StoreOptions()
 	o.Clock = clk
+	ck, closeBreach, err := pw.Breach.Open(nil)
+	if err != nil {
+		return err
+	}
+	o.Breach = ck
 	pws, err := password.NewStore(ss.tenants, o)
 	if err != nil {
-		return fmt.Errorf("passwords: %w", err)
+		return errors.Join(fmt.Errorf("passwords: %w", err), closeBreach.Close())
 	}
 	lo, err := lockout.New(ss.tenants, lockout.Options{Clock: clk})
 	if err != nil {
-		return fmt.Errorf("sign-in lockout: %w", err)
+		return errors.Join(fmt.Errorf("sign-in lockout: %w", err), closeBreach.Close())
 	}
 	ss.directory = &server.DirectoryLogin{Users: users, Passwords: pws, Lockout: lo}
+	ss.closeBreach = closeBreach
 	return nil
 }
 
@@ -396,6 +411,12 @@ func tenancyChanges(started, cur *config.Config) []string {
 	}
 	if started.Passwords.MaxConcurrentHashes != cur.Passwords.MaxConcurrentHashes {
 		out = append(out, "passwords.max_concurrent_hashes")
+	}
+	if started.Passwords.Policy != cur.Passwords.Policy {
+		out = append(out, "passwords.policy")
+	}
+	if started.Passwords.Breach != cur.Passwords.Breach {
+		out = append(out, "passwords.breach")
 	}
 	return out
 }

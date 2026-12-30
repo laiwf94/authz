@@ -691,8 +691,19 @@ link the roadmap issue they come from.
   - `internal/authn/breach` checks a password against breached-password
     data by k-anonymity: a local Pwned Passwords file or range directory,
     or an HTTPS range API. `passwords.breach` configures it, off by
-    default. It is not applied yet where passwords are set; that comes
-    with the password policy.
+    default.
+  - A password policy, following NIST SP 800-63B, holds every password
+    the admin API sets: a length of 8 to 128 code points by default
+    (`passwords.policy.min_length`, `max_length`), no composition rules,
+    refusal of the user's username and email address, of passwords in
+    the breached-password data, and of the user's last N passwords
+    (`history`, off by default). Each refusal answers with its reason
+    (`password_too_short`, `password_too_long`, `password_matches_user`,
+    `password_breached`, `password_reused`, or 503
+    `breach_check_unavailable` when the check fails closed) and is
+    audited with it. A tenant can have its own policy through
+    `/admin/tenants/{tenant}/password-policy`. Registration and reset
+    in week 9 call the same `password.Store.Change`.
   - The directory admin API, under `/admin/tenants/{tenant}/users` and
     `/groups`, creates, reads, changes, lists and deletes users and
     groups. It manages group members, and sets, imports or removes a
@@ -704,7 +715,8 @@ link the roadmap issue they come from.
     `BenchmarkPasswordLogin` holds a sign-in under 500 ms in CI.
     `TestDirectoryEndToEnd` runs users, nested groups, a password
     sign-in and the rehash of an imported bcrypt hash through the
-    binary, across a restart and a change of parameters.
+    binary, across a restart and a change of parameters, and the
+    password policy with a local breach file.
 
 ### Agent gateway (agents)
 

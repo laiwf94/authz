@@ -264,7 +264,8 @@ required when `WICKET_ADMIN_TOKEN` is set):
 | `DELETE /admin/tenants/{tenant}/orgs/{org}/invitations/{id}` | Revoke an invitation; an accepted one is 409 `already_accepted`. |
 | `GET`, `POST /admin/tenants/{tenant}/users` | A page of the tenant's directory users (`?after=&limit=`), or create one, with its `password` or an imported `password_hash` ([docs/DIRECTORY.md](../docs/DIRECTORY.md#managing-users-and-groups)). |
 | `GET`, `PATCH`, `DELETE /admin/tenants/{tenant}/users/{id}` | One user with its groups and how its password is stored; change the members the body names; delete it with its password and memberships. |
-| `PUT`, `DELETE /admin/tenants/{tenant}/users/{id}/password` `{"password"}` or `{"hash"}` | Set or import the user's password, or remove it. |
+| `PUT`, `DELETE /admin/tenants/{tenant}/users/{id}/password` `{"password"}` or `{"hash"}` | Set (held to the tenant's password policy) or import the user's password, or remove it. |
+| `GET`, `PUT`, `DELETE /admin/tenants/{tenant}/password-policy` | The tenant's password policy (length, history; [docs/DIRECTORY.md](../docs/DIRECTORY.md#password-policy)): read it, give the tenant its own, or go back to `passwords.policy`. |
 | `GET`, `POST /admin/tenants/{tenant}/groups`; `GET`, `DELETE .../groups/{id}` | The directory's groups: list, create, one with its direct members, delete. |
 | `PUT`, `DELETE /admin/tenants/{tenant}/groups/{id}/members/{user or group}/{member}` | Add a user or a nested group to a group, or remove it. |
 | `GET /metrics` | Prometheus metrics. |

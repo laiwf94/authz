@@ -1139,3 +1139,48 @@ func TestHasUser(t *testing.T) {
 		t.Error("deleted user still there")
 	}
 }
+
+// TestUserIn reads a user's record in a caller's transaction, and
+// DeleteUser takes the user's password history with it.
+func TestUserIn(t *testing.T) {
+	e := newEnv(t, nil)
+	e.user(t, "acme", directory.User{ID: "alice", Username: "Alice", Email: "Alice@Example.com"})
+	in := func(tn, id string) (directory.User, error) {
+		t.Helper()
+		var (
+			u   directory.User
+			err error
+		)
+		if verr := e.ts.View(tenant.In(tn), func(tx *tenant.Tx) error {
+			u, err = directory.UserIn(tx, id)
+			return nil
+		}); verr != nil {
+			t.Fatal(verr)
+		}
+		return u, err
+	}
+	if u, err := in("acme", "alice"); err != nil || u.Username != "alice" || u.Email != "alice@example.com" {
+		t.Errorf("UserIn = %+v, %v", u, err)
+	}
+	for _, tc := range [][2]string{{"acme", "bob"}, {"globex", "alice"}} {
+		if _, err := in(tc[0], tc[1]); !errors.Is(err, directory.ErrNotFound) {
+			t.Errorf("UserIn(%s, %s): %v", tc[0], tc[1], err)
+		}
+	}
+	if _, err := e.ts.Update(tenant.In("acme"), func(tx *tenant.Tx) error {
+		return tx.Put(storage.SpaceDirectory, []byte(`{"hashes":[]}`), directory.PasswordHistoryRow, "alice")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.DeleteUser("acme", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ts.View(tenant.In("acme"), func(tx *tenant.Tx) error {
+		if _, ok, err := tx.Get(storage.SpaceDirectory, directory.PasswordHistoryRow, "alice"); err != nil || ok {
+			t.Errorf("password history after DeleteUser: %v, %v", ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

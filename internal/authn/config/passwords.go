@@ -28,6 +28,9 @@ const (
 // Passwords configures the passwords of directory users
 // (docs/DIRECTORY.md).
 type Passwords struct {
+	// Policy is the password policy of tenants that have not set their
+	// own: what a new password must meet wherever one is chosen.
+	Policy Policy `json:"policy"`
 	// Breach refuses passwords found in breached password data. Off
 	// unless it names a source.
 	Breach Breach `json:"breach"`
@@ -90,9 +93,44 @@ func (a Argon2id) validate(pc *Result) {
 	}
 }
 
-// StoreOptions are p's settings of a password store.
+// StoreOptions are p's settings of a password store. The breached
+// password check, which opens files, is Breach.Open's.
 func (p Passwords) StoreOptions() password.Options {
-	return password.Options{Defaults: p.Argon2id.Params(), MaxConcurrent: p.MaxConcurrentHashes}
+	return password.Options{Defaults: p.Argon2id.Params(), MaxConcurrent: p.MaxConcurrentHashes, Policy: p.Policy.Policy()}
+}
+
+// Policy is the password policy (password.Policy): zero lengths are 8
+// and 128 code points, and zero history remembers no passwords.
+type Policy struct {
+	// MinLength and MaxLength bound a password's length in Unicode code
+	// points.
+	MinLength int `json:"min_length"`
+	MaxLength int `json:"max_length"`
+	// History is how many of a user's passwords, the current one
+	// included, a new one may not repeat.
+	History int `json:"history"`
+}
+
+// Policy is p as a password.Policy.
+func (p Policy) Policy() password.Policy {
+	return password.Policy{MinLength: p.MinLength, MaxLength: p.MaxLength, History: p.History}
+}
+
+func (p Policy) validate(pc *Result) {
+	const path = "$.passwords.policy"
+	r := p.Policy().Resolved()
+	switch {
+	case p.MinLength < 0 || p.MinLength > password.MaxMaxLength:
+		pc.Errorf(path+".min_length", "must be between 1 and %d", password.MaxMaxLength)
+	case p.MaxLength != 0 && (p.MaxLength < password.MinMaxLength || p.MaxLength > password.MaxMaxLength):
+		pc.Errorf(path+".max_length", "must be between %d and %d (NIST SP 800-63B asks that at least 64 characters be allowed)",
+			password.MinMaxLength, password.MaxMaxLength)
+	case r.MinLength > r.MaxLength:
+		pc.Errorf(path+".min_length", "must not be above max_length (%d)", r.MaxLength)
+	}
+	if p.History < 0 || p.History > password.MaxHistory {
+		pc.Errorf(path+".history", "must be between 0 and %d", password.MaxHistory)
+	}
 }
 
 // Lockout is how failed password sign-ins are throttled (package
@@ -194,6 +232,7 @@ func (b Breach) Enabled() bool { return b.File != "" || b.Dir != "" || b.URL != 
 func (b Breach) set() bool { return b != Breach{} }
 
 func (c *Config) validatePasswords(pc *Result) {
+	c.Passwords.Policy.validate(pc)
 	c.Passwords.Lockout.validate(pc)
 	c.Passwords.Argon2id.validate(pc)
 	if n := c.Passwords.MaxConcurrentHashes; n < 0 || n > MaxConcurrentHashes {

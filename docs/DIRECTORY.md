@@ -34,21 +34,28 @@ curl -sX PUT  $A/groups/devs/members/user/u-alice
 | `PATCH /users/{id}` | Changes the members the body names; `attributes` replaces them all. A new email address is unverified unless the body says otherwise. |
 | `DELETE /users/{id}` | Deletes the user, its password and its memberships. |
 | `PUT /users/{id}/password` | `{"password": "..."}` hashes and stores a new password; `{"hash": "..."}` imports one in any format the store reads (argon2id, argon2i, bcrypt, scrypt, PBKDF2 in PHC, passlib or Django form), replaced at the user's next sign-in. |
-| `DELETE /users/{id}/password` | The user can no longer sign in with a password. |
+| `DELETE /users/{id}/password` | The user can no longer sign in with a password. Its hash stays in the user's password history. |
+| `GET /password-policy` | The tenant's [password policy](#password-policy): `policy` (`min_length`, `max_length`, `history`) and `source`, `tenant` for its own or `gateway` for `passwords.policy`. |
+| `PUT /password-policy` | Gives the tenant a policy of its own: `{"min_length": 15, "max_length": 64, "history": 5}`. A member left out takes its default (8, 128, 0), not the gateway's. |
+| `DELETE /password-policy` | The tenant goes back to the gateway's policy. |
 | `POST /groups`, `GET /groups`, `GET /groups/{id}`, `DELETE /groups/{id}` | Groups: `id`, `display_name`, `description`, `attributes`; one group comes with its direct `members`, each `user:<id>` or `group:<id>`. |
 | `PUT /groups/{id}/members/{user or group}/{member}`, `DELETE ...` | Adds a user or a nested group, or removes it. Adding one already there is not an error; a nesting that would make a cycle is 409 `nesting_cycle`, one deeper than 8 groups 409 `nesting_too_deep`. |
 
 Refusals say why: 400 `invalid_argument`, `attributes_invalid` (the
 tenant's attribute schema), `unsupported_hash` or `hash_too_costly` (an
 imported hash whose cost is beyond the store's limits, such as bcrypt
-above 16), 404 `not_found`, and 409 `already_exists` for a taken ID,
-username or email address. A tenant that does not exist is 404
-`tenant_not_found`. A follower answers reads with 404, since it keeps
-no directory, and refuses writes with 409, as it does every admin write.
+above 16), a password policy's reason (`password_too_short`,
+`password_too_long`, `password_matches_user`, `password_breached`,
+`password_reused`), 404 `not_found`, 409 `already_exists` for a taken ID,
+username or email address, and 503 `breach_check_unavailable` when the
+breached-password data cannot be read and the check fails closed. A
+tenant that does not exist is 404 `tenant_not_found`. A follower answers
+reads with 404, since it keeps no directory, and refuses writes with 409,
+as it does every admin write.
 
 Each change is audited as `authn.directory_written` (`kind` user, group,
-member or password; `op` create, update, delete, add, remove, set or
-import, with the algorithm of an imported hash), and each refusal as
+member, password or password_policy; `op` create, update, delete, add,
+remove, set or import, with the algorithm of an imported hash), and each refusal as
 `authn.directory_request_rejected` with its reason. Neither a password
 nor a hash is ever logged or audited.
 
@@ -56,10 +63,9 @@ Disabling or deleting a user stops its sign-ins at once. Sessions it
 already has last until they expire or are revoked with
 `POST /admin/sessions/revoke {"subject": "<user ID>", "provider": "<password provider>"}`.
 
-The password a call sets is not yet held to the tenant's password
-policy (length, breached passwords and history): that comes with the
-policy itself, the next task of
-[#94](https://github.com/laiwf94/authz/issues/94).
+Every password a call sets is held to the tenant's
+[password policy](#password-policy) first; an imported hash is not, since
+its password is not known.
 
 `TestDirectoryEndToEnd` (`cmd/authz`) runs all of this through the built
 binary: `authz gateway` with a data directory and a password provider,
@@ -68,7 +74,11 @@ one with an imported bcrypt hash, both signing in on the hosted page and
 let into an app that needs the outer group, the bcrypt hash replaced by
 argon2id at its first sign-in, everything still there after a restart,
 and new argon2id parameters moving a user's hash to them at the next
-sign-in. It checks no log line holds a password or a hash.
+sign-in. It holds the calls to `passwords.policy` with a local breach
+file: a short password, one that is the username or email address, a
+breached one and a user's current one are each refused with their
+reason, and a tenant's own policy replaces the configuration's and
+survives the restart. It checks no log line holds a password or a hash.
 
 ## Signing in with a password
 
@@ -299,6 +309,60 @@ because it waits for the pace of the slowest kind of hash checked in
 the tenant ([above](#signing-in-with-a-password)), which is the mean plus
 four deviations.
 
+## Password policy
+
+Every password chosen for a user (through the admin API now, and through
+registration and reset when they come) is held to its tenant's password
+policy before it is hashed. The policy follows NIST SP 800-63B (5.1.1.2):
+a length range, no composition rules (no required digits or symbols, which
+NIST advises against), and refusal of passwords that are known or
+guessable. The gateway's policy is `passwords.policy`, and a tenant can
+have its own through `PUT /admin/tenants/{tenant}/password-policy`:
+
+```json
+"passwords": {
+  "policy": {"min_length": 15, "max_length": 64, "history": 5}
+}
+```
+
+| Member | Default | Rule |
+| ------ | ------- | ---- |
+| `min_length` | 8 | The fewest characters, at most 256. NIST's floor for any password is 8, and 15 where the password is the only factor. |
+| `max_length` | 128 | The most characters, 64 to 256: NIST asks that at least 64 be allowed. |
+| `history` | 0 (off) | How many of the user's passwords, the current one included, a new one may not repeat; at most 24. 1 refuses only the current password. |
+
+Length is counted in Unicode code points, so `ü` and `🔑` are one
+character each and spaces count. Every policy also refuses a password that
+is the user's username, email address or the part of the address before
+the `@`, ignoring case, and, when `passwords.breach` names a source
+([below](#breached-passwords)), one found in breached password data.
+
+A password is checked in order of cost, and the first rule it breaks is
+the refusal: length (`password_too_short`, `password_too_long`), the
+user's names (`password_matches_user`), the breach data
+(`password_breached`), then history (`password_reused`). Each answers 400
+with that code and a message saying what the policy asks for, and is
+audited as `authn.directory_request_rejected` with it as the reason.
+Neither the answer nor the record holds the password. A create whose
+password is refused leaves no user behind.
+
+History keeps the hashes of a user's earlier passwords, the current one's
+included, in the directory next to the password, never the passwords: a
+user's password history holds at most `history` - 1 hashes besides the
+current one, and is trimmed at its next change when the policy lowers it.
+A removed password's hash goes into the history too, and deleting the
+user deletes it. Checking a new password against the history costs one
+hash check per remembered password (about 250 ms each with the default
+argon2id parameters), so a history of 5 adds about a second to a password
+change, and nothing to a sign-in. An imported hash from another system
+counts in the history like any other, whatever its format.
+
+A tenant's own policy replaces the gateway's whole; one that leaves a
+member out takes that member's default, not the gateway's. Changing a
+policy applies to passwords set from then on: passwords already set stay
+valid. `passwords.policy` and `passwords.breach` are read when the gateway
+starts; a reload that changes either says it applies on restart.
+
 ## Breached passwords
 
 A password that has turned up in a breach is the first one an attacker
@@ -343,8 +407,8 @@ The other members:
   take.
 - `on_error`: what happens to a password when the source cannot be read
   (unreadable or missing range file, timeout, an answer other than 200, or
-  malformed data). `allow` (the default) lets it through and the error is
-  reported to the caller for logging; `refuse` refuses it, so no password
+  malformed data). `allow` (the default) lets it through and the gateway
+  logs a warning; `refuse` refuses it, so no password
   is accepted unchecked, at the cost of password changes failing while the
   source is down.
 

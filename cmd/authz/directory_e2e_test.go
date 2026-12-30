@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -27,13 +29,21 @@ import (
 func TestDirectoryEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "gateway.json")
+	breachFile := filepath.Join(dir, "pwned.txt")
+	leaked := sha1.Sum([]byte("correct horse battery staple"))
+	if err := os.WriteFile(breachFile, []byte(strings.ToUpper(hex.EncodeToString(leaked[:]))+":3730471\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	writeCfg := func(passes int) {
 		t.Helper()
 		cfg := map[string]any{
 			"public_url": tnPublic,
 			// The cheapest parameters the gateway accepts, so the test
 			// hashes quickly; the defaults are tuned to 250 ms.
-			"passwords": map[string]any{"argon2id": map[string]any{"time": passes, "memory_kib": 7168, "threads": 1}},
+			// The password policy every password set is held to, with a
+			// local breached-password file.
+			"passwords": map[string]any{"argon2id": map[string]any{"time": passes, "memory_kib": 7168, "threads": 1},
+				"policy": map[string]any{"min_length": 12, "history": 2}, "breach": map[string]any{"file": breachFile}},
 			"providers": []any{map[string]any{"id": "local", "type": "password", "display_name": "Example"}},
 			"apps": []any{map[string]any{"id": "wiki", "hosts": []string{"wiki.example.com"}, "providers": []string{"local"},
 				"allow": map[string]any{"groups": []string{"eng"}}}},
@@ -173,6 +183,32 @@ func TestDirectoryEndToEnd(t *testing.T) {
 	}
 	logs(map[string]any{"event": "directory_written", "kind": "password", "op": "import", "algorithm": "bcrypt"})
 
+	// The configuration's password policy holds every password the API
+	// sets, each refusal saying why; a refused create leaves no user.
+	for body, reason := range map[string]string{
+		`{"id":"u-eve","username":"eve","password":"eleven char"}`:                               "password_too_short",
+		`{"id":"u-eve","username":"eve.example.org","password":"EVE.EXAMPLE.ORG"}`:               "password_matches_user",
+		`{"id":"u-eve","username":"eve","password":"correct horse battery staple"}`:              "password_breached",
+		`{"id":"u-eve","username":"eve","email":"eve@example.com","password":"Eve@Example.com"}`: "password_matches_user",
+	} {
+		if out := api("POST", "/users", body, http.StatusBadRequest); dirField(out, "error", "code") != reason {
+			t.Fatalf("create %s: %v, want %s", body, out, reason)
+		}
+		logs(map[string]any{"event": "directory_request_rejected", "reason": reason})
+	}
+	api("GET", "/users/u-eve", "", http.StatusNotFound)
+	if out := api("PUT", "/users/u-alice/password", `{"password":"alice's passphrase"}`, http.StatusBadRequest); dirField(out, "error", "code") != "password_reused" {
+		t.Fatalf("alice's current password again: %v", out)
+	}
+	// A tenant's own policy replaces the configuration's, and survives a
+	// restart.
+	if out := api("PUT", "/password-policy", `{"min_length":20}`, http.StatusOK); dirField(out, "source") != "tenant" {
+		t.Fatalf("tenant policy: %v", out)
+	}
+	if out := api("PUT", "/users/u-mallory/password", `{"password":"mallory passphrase!"}`, http.StatusBadRequest); dirField(out, "error", "code") != "password_too_short" {
+		t.Fatalf("20 characters for mallory: %v", out)
+	}
+
 	// alice signs in with her address, through devs into eng.
 	passes("alice@example.com", "alice's passphrase", "u-alice")
 	// A wrong password, and a user outside eng, are kept out.
@@ -201,6 +237,11 @@ func TestDirectoryEndToEnd(t *testing.T) {
 	if p := password("u-bob"); p["algorithm"] != "argon2id" || p["current"] != true {
 		t.Fatalf("bob after a restart: %v", p)
 	}
+	if out := api("GET", "/password-policy", "", http.StatusOK); dirField(out, "policy", "min_length") != 20.0 {
+		t.Fatalf("tenant policy after a restart: %v", out)
+	}
+	api("DELETE", "/password-policy", "", http.StatusOK)
+	api("PUT", "/users/u-mallory/password", `{"password":"mallory's new passphrase"}`, http.StatusOK)
 	passes("bob", "bob's old passphrase", "u-bob")
 	passes("alice", "alice's passphrase", "u-alice")
 
@@ -228,10 +269,20 @@ func TestDirectoryEndToEnd(t *testing.T) {
 	defer logMu.Unlock()
 	for _, m := range logged {
 		b, _ := json.Marshal(m)
-		for _, secret := range []string{"alice's passphrase", "bob's old passphrase", string(hash)} {
+		for _, secret := range []string{"alice's passphrase", "bob's old passphrase", string(hash), "correct horse battery staple", "eleven char"} {
 			if strings.Contains(string(b), secret) {
 				t.Fatalf("the log holds a password or hash: %s", b)
 			}
 		}
 	}
+}
+
+// dirField is the member of an admin API answer at path.
+func dirField(out map[string]any, path ...string) any {
+	var v any = out
+	for _, p := range path {
+		m, _ := v.(map[string]any)
+		v = m[p]
+	}
+	return v
 }

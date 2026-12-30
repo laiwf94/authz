@@ -12,7 +12,8 @@
 // written in the same commit as the user, so two users can never hold one
 // name. Passwords and other credentials are not kept here: they are rows
 // of their own, keyed by the user's ID (PasswordRow, written by
-// internal/authn/password), and deleting a user deletes its password.
+// internal/authn/password), and deleting a user deletes its password and
+// its password history.
 //
 // A group holds users and other groups. Membership through nested groups
 // is transitive: a user in group A, which is a member of group B, is in B
@@ -119,10 +120,14 @@ const (
 )
 
 // Rows of storage.SpaceDirectory that internal/authn/password keeps: a
-// user's password, keyed by user ID, and the tenant's hash parameters.
+// user's password and the hashes of the passwords it had before (its
+// password history), keyed by user ID, and the tenant's hash parameters
+// and password policy.
 const (
-	PasswordRow       = "p"
-	PasswordParamsRow = "q"
+	PasswordRow        = "p"
+	PasswordParamsRow  = "q"
+	PasswordHistoryRow = "h"
+	PasswordPolicyRow  = "r"
 )
 
 // LockoutRow starts the rows of storage.SpaceDirectory that
@@ -136,6 +141,14 @@ const LockoutRow = "l"
 func HasUser(tx *tenant.Tx, id string) (bool, error) {
 	_, ok, err := tx.Get(storage.SpaceDirectory, rowUser, id)
 	return ok, err
+}
+
+// UserIn returns user id, read in tx, or an error wrapping ErrNotFound:
+// a package that checks a write against the user's record (a password
+// against its username and email address) reads it in the transaction
+// it writes in.
+func UserIn(tx *tenant.Tx, id string) (User, error) {
+	return getUser(tx, id)
 }
 
 // Errors returned by the package, wrapped with detail. Errors of the
@@ -597,7 +610,7 @@ func (d *Directory) UpdateUser(tenantID, id string, fn func(*User) error) (User,
 
 // DeleteUser removes tenantID's user id, its username and email address
 // (free for another user from then on), its group memberships and its
-// password, or returns an error wrapping ErrNotFound.
+// password and password history, or returns an error wrapping ErrNotFound.
 func (d *Directory) DeleteUser(tenantID, id string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -629,6 +642,9 @@ func (d *Directory) DeleteUser(tenantID, id string) error {
 			}
 		}
 		if err := tx.Delete(storage.SpaceDirectory, PasswordRow, id); err != nil {
+			return err
+		}
+		if err := tx.Delete(storage.SpaceDirectory, PasswordHistoryRow, id); err != nil {
 			return err
 		}
 		return tx.Delete(storage.SpaceDirectory, rowUser, id)

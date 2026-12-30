@@ -2,8 +2,13 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +102,64 @@ func TestOpenDirectoryPasswordSettings(t *testing.T) {
 	next.Passwords.Argon2id.Time = 6
 	next.Passwords.MaxConcurrentHashes = 4
 	if got := tenancyChanges(plain, &next); !slices.Equal(got, []string{"passwords.argon2id", "passwords.max_concurrent_hashes"}) {
+		t.Fatalf("changes %v", got)
+	}
+}
+
+// TestOpenDirectoryPasswordPolicy: passwords.policy is the tenants'
+// default password policy and passwords.breach the breached-password
+// check it applies, its file held open until the storage closes; a
+// reload that changes either says it applies on restart.
+func TestOpenDirectoryPasswordPolicy(t *testing.T) {
+	dir := t.TempDir()
+	sum := sha1.Sum([]byte("leaked passphrase"))
+	file := filepath.Join(dir, "pwned.txt")
+	if err := os.WriteFile(file, []byte(strings.ToUpper(hex.EncodeToString(sum[:]))+":12\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := tenancyConfig(t, nil)
+	ss, err := openSessionStorage(settings{dataDir: filepath.Join(dir, "d")}, plain, nil, nil, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.close()
+	for name, pw := range map[string]config.Passwords{
+		"missing breach file": {Breach: config.Breach{File: filepath.Join(dir, "none.txt")}},
+		"bad policy":          {Breach: config.Breach{File: file}, Policy: config.Policy{History: 99}},
+	} {
+		if err := ss.openDirectory(false, time.Now, pw); err == nil || ss.directory != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	pw := config.Passwords{Policy: config.Policy{MinLength: 12, History: 2}, Breach: config.Breach{File: file}}
+	if err := ss.openDirectory(false, time.Now, pw); err != nil {
+		t.Fatal(err)
+	}
+	d := ss.directory
+	if tp, err := d.Passwords.Policy(tenant.Default); err != nil || tp.Own || tp.Policy != pw.Policy.Policy().Resolved() {
+		t.Fatalf("policy %+v, %v", tp, err)
+	}
+	if _, err := d.Users.CreateUser(tenant.Default, directory.User{ID: "u1", Username: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for pw, want := range map[string]string{
+		"too short":         password.ReasonTooShort,
+		"leaked passphrase": password.ReasonBreached,
+	} {
+		var pe *password.PolicyError
+		if _, err := d.Passwords.Change(ctx, tenant.Default, "u1", pw); !errors.As(err, &pe) || pe.Reason != want {
+			t.Errorf("%q: %v, want %s", pw, err, want)
+		}
+	}
+	if ch, err := d.Passwords.Change(ctx, tenant.Default, "u1", "a long enough passphrase"); err != nil || !ch.Breach.Checked {
+		t.Fatalf("clean password: %+v %v", ch, err)
+	}
+
+	next := *plain
+	next.Passwords.Policy.History = 3
+	next.Passwords.Breach.URL = "https://ranges.example.com/range/"
+	if got := tenancyChanges(plain, &next); !slices.Equal(got, []string{"passwords.policy", "passwords.breach"}) {
 		t.Fatalf("changes %v", got)
 	}
 }

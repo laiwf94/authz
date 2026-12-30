@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/laiwf94/authz/internal/authn/breach"
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/authn/password"
 	"github.com/laiwf94/authz/internal/platform/audit"
@@ -38,6 +39,9 @@ const maxDirectoryBody = 64 << 10
 //	DELETE /admin/tenants/{tenant}/groups/{id}                         delete one
 //	PUT    /admin/tenants/{tenant}/groups/{id}/members/{kind}/{member} add a user or group
 //	DELETE /admin/tenants/{tenant}/groups/{id}/members/{kind}/{member} remove one
+//	GET    /admin/tenants/{tenant}/password-policy                     the tenant's password policy
+//	PUT    /admin/tenants/{tenant}/password-policy                     give it one of its own
+//	DELETE /admin/tenants/{tenant}/password-policy                     go back to the gateway's
 func (s *Server) directoryRoutes() {
 	users, groups := "/admin/tenants/{tenant}/users", "/admin/tenants/{tenant}/groups"
 	s.route(s.adminMux, "GET "+users, s.adminOnly(s.handleListUsers))
@@ -53,6 +57,10 @@ func (s *Server) directoryRoutes() {
 	s.route(s.adminMux, "DELETE "+groups+"/{id}", s.adminOnly(s.handleDeleteGroup))
 	s.route(s.adminMux, "PUT "+groups+"/{id}/members/{kind}/{member}", s.adminOnly(s.handleAddMember))
 	s.route(s.adminMux, "DELETE "+groups+"/{id}/members/{kind}/{member}", s.adminOnly(s.handleRemoveGroupMember))
+	policy := "/admin/tenants/{tenant}/password-policy"
+	s.route(s.adminMux, "GET "+policy, s.adminOnly(s.handleGetPasswordPolicy))
+	s.route(s.adminMux, "PUT "+policy, s.adminOnly(s.handleSetPasswordPolicy))
+	s.route(s.adminMux, "DELETE "+policy, s.adminOnly(s.handleResetPasswordPolicy))
 }
 
 // dirCall is one directory admin call: the directory, the tenant the
@@ -60,7 +68,7 @@ func (s *Server) directoryRoutes() {
 type dirCall struct {
 	dl     *DirectoryLogin
 	tenant string
-	kind   string // user, group, member, password
+	kind   string // user, group, member, password, password_policy
 	op     string
 	id     string
 }
@@ -84,8 +92,11 @@ func (s *Server) directoryCall(w http.ResponseWriter, r *http.Request, kind, op 
 
 // subject is the audit subject of the call: the user, or the group.
 func (c *dirCall) subject() string {
-	if c.kind == "group" || c.kind == "member" {
+	switch c.kind {
+	case "group", "member":
 		return "group:" + c.id
+	case "password_policy":
+		return "tenant:" + c.tenant
 	}
 	return "user:" + c.id
 }
@@ -124,9 +135,15 @@ func (s *Server) dirRefused(w http.ResponseWriter, r *http.Request, c *dirCall, 
 }
 
 // directoryRefusal is the status and reason of an error of the
-// directory or the password store; 0 for any other.
+// directory or the password store; 0 for any other. A password the
+// tenant's policy refuses answers with the policy's reason.
 func directoryRefusal(err error) (int, string) {
+	var pe *password.PolicyError
 	switch {
+	case errors.As(err, &pe):
+		return http.StatusBadRequest, pe.Reason
+	case errors.Is(err, breach.ErrUnavailable):
+		return http.StatusServiceUnavailable, "breach_check_unavailable"
 	case errors.Is(err, directory.ErrSchema):
 		return http.StatusBadRequest, "attributes_invalid"
 	case errors.Is(err, directory.ErrInvalid), errors.Is(err, password.ErrInvalid):
@@ -251,6 +268,8 @@ func (np newPassword) check(required bool) error {
 }
 
 // storePassword sets or imports np as user id's password and audits it.
+// A plain password is held to the tenant's password policy; an imported
+// hash cannot be, since its password is not known.
 func (s *Server) storePassword(ctx context.Context, c *dirCall, np newPassword) error {
 	pc := *c
 	pc.kind = "password"
@@ -263,7 +282,13 @@ func (s *Server) storePassword(ctx context.Context, c *dirCall, np newPassword) 
 		s.dirWritten(ctx, &pc, audit.DirectoryWritten{Algorithm: string(h.Algorithm)})
 		return nil
 	}
-	if err := c.dl.Passwords.Set(ctx, c.tenant, c.id, np.Password); err != nil {
+	ch, err := c.dl.Passwords.Change(ctx, c.tenant, c.id, np.Password)
+	if ch.Breach.Err != nil {
+		// Allowed unchecked: passwords.breach.on_error is "allow".
+		s.log.WarnContext(ctx, "breached-password check unavailable; password allowed unchecked",
+			slog.String("tenant", c.tenant), slog.String("user", c.id), slog.String("error", ch.Breach.Err.Error()))
+	}
+	if err != nil {
 		return err
 	}
 	pc.op = "set"
@@ -625,4 +650,76 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, op string,
 	}
 	s.dirWritten(r.Context(), c, audit.DirectoryWritten{Member: m.String()})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// policyJSON is a tenant's password policy as the admin API shows it.
+func policyJSON(tenantID string, tp password.TenantPolicy) map[string]any {
+	source := "gateway"
+	if tp.Own {
+		source = "tenant"
+	}
+	return map[string]any{"tenant": tenantID, "source": source, "policy": map[string]any{
+		"min_length": tp.Policy.MinLength, "max_length": tp.Policy.MaxLength, "history": tp.Policy.History}}
+}
+
+// handleGetPasswordPolicy: GET /admin/tenants/{tenant}/password-policy:
+// the policy new passwords are held to, and whether it is the tenant's
+// own ("source": "tenant") or the gateway's passwords.policy.
+func (s *Server) handleGetPasswordPolicy(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.directoryCall(w, r, "password_policy", "")
+	if !ok {
+		return
+	}
+	s.answerPolicy(w, r, c, http.StatusOK)
+}
+
+// handleSetPasswordPolicy: PUT /admin/tenants/{tenant}/password-policy
+// {"min_length", "max_length", "history"} gives the tenant a policy of
+// its own; a member left out takes its default (8, 128, 0), not the
+// gateway's.
+func (s *Server) handleSetPasswordPolicy(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.directoryCall(w, r, "password_policy", "set")
+	if !ok {
+		return
+	}
+	var p password.Policy
+	if !readDirectoryBody(w, r, &p) {
+		return
+	}
+	if p == (password.Policy{}) {
+		// The zero policy would read as a reset; store its resolved form.
+		p = p.Resolved()
+	}
+	if err := c.dl.Passwords.SetPolicy(c.tenant, p); err != nil {
+		s.dirRefused(w, r, c, err)
+		return
+	}
+	s.dirWritten(r.Context(), c, audit.DirectoryWritten{})
+	c.op = ""
+	s.answerPolicy(w, r, c, http.StatusOK)
+}
+
+// handleResetPasswordPolicy: DELETE /admin/tenants/{tenant}/password-policy:
+// the tenant goes back to the gateway's policy.
+func (s *Server) handleResetPasswordPolicy(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.directoryCall(w, r, "password_policy", "remove")
+	if !ok {
+		return
+	}
+	if err := c.dl.Passwords.SetPolicy(c.tenant, password.Policy{}); err != nil {
+		s.dirRefused(w, r, c, err)
+		return
+	}
+	s.dirWritten(r.Context(), c, audit.DirectoryWritten{})
+	c.op = ""
+	s.answerPolicy(w, r, c, http.StatusOK)
+}
+
+func (s *Server) answerPolicy(w http.ResponseWriter, r *http.Request, c *dirCall, status int) {
+	tp, err := c.dl.Passwords.Policy(c.tenant)
+	if err != nil {
+		s.dirRefused(w, r, c, err)
+		return
+	}
+	writeJSON(w, status, policyJSON(c.tenant, tp))
 }

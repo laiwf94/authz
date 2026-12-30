@@ -279,3 +279,31 @@ func TestPasswordsArgon2id(t *testing.T) {
 		expect(t, r.Problems, want{"$.passwords." + tc.path, SeverityError, tc.msg})
 	}
 }
+
+func TestPasswordsPolicy(t *testing.T) {
+	r := Check([]byte(goodDoc), getenvSecret)
+	if p := r.Config.Passwords.StoreOptions().Policy; p != (password.Policy{}) {
+		t.Fatalf("policy without a section: %+v", p)
+	}
+	r = Check([]byte(withPasswords(`{"policy": {"min_length": 15, "max_length": 64, "history": 5}}`)), getenvSecret)
+	expect(t, r.Problems)
+	if p := r.Config.Passwords.StoreOptions().Policy; p != (password.Policy{MinLength: 15, MaxLength: 64, History: 5}) {
+		t.Fatalf("policy %+v", p)
+	}
+	if err := r.Config.Passwords.StoreOptions().Policy.Validate(); err != nil {
+		t.Fatalf("a policy the configuration accepts fails password.Policy.Validate: %v", err)
+	}
+	for _, tc := range []struct{ section, path, msg string }{
+		{`{"min_length": -1}`, "min_length", "between 1 and 256"},
+		{`{"min_length": 257, "max_length": 256}`, "min_length", "between 1 and 256"},
+		{`{"max_length": 32}`, "max_length", "between 64 and 256"},
+		{`{"max_length": 300}`, "max_length", "between 64 and 256"},
+		{`{"min_length": 129}`, "min_length", "must not be above max_length (128)"},
+		{`{"min_length": 100, "max_length": 80}`, "min_length", "must not be above max_length (80)"},
+		{`{"history": -1}`, "history", "between 0 and 24"},
+		{`{"history": 25}`, "history", "between 0 and 24"},
+	} {
+		r := Check([]byte(withPasswords(`{"policy": `+tc.section+`}`)), getenvSecret)
+		expect(t, r.Problems, want{"$.passwords.policy." + tc.path, SeverityError, tc.msg})
+	}
+}
