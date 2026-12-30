@@ -18,12 +18,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/session"
+	"github.com/laiwf94/authz/internal/platform/diskstore"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
+	"github.com/laiwf94/authz/internal/platform/storage/wal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
 
@@ -32,7 +35,8 @@ import (
 // followers at ReplicationPath on its public listener
 // (internal/platform/replication), and takes their touches at TouchesPath.
 // A follower, "authz gateway" with follow set to the leader's public base
-// URL and one of the keys, streams that store into a copy in memory and
+// URL and one of the keys, streams that store into a copy, in memory or,
+// with data_dir, on disk (promote.go says how such a copy is promoted), and
 // answers forward-auth (/auth and /auth/envoy/) from it: a sign-in or a
 // revocation on the leader reaches the follower as soon as it has
 // applied the batch that wrote it. The follower's lookups refresh the
@@ -109,9 +113,6 @@ func replicationProblems(follow string, keys []string, dataDir, sessionFile, key
 	if len(keys) == 0 {
 		out = append(out, [2]string{"replication_keys", "is required with follow: the follower presents the first key to the leader"})
 	}
-	if dataDir != "" {
-		out = append(out, [2]string{"data_dir", "a follower keeps its copy of the leader's sessions in memory; leave data_dir empty with follow"})
-	}
 	if sessionFile != "" {
 		out = append(out, [2]string{"session_file", "a follower reads the leader's sessions; leave session_file empty with follow"})
 	}
@@ -146,9 +147,10 @@ func checkLeaderURL(v string) error {
 func leaderURL(follow string) string { return strings.TrimRight(follow, "/") }
 
 // newReplicationServer serves m, the leader's disk store, to followers
-// presenting one of keys.
-func newReplicationServer(m storage.MVCC, keys []string, log *slog.Logger) (*replication.Server, error) {
-	return replication.NewServer(replication.ServerOptions{Source: m, Tokens: keys, Logger: log.With("component", "replication")})
+// presenting one of keys, guarded by the leader's fence: a follower or a
+// promotion of a newer epoch fences it.
+func newReplicationServer(m storage.MVCC, fence *replication.Fence, keys []string, log *slog.Logger) (*replication.Server, error) {
+	return replication.NewServer(replication.ServerOptions{Source: m, Fence: fence, Tokens: keys, Logger: log.With("component", "replication")})
 }
 
 // touchesRequest is the body of a request to TouchesPath: touches of the
@@ -174,9 +176,11 @@ func leaderHandler(public http.Handler, repl *replication.Server, stored *sessio
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ReplicationPath:
-			if r.Method != http.MethodGet {
-				w.Header().Set("Allow", http.MethodGet)
-				replError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+			// GET streams and checkpoints; POST with ?fence= is a
+			// promotion's fence request, which the server answers.
+			if r.Method != http.MethodGet && r.Method != http.MethodPost {
+				w.Header().Set("Allow", "GET, POST")
+				replError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, or POST with fence")
 				return
 			}
 			repl.ServeHTTP(w, r)
@@ -217,6 +221,10 @@ func leaderHandler(public http.Handler, repl *replication.Server, stored *sessio
 				return
 			}
 			n, err := sessions.Touch(req.Touches)
+			if errors.Is(err, replication.ErrFenced) {
+				replError(w, http.StatusServiceUnavailable, codeFenced, "this leader was fenced by a newer epoch promoted elsewhere; follow the new leader")
+				return
+			}
 			if err != nil {
 				log.Error("storing followers' touches failed", "error", err.Error())
 				replError(w, http.StatusServiceUnavailable, "unavailable", "the sessions could not be written")
@@ -266,19 +274,7 @@ func servedByFollower(r *http.Request, p string) bool {
 func followerPublic(h http.Handler, leader string, rv *tenant.Resolver, reg *metrics.Registry) http.Handler {
 	redirects := reg.Counter("wicket_follower_redirects_total", "", "Requests a follower redirected to its leader.")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if rv != nil {
-			_, rest, err := rv.Resolve(r)
-			if err != nil {
-				h.ServeHTTP(w, r)
-				return
-			}
-			// rest is a tail of the escaped path.
-			if u, err := url.PathUnescape(rest); err == nil {
-				p = u
-			}
-		}
-		if servedByFollower(r, p) {
+		if p, ok := scopedPath(r, rv); !ok || servedByFollower(r, p) {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -287,6 +283,26 @@ func followerPublic(h http.Handler, leader string, rv *tenant.Resolver, reg *met
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	})
+}
+
+// scopedPath is r's path below its scope's prefix when rv resolves its
+// scope (/t/acme/auth is /auth), and r's path without tenancy. ok is
+// false when r's scope does not resolve: the gateway's handler refuses it
+// as the leader would.
+func scopedPath(r *http.Request, rv *tenant.Resolver) (p string, ok bool) {
+	p = r.URL.Path
+	if rv == nil {
+		return p, true
+	}
+	_, rest, err := rv.Resolve(r)
+	if err != nil {
+		return p, false
+	}
+	// rest is a tail of the escaped path.
+	if u, err := url.PathUnescape(rest); err == nil {
+		p = u
+	}
+	return p, true
 }
 
 // followerAdmin answers the admin API's reads, explain and reload with h
@@ -307,7 +323,9 @@ func followerAdmin(h http.Handler, leader string) http.Handler {
 type followed struct {
 	leader string
 	run    *replication.Running
-	stored *sessionStorage
+	// replica is the directory of the copy on disk; nil in memory.
+	replica *diskstore.Replica
+	stored  *sessionStorage
 	// tenants follows which tenants' own providers and apps the
 	// replicated batches change; nil without tenancy.
 	tenants *tenantWatch
@@ -327,14 +345,12 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv 
 		OnRetry: func(err error, wait time.Duration) {
 			log.Warn("replication stream interrupted; reconnecting", "leader", fl.leader, "error", err.Error(), "retry_in", wait.String())
 		}}
-	restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
-		m, err := memstore.Restore(rev, items)
-		if err != nil {
-			return nil, err
-		}
-		return m, nil
+	first, replica, restore, err := openCopy(st.dataDir, log)
+	if err != nil {
+		return nil, fmt.Errorf("opening the follower's copy: %w", err)
 	}
-	f := replication.NewFollower(client, memstore.New(), restore)
+	fl.replica = replica
+	f := replication.NewFollower(client, first, restore)
 	var stored atomic.Pointer[sessionStorage]
 	takeIn := func() {
 		ss := stored.Load()
@@ -363,6 +379,7 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv 
 	}})
 	if err != nil {
 		f.Store().Close()
+		fl.closeReplica()
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil, err
 		}
@@ -371,7 +388,11 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv 
 	fl.run = run
 	closeAll := func() error {
 		run.Stop()
-		return f.Store().Close()
+		err := f.Store().Close()
+		if rerr := fl.closeReplica(); err == nil {
+			err = rerr
+		}
+		return err
 	}
 	// The registry and every row a follower reads are in the copy;
 	// openTenancy writes nothing to it with Follower set.
@@ -405,6 +426,48 @@ func startFollower(ctx context.Context, st settings, cfg *config.Config, getenv 
 	log.Info("caught up with the leader", "leader", fl.leader, "revision", uint64(f.Store().Head()), "sessions", ss.sessions.Len(),
 		"tenancy", ss.tenancy != nil, "seconds", time.Since(start).Seconds())
 	return fl, nil
+}
+
+// replicaOptions are the disk options of a follower's copy. Its log is
+// synced in the background: what a power cut loses of the copy's last
+// moment is in the leader's stream, which the follower asks for again
+// from the revision the copy kept.
+var replicaOptions = diskstore.Options{Sync: wal.SyncInterval}
+
+// openCopy opens a follower's copy of its leader's store: a new memory
+// store when dataDir is empty, or the replica in dataDir, kept across
+// restarts, so a follower started again streams on from the revision its
+// copy holds; its restore function puts a checkpoint in a new copy.
+func openCopy(dataDir string, log *slog.Logger) (storage.MVCC, *diskstore.Replica, func(storage.Revision, iter.Seq2[storage.Item, error]) (storage.MVCC, error), error) {
+	if dataDir == "" {
+		restore := func(rev storage.Revision, items iter.Seq2[storage.Item, error]) (storage.MVCC, error) {
+			m, err := memstore.Restore(rev, items)
+			if err != nil {
+				return nil, err
+			}
+			return m, nil
+		}
+		return memstore.New(), nil, restore, nil
+	}
+	if err := promotion.CheckLayout(dataDir, true, PromoteCommand); err != nil {
+		return nil, nil, nil, err
+	}
+	r, m, err := diskstore.OpenReplica(dataDir, replicaOptions)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	log.Info("copy of the leader's sessions on disk", "data_dir", dataDir, "copy", r.Dir(), "revision", uint64(m.Head()))
+	return m, r, r.Restore, nil
+}
+
+// closeReplica lets go of the copy's directory, once the copy is closed.
+func (fl *followed) closeReplica() error {
+	if fl.replica == nil {
+		return nil
+	}
+	err := fl.replica.Close()
+	fl.replica = nil
+	return err
 }
 
 // scopeName names a scope in logs: the zero scope is the default tenant.

@@ -266,6 +266,20 @@ $ WICKET_DATA_DIR=/var/lib/gateway WICKET_REPLICATION_KEYS=$RK authz gateway    
 $ WICKET_FOLLOW=https://auth.example.com WICKET_REPLICATION_KEYS=$RK authz gateway   # follower
 ```
 
+A gateway follower given `WICKET_DATA_DIR` keeps its copy on disk, so a
+restart streams on from where it stopped, and it can be promoted as
+`authz serve`'s followers can. Stop it and run `authz gateway promote`
+with its configuration, then start `authz gateway` on the same data
+directory without `WICKET_FOLLOW`. The old leader, once fenced, still
+answers forward-auth from the sessions it holds. It answers sign-in,
+logout, touches and admin writes with `503` and code `fenced`, and its
+admin `/readyz` answers `503` with status `fenced`, also after a restart.
+
+```console
+$ WICKET_FOLLOW=https://auth.example.com WICKET_REPLICATION_KEYS=$RK \
+  WICKET_DATA_DIR=/var/lib/gateway-follower authz gateway promote
+```
+
 The MCP gateway keeps its tool pins and approval requests in a disk store
 when given `AUTHZ_MCP_DATA_DIR` (`data_dir` in the `mcp` section). The
 first start moves `pins.json` and `approvals.wal` from the state directory

@@ -1600,10 +1600,46 @@ newest head it has heard of, and its lag (`lag_revisions`,
 "Lag" under "Replication stream" above). The follower seals and opens cookies with
 the leader's `cookie_keys` and signs upstream tokens with its
 `signing_keys`, so both are required to be the leader's and `keys_file`,
-whose rings rotate in each process, is refused. So are `data_dir` and
-`session_file`, since the copy is in memory. A follower whose stream
-stops for good (a refused key, a follower ahead of its leader) shuts down
-with that error.
+whose rings rotate in each process, is refused. So is `session_file`.
+The copy is in memory, or on disk with `data_dir` (below). A follower
+whose stream stops for good (a refused key, a follower ahead of its
+leader) shuts down with that error.
+
+**Copies on disk and promotion.** A follower given `data_dir` keeps its
+copy in a replica directory (`diskstore.OpenReplica`), as serve's
+followers on disk do, so a restart streams on from the revision the copy
+kept and a checkpoint goes into a new copy that `CURRENT` names once it
+is whole. Its log is synced in the background: what a power cut loses is
+in the leader's stream. A leader with `data_dir` writes its sessions
+through a `replication.Fence` (`promotion.OpenLeader`), and its
+replication server answers fence requests (`POST
+/v1/replication?fence=<epoch>`). Once a newer epoch fences it, the
+leader keeps answering what a follower answers (forward-auth, the key
+sets, SAML metadata, the sessions page) from the sessions it holds, and
+refuses the rest of its public routes, its followers' touches and the
+admin API's writes with `503` and code `fenced`: a sign-in there would
+be lost, since the new leader holds the sessions now. Its admin
+`/readyz` gives `role`, `epoch` and `revision`, and answers `503` with
+status `fenced` and `fenced_by`. The fence marker is in the store, so a
+restart comes back fenced.
+
+`authz gateway promote` is `authz serve promote` for the gateway: the
+code they share is `cmd/authz/internal/promotion`. It reads the stopped
+follower's settings (the gateway section of `-config`, or the `WICKET_`
+variables), holds the replica's lock, commits `replication.Promote` to
+the copy, writes `data_dir/PROMOTED` and sends the epoch to `follow` or
+`-leader`, with the same JSON answer and exit codes (3 when the old
+leader was not fenced). `authz gateway` without `follow` then leads from
+the promoted copy in place; a follower refuses a promoted directory, a
+leader refuses a copy that was not promoted, and a follower refuses a
+leader's own store. `TestGatewayPromote` runs a leader and two followers
+on disk: one is restarted and streams on from its copy, then is promoted
+while the old leader takes a revocation only the other follower sees.
+The old leader is fenced, before and after a restart; the new leader has
+every revocation from before the promotion and none from after it; the
+other follower, pointed at it, restores a checkpoint and follows its
+writes. `TestGatewayPromoteUnfenced`, `TestGatewayPromoteRefuses` and
+`TestGatewayPromoteConfigFile` cover the rest.
 
 **Followers with tenancy.** A follower given the leader's `tenancy`
 section serves every tenant and organization from the copy (#95). It

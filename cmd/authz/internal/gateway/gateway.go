@@ -7,6 +7,7 @@
 //	authz gateway genkey                   print a new cookie key
 //	authz gateway gensigningkey            print a new P-256 signing key in PEM
 //	authz gateway tune-passwords           time argon2id here and print the parameters for a 250 ms hash
+//	authz gateway promote [-config file] [-leader url]  promote a stopped follower's copy on disk
 //
 // Identity providers and apps are described in a JSON file (see
 // docs/DESIGN.md and examples/wicket.json). Everything else comes from the
@@ -64,9 +65,10 @@
 //	                        forward-auth from a copy of the leader's sessions, sends its lookups'
 //	                        touches to the leader and redirects sign-in, logout and the other
 //	                        writes there; it needs WICKET_REPLICATION_KEYS, the leader's
-//	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no data directory,
-//	                        session file or keys file; with the leader's tenancy section it
-//	                        serves every tenant and organization
+//	                        WICKET_COOKIE_KEYS and WICKET_SIGNING_KEYS, and no session file
+//	                        or keys file; with WICKET_DATA_DIR it keeps its copy on disk,
+//	                        which "authz gateway promote" can promote; with the leader's
+//	                        tenancy section it serves every tenant and organization
 //	WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
 //	                        /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 //
@@ -136,12 +138,15 @@ const usageText = `usage: %[1]s
        %[1]s check [-online] [-timeout 10s] [config.json]
        %[1]s genkey | gensigningkey
        %[1]s tune-passwords [-target 250ms] [-memory 64] [-threads 1]
+       %[1]s promote [-config file] [-leader url]
 
 Runs the single sign-on gateway (formerly wicket) with no arguments. "check"
 validates a configuration without starting it, "genkey" prints a new cookie
 key and "gensigningkey" a new P-256 signing key in PEM. "tune-passwords"
 times argon2id on this machine and prints the passwords.argon2id member
-whose hash takes closest to the target. Apps and identity
+whose hash takes closest to the target. "promote" makes a stopped
+follower's copy on disk the leader and fences the old leader; "%[1]s
+promote -h" says how. Apps and identity
 providers are described in the JSON file named by WICKET_CONFIG; everything
 else comes from the environment:
 
@@ -217,9 +222,11 @@ else comes from the environment:
                           touches of its lookups to the leader and redirects sign-in, logout and
                           every other write there (307; admin writes are refused with 409). It
                           needs WICKET_REPLICATION_KEYS and the leader's WICKET_COOKIE_KEYS and
-                          WICKET_SIGNING_KEYS, and takes no WICKET_DATA_DIR, WICKET_SESSION_FILE
-                          or WICKET_KEYS_FILE. With the leader's tenancy section it serves every
-                          tenant and organization from the copy
+                          WICKET_SIGNING_KEYS, and takes no WICKET_SESSION_FILE or
+                          WICKET_KEYS_FILE. With WICKET_DATA_DIR it keeps its copy on disk, so a
+                          restart streams on from it and "%[1]s promote" can make it the
+                          leader. With the leader's tenancy section it serves every tenant and
+                          organization from the copy
   WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
                           /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 
@@ -292,6 +299,8 @@ func cli(ctx context.Context, prog string, args []string, getenv func(string) st
 		return 0
 	case "check":
 		return checkCmd(ctx, prog, args[1:], getenv, stdout, stderr)
+	case "promote":
+		return promoteCmd(ctx, prog, args[1:], getenv, stdout, stderr)
 	case "tune-passwords":
 		return tuneCmd(ctx, prog, args[1:], stdout, stderr)
 	}
@@ -325,7 +334,7 @@ func subcommand(name string, out io.Writer) error {
 		}
 		return pem.Encode(out, &pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	}
-	return fmt.Errorf("unknown command %q (commands: check, genkey, gensigningkey, tune-passwords)", name)
+	return fmt.Errorf("unknown command %q (commands: check, genkey, gensigningkey, promote, tune-passwords)", name)
 }
 
 type settings struct {
@@ -683,7 +692,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	defer stored.close()
 	var repl *replication.Server
 	if len(st.replKeys) > 0 && st.follow == "" {
-		if repl, err = newReplicationServer(stored.mvcc, st.replKeys, log); err != nil {
+		if repl, err = newReplicationServer(stored.mvcc, stored.fence, st.replKeys, log); err != nil {
 			return err
 		}
 		defer repl.Close()
@@ -810,10 +819,20 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		public, admin = followerPublic(public, follower.leader, rv, reg), followerAdmin(admin, follower.leader)
 		follower.run.Follower().Lag().Register(reg, "wicket")
 		readyz, stopped = follower.ready(st.maxLag), follower.done()
-	case repl != nil:
-		// Replication streams set their own deadline for every write,
-		// so the listener's write timeout does not cut them.
-		public = leaderHandler(public, repl, stored, reg, log)
+	case stored.fence != nil:
+		// A leader on disk: once a newer epoch fences it, it refuses
+		// writes and fails readiness.
+		var rv *tenant.Resolver
+		if stored.tenancy != nil {
+			rv = stored.tenancy.Resolver
+		}
+		if repl != nil {
+			// Replication streams set their own deadline for every
+			// write, so the listener's write timeout does not cut them.
+			public = leaderHandler(public, repl, stored, reg, log)
+		}
+		public, admin = fencedPublic(public, stored.fence, rv), fencedAdmin(admin, stored.fence)
+		readyz = leaderReady(stored)
 	}
 	g, err := h.Binder()(st.http,
 		httpserver.Spec{Name: "public", Addr: st.addr, Handler: public, Limits: publicLimits},
@@ -837,7 +856,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	case follower != nil:
 		attrs = append(attrs, "role", "follower", "leader", follower.leader, "follow_max_lag", st.maxLag.String())
 	case repl != nil:
-		attrs = append(attrs, "role", "leader", "replication", ReplicationPath)
+		attrs = append(attrs, "role", "leader", "replication", ReplicationPath, "epoch", stored.fence.Epoch().Epoch)
 	}
 	log.Info("listening", attrs...)
 	if ready != nil {

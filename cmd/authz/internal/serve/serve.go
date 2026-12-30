@@ -87,6 +87,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/cmd/authz/internal/part"
+	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/authz/api"
 	"github.com/laiwf94/authz/internal/authz/store"
 	"github.com/laiwf94/authz/internal/authz/token"
@@ -532,7 +533,7 @@ func checkLayout(dir, storage string, follower bool) error {
 	}
 	promoted := false
 	if hasReplica {
-		if promoted, err = isPromoted(dir); err != nil {
+		if promoted, err = promotion.Is(dir); err != nil {
 			return err
 		}
 	}
@@ -540,7 +541,7 @@ func checkLayout(dir, storage string, follower bool) error {
 	case follower && (hasLog || hasDisk):
 		return fmt.Errorf("%s holds a store of its own, not a follower's copy of its leader's store; a follower needs a directory of its own", dir)
 	case follower && promoted:
-		return fmt.Errorf("%s holds a follower's copy that was promoted (epoch %s); it leads now: start it without follow, or follow with a new directory", dir, promotedEpoch(dir))
+		return fmt.Errorf("%s holds a follower's copy that was promoted (epoch %s); it leads now: start it without follow, or follow with a new directory", dir, promotion.Epoch(dir))
 	case follower:
 		return nil
 	case promoted && storage != StorageDisk:
@@ -578,7 +579,7 @@ func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, *repli
 		return st, nil, nil, func() { st.Close() }, nil
 	}
 	start := time.Now()
-	promoted, err := isPromoted(cfg.dataDir)
+	promoted, err := promotion.Is(cfg.dataDir)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -587,7 +588,7 @@ func openStore(cfg config, log *slog.Logger) (*store.Store, storage.MVCC, *repli
 		closeDisk func() error
 	)
 	if promoted {
-		ds, closeDisk, err = openPromoted(cfg.dataDir)
+		ds, closeDisk, err = promotion.OpenCopy(cfg.dataDir)
 	} else {
 		var d *diskstore.Store
 		if d, err = diskstore.Open(cfg.dataDir, diskstore.Options{}); err == nil {

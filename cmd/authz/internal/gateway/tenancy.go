@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/authn/lockout"
@@ -18,7 +19,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/session"
 	"github.com/laiwf94/authz/internal/authn/tenantconfig"
 	"github.com/laiwf94/authz/internal/platform/clock"
-	"github.com/laiwf94/authz/internal/platform/diskstore"
+	"github.com/laiwf94/authz/internal/platform/replication"
 	"github.com/laiwf94/authz/internal/platform/seal"
 	"github.com/laiwf94/authz/internal/platform/storage"
 	"github.com/laiwf94/authz/internal/platform/storage/memstore"
@@ -47,6 +48,10 @@ type sessionStorage struct {
 	// mvcc is the disk store under data_dir that holds the sessions; nil
 	// without data_dir.
 	mvcc storage.MVCC
+	// fence guards mvcc: every write goes through it, and once a newer
+	// epoch promoted elsewhere fences this leader, writes fail with
+	// replication.ErrFenced. Nil without data_dir.
+	fence *replication.Fence
 	// scopes holds the store of every scope other than the default
 	// tenant's that the gateway has opened; nil without tenancy.
 	scopes *scopeSessions
@@ -163,15 +168,28 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 	var (
 		m          storage.MVCC
 		closeStore func() error
+		leader     *promotion.Leader
 	)
 	if st.dataDir != "" {
 		start := time.Now()
-		ds, err := diskstore.Open(st.dataDir, diskstore.Options{})
-		if err != nil {
+		if err := promotion.CheckLayout(st.dataDir, false, PromoteCommand); err != nil {
 			return nil, fmt.Errorf("data directory: %w", err)
 		}
-		m, closeStore = ds, ds.Close
-		log.Info("sessions on disk", "data_dir", st.dataDir, "open_seconds", time.Since(start).Seconds())
+		var err error
+		if leader, err = promotion.OpenLeader(st.dataDir); err != nil {
+			return nil, fmt.Errorf("data directory: %w", err)
+		}
+		// Every write goes through the fence; the replication server
+		// serves the store under it.
+		m, closeStore = leader.Fence.Store(), leader.Close
+		attrs := []any{"data_dir", st.dataDir, "revision", uint64(leader.Disk.Head()), "epoch", leader.Fence.Epoch().Epoch}
+		if leader.Promoted {
+			attrs = append(attrs, "promoted_copy", true)
+		}
+		log.Info("sessions on disk", append(attrs, "open_seconds", time.Since(start).Seconds())...)
+		if by, ok := leader.Fence.Fenced(); ok {
+			log.Warn("this leader was fenced by a newer epoch promoted elsewhere; it refuses writes", "epoch", leader.Fence.Epoch().Epoch, "fenced_by", by)
+		}
 	} else {
 		ms := memstore.New()
 		m, closeStore = ms, ms.Close
@@ -181,8 +199,8 @@ func openSessionStorage(st settings, cfg *config.Config, getenv func(string) str
 		return nil, errors.Join(err, closeStore())
 	}
 	ss.closeStore = closeStore
-	if st.dataDir != "" {
-		ss.mvcc = m
+	if leader != nil {
+		ss.mvcc, ss.fence = leader.Disk, leader.Fence
 	}
 	return ss, nil
 }

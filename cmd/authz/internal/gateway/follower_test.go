@@ -424,7 +424,8 @@ func TestReplicationSettings(t *testing.T) {
 		{map[string]string{"WICKET_FOLLOW": "https://leader?x=1", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile}, "must not have a query"},
 		{map[string]string{"WICKET_FOLLOW": "https://", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile}, "has no host"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey}, "WICKET_SIGNING_KEYS: is required with follow"},
-		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_DATA_DIR": dir}, "WICKET_DATA_DIR: a follower keeps its copy"},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_DATA_DIR": dir}, ""},
+		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_DATA_DIR": dir, "WICKET_SESSION_FILE": filepath.Join(dir, "s.log")}, "not both"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_SESSION_FILE": "/s.log"}, "WICKET_SESSION_FILE: a follower reads"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_KEYS_FILE": filepath.Join(dir, "k.json")}, "WICKET_KEYS_FILE: a follower seals cookies"},
 		{map[string]string{"WICKET_FOLLOW": "https://leader", "WICKET_REPLICATION_KEYS": replKey, "WICKET_SIGNING_KEYS": keyFile, "WICKET_FOLLOW_MAX_LAG": "30s"}, ""},
@@ -468,6 +469,10 @@ func TestReplicationSettings(t *testing.T) {
 	if len(r.Problems) != 0 {
 		t.Fatal(r.Problems)
 	}
+	// A follower keeps its copy on disk in data_dir.
+	if ps := check(good + `, "data_dir": "` + dir + `"`); len(ps) != 0 {
+		t.Fatalf("a follower with data_dir: %v", ps)
+	}
 	// A follower takes a tenancy section: the leader's, which it serves
 	// from its copy.
 	if ps := check(good + `, "tenancy": {"host_suffix": "auth.example.com"}`); len(ps) != 0 {
@@ -487,7 +492,6 @@ func TestReplicationSettings(t *testing.T) {
 		`"follow": "https://leader:4180", "signing_keys": [` + string(keyJSON) + `]`:                                              "$.gateway.replication_keys",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}`:                                                      "$.gateway.signing_keys",
 		`"replication_keys": {"env": "RK"}`:                                                                                       "$.gateway.replication_keys",
-		good + `, "data_dir": "` + dir + `"`:                                                                                      "$.gateway.data_dir",
 		`"follow": "nope", "replication_keys": {"env": "RK"}, "signing_keys": [` + string(keyJSON) + `]`:                          "$.gateway.follow",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "SHORT"}, "signing_keys": [` + string(keyJSON) + `]`:        "$.gateway.replication_keys",
 		`"follow": "https://leader:4180", "replication_keys": {"env": "RK"}, "keys_file": "` + filepath.Join(dir, "k.json") + `"`: "$.gateway.keys_file",
