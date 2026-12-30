@@ -391,6 +391,15 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"tenant": c.tenant, "user": userJSON(u), "groups": nonNil(groups), "password": nil}
+	consents, err := c.dl.Users.Consents(c.tenant, u.ID)
+	if err != nil {
+		s.dirRefused(w, r, c, err)
+		return
+	}
+	if len(consents) > 0 {
+		// The documents the user accepted at registration, and when.
+		out["consents"] = consents
+	}
 	switch st, err := c.dl.Passwords.Status(c.tenant, u.ID); {
 	case err == nil:
 		out["password"] = passwordJSON(st)

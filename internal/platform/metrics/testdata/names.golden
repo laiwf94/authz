@@ -99,6 +99,7 @@ wicket_logins_total counter reason result
 wicket_org_invitations_accepted_total counter reason result
 wicket_org_membership_errors_total counter
 wicket_rate_limited_total counter
+wicket_registrations_total counter reason result
 wicket_relationship_checks_total counter result
 wicket_replication_applied_revision gauge
 wicket_replication_lag_revisions gauge

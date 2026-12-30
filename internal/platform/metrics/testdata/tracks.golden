@@ -174,6 +174,10 @@ wicket_org_membership_errors_total 0
 # HELP wicket_rate_limited_total Requests refused by the login rate limit.
 # TYPE wicket_rate_limited_total counter
 wicket_rate_limited_total 2
+# HELP wicket_registrations_total Registrations by result.
+# TYPE wicket_registrations_total counter
+wicket_registrations_total{result="failure",reason="challenge_honeypot"} 1
+wicket_registrations_total{result="success",reason="ok"} 2
 # HELP wicket_relationship_checks_total Relationship checks made by path rules, by result.
 # TYPE wicket_relationship_checks_total counter
 wicket_relationship_checks_total{result="allowed"} 1

@@ -30,9 +30,9 @@ curl -sX PUT  $A/groups/devs/members/user/u-alice
 | ---- | ---- |
 | `POST /users` | Creates a user: `username` (required), `id` (a random one when left out), `email`, `email_verified`, `display_name`, `disabled`, `attributes`, and either `password` or `password_hash`. 201 with the user and how its password is stored. The password is checked before anything is written, and a user whose password then cannot be stored is removed again, so a create makes both or neither. |
 | `GET /users?after=&limit=` | A page of users by ID (100, at most 1,000) and `next`, the `after` of the next page, empty after the last. |
-| `GET /users/{id}` | The user, `groups` (every group it is in, through nested groups, as a sign-in sees them) and `password`: `algorithm`, `digest` for PBKDF2, `imported`, `current` (argon2id with the tenant's parameters) and `updated`, or `null` without one. Never the hash. |
+| `GET /users/{id}` | The user, `groups` (every group it is in, through nested groups, as a sign-in sees them) and `password`: `algorithm`, `digest` for PBKDF2, `imported`, `current` (argon2id with the tenant's parameters) and `updated`, or `null` without one. Never the hash. A user who accepted documents at [registration](#registration) has `consents`, each `id`, `version` and `given`. |
 | `PATCH /users/{id}` | Changes the members the body names; `attributes` replaces them all. A new email address is unverified unless the body says otherwise. |
-| `DELETE /users/{id}` | Deletes the user, its password and its memberships. |
+| `DELETE /users/{id}` | Deletes the user, its password, its consents and its memberships. |
 | `PUT /users/{id}/password` | `{"password": "..."}` hashes and stores a new password; `{"hash": "..."}` imports one in any format the store reads (argon2id, argon2i, bcrypt, scrypt, PBKDF2 in PHC, passlib or Django form), replaced at the user's next sign-in. |
 | `DELETE /users/{id}/password` | The user can no longer sign in with a password. Its hash stays in the user's password history. |
 | `GET /password-policy` | The tenant's [password policy](#password-policy): `policy` (`min_length`, `max_length`, `history`) and `source`, `tenant` for its own or `gateway` for `passwords.policy`. |
@@ -202,6 +202,107 @@ an oracle, spraying from one address, from a botnet and across an IPv6
 /64, and getting round the lockout by spelling, forged `X-Forwarded-For`
 and bursts.
 
+## Registration
+
+A password provider can let people make their own account. Its
+`registration` member turns it on, and the provider's sign-in form then
+links to a registration form for the same app and return address
+(`GET /register/{provider}?app=&rd=`):
+
+```json
+{"id": "local", "type": "password", "display_name": "Example",
+ "registration": {
+   "email": "required",
+   "display_name": "optional",
+   "fields": [
+     {"attribute": "company", "label": "Company", "required": true},
+     {"attribute": "plan", "label": "Plan"}
+   ],
+   "consents": [
+     {"id": "terms", "version": "2026-12", "label": "I accept the terms of service",
+      "url": "https://example.com/terms", "required": true},
+     {"id": "marketing", "version": "v1", "label": "You may email me offers"}
+   ],
+   "min_fill_time": "2s",
+   "challenge": {"type": "turnstile", "site_key": "0x4AAAAAAA...", "secret_env": "TURNSTILE_SECRET"}
+ }}
+```
+
+| Member | Default | Says |
+| ------ | ------- | ---- |
+| `email` | `required` | Whether the form asks for an email address: `required`, `optional` or `off`. |
+| `display_name` | `optional` | The same for a full name. |
+| `fields` | none | Up to 32 custom attributes the form asks for, each a user attribute of the tenant's [attribute schema](#managing-users-and-groups), with a `label` (the attribute's name by default) and `required`. The schema gives each field its form: a string with an `enum` is a choice, a `boolean` a checkbox, an `integer` or `number` a number, `strings` a comma-separated line, and other strings a line of text with the schema's `max_length`. An attribute of a tenant with no schema is a line of text. |
+| `consents` | none | Up to 8 documents to accept, each with an `id` (lower case), the `version` shown, a checkbox `label`, an optional https `url` and `required`. |
+| `min_fill_time` | 2s | The least time, at most 1m, between showing the form and posting it. |
+| `challenge` | none | A third-party bot check: `type` `turnstile`, `hcaptcha` or `recaptcha` (the v2 checkbox), `site_key`, the secret from `secret_env` or `secret_file`, and optionally `verify_url` (https) and `timeout` (default 5s, at most 30s). |
+
+The username is always asked for (letters, digits and `.` `_` `-` `@`
+`+`, as the admin API takes), and so is a password, held to the tenant's
+[password policy](#password-policy) and the
+[breached-password check](#breached-passwords) before anything is
+written.
+
+A posted form is checked in this order, and the first problem is what
+the form, shown again, says; it keeps what was typed but the password:
+
+1. **Bot checks.** Every form carries a honeypot, a field placed out of
+   sight and out of the tab order that people leave empty: a form that
+   fills it in, or that is posted sooner after it was shown than
+   `min_fill_time`, is refused (`challenge_honeypot`,
+   `challenge_too_fast`). The time the form was shown is kept in its
+   sealed login cookie, so a client cannot claim it waited. Then the
+   `challenge`, if there is one: the page loads the provider's script,
+   which puts a token in the form, and the gateway asks the provider's
+   siteverify endpoint about it with the secret and the client's address.
+   No token is `challenge_missing`; a token the provider refuses, or one
+   it issued for another host name, `challenge_rejected`; a provider that
+   cannot be asked refuses the form with 503 `challenge_unavailable`,
+   since a check that cannot run must not pass. The honeypot comes first,
+   so the bots it catches cost no call to the provider.
+2. **Fields**: the username, email address and full name, then each
+   custom field, read as its attribute's type (`field_missing`,
+   `field_invalid`, with the field in the audit record).
+3. **Consents.** A required document not accepted is `consent_missing`.
+   Each checkbox posts the version the form showed, and the version
+   recorded is the one the user saw: if the configuration moved to
+   another version while the form was open, the form is refused
+   (`consent_outdated`) and shown again with the new one.
+4. **Password**: the policy's reason, such as `password_too_short` or
+   `password_breached`, or 503 `breach_check_unavailable` when the
+   breach check fails closed.
+5. **The account.** The user and its consents are written in one commit,
+   then the password; one that cannot be stored removes the user again,
+   so a registration makes both or neither. A taken username is 409
+   `username_taken`; a taken email address 409 `email_taken`; an
+   attribute the schema refuses `field_invalid`.
+
+The new user is then signed in, as a password sign-in would sign it in,
+and sent on to the app. Its email address is unverified, so it is left
+out of the session, as it is for any unverified address, until
+verification (the next part of
+[#97](https://github.com/laiwf94/authz/issues/97)) confirms it. The
+user's record keeps each consent it gave as `id`, `version` and the time
+it was `given`, which `GET /users/{id}` shows.
+
+Each registration is audited as `authn.user_registered` (the new user as
+actor, the provider and app, the consents as `id@version` and the
+challenges passed) and each refusal as `authn.registration_rejected` with
+its reason and field; neither holds the password.
+`wicket_registrations_total{result,reason}` counts both. The form is
+bound to the browser by the same sealed, single-use login cookie as the
+sign-in form, so a form posted from another site, from another browser or
+twice is refused, and the per-address `login_rate` limits both pages.
+
+A registration page carries its own Content-Security-Policy: the page's
+stylesheets by hash and, with a `challenge`, the provider's origins for
+scripts and frames (and for hCaptcha, styles and connections). Every
+other page still allows no script at all.
+
+Registration tells whether a username or an email address is taken, as
+the admin API does; making taken addresses look the same as new ones is
+part of verification.
+
 ## Cost of a sign-in
 
 New passwords are hashed with argon2id. A tenant that has not chosen its
@@ -311,8 +412,8 @@ four deviations.
 
 ## Password policy
 
-Every password chosen for a user (through the admin API now, and through
-registration and reset when they come) is held to its tenant's password
+Every password chosen for a user (through the admin API and
+[registration](#registration) now, and through reset when it comes) is held to its tenant's password
 policy before it is hashed. The policy follows NIST SP 800-63B (5.1.1.2):
 a length range, no composition rules (no required digits or symbols, which
 NIST advises against), and refusal of passwords that are known or

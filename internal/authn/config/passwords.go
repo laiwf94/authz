@@ -188,15 +188,15 @@ func (l Lockout) validate(pc *Result) {
 }
 
 // validatePassword refuses every setting of an identity provider on a
-// password provider: it has an id, a type and a display name, and its
-// users and their passwords are the directory's.
+// password provider: it has an id, a type, a display name and perhaps a
+// registration, and its users and their passwords are the directory's.
 func (p *Provider) validatePassword(path string, pc *Result) {
 	v := reflect.ValueOf(*p)
 	t := v.Type()
 	for i := range t.NumField() {
 		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
 		switch name {
-		case "", "-", "id", "type", "display_name":
+		case "", "-", "id", "type", "display_name", "registration":
 			continue
 		}
 		if !v.Field(i).IsZero() {

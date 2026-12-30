@@ -10,6 +10,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -237,20 +238,36 @@ func utf8Len(s string) int {
 	return n
 }
 
+// AttributeError is an attribute a schema refuses, in an error wrapping
+// ErrSchema: Name is the attribute and Problem says what is wrong with
+// it ("is required", "is not in the schema", "longer than 20
+// characters"), so a form can show the refusal next to its field.
+type AttributeError struct {
+	Name    string
+	Problem string
+}
+
+func (e *AttributeError) Error() string {
+	if strings.HasPrefix(e.Problem, "is ") {
+		return "attribute " + e.Name + " " + e.Problem
+	}
+	return "attribute " + e.Name + ": " + e.Problem
+}
+
 // check checks a record's normalized attributes against the schema.
 func (cs *compiled) check(attrs map[string]any) error {
 	for _, name := range slices.Sorted(maps.Keys(cs.attrs)) {
 		if _, ok := attrs[name]; !ok && cs.attrs[name].Required {
-			return fmt.Errorf("attribute %s is required", name)
+			return &AttributeError{Name: name, Problem: "is required"}
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		a, ok := cs.attrs[name]
 		if !ok {
-			return fmt.Errorf("attribute %s is not in the schema", name)
+			return &AttributeError{Name: name, Problem: "is not in the schema"}
 		}
 		if err := a.check(attrs[name]); err != nil {
-			return fmt.Errorf("attribute %s: %w", name, err)
+			return &AttributeError{Name: name, Problem: err.Error()}
 		}
 	}
 	return nil
@@ -399,7 +416,7 @@ func (d *Directory) checkSchema(tx *tenant.Tx, kind, id string, attrs map[string
 			return fmt.Errorf("directory: stored %s schema: %w", kind, err)
 		}
 		if err := cs.check(attrs); err != nil {
-			return fmt.Errorf("%w: %s %s: %v", ErrSchema, kind, id, err)
+			return fmt.Errorf("%w: %s %s: %w", ErrSchema, kind, id, err)
 		}
 	}
 	return nil

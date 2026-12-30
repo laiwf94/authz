@@ -71,6 +71,8 @@ func registerTracks(r *Registry) {
 	r.Counter("wicket_step_ups_total", `reason="step_up_max_age"`, "Requests sent to sign in again for a path rule's step-up, by reason.").Inc()
 	r.Counter("wicket_logins_total", `result="failure",reason="`+"bad_state"+`"`, "Completed logins by result.").Inc()
 	r.Counter("wicket_logins_total", `result="success",reason="ok"`, "Completed logins by result.").Add(9)
+	r.Counter("wicket_registrations_total", `result="failure",reason="challenge_honeypot"`, "Registrations by result.").Inc()
+	r.Counter("wicket_registrations_total", `result="success",reason="ok"`, "Registrations by result.").Add(2)
 	for _, res := range []string{"confirmed", "refused"} {
 		r.Counter("wicket_revalidations_total", `provider="corp",result="`+res+`"`,
 			"Session revalidations by provider and result: confirmed, refused, failed (ended) or kept (inside the grace).").Inc()

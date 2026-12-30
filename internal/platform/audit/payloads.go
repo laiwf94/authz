@@ -190,6 +190,33 @@ type DirectoryRequestRejected struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// UserRegistered is a user who made their own account on a password
+// provider's registration form. Envelope: tenant, actor the new user's
+// ID, subject "user:<id>", action "register", decision allow.
+type UserRegistered struct {
+	Provider string `json:"provider"`
+	App      string `json:"app,omitempty"`
+	// Consents are the documents the user accepted, "<id>@<version>".
+	Consents []string `json:"consents,omitempty"`
+	// Challenges are the bot checks the form passed, such as
+	// "honeypot" and "turnstile".
+	Challenges []string `json:"challenges,omitempty"`
+	ClientIP   string   `json:"client_ip,omitempty"`
+}
+
+// RegistrationRejected is a registration form the gateway refused.
+// Envelope: tenant, subject "app:<id>" (or none), action "register",
+// decision deny.
+type RegistrationRejected struct {
+	Reason   string `json:"reason"` // username_taken, challenge_honeypot, password_too_short, consent_missing, ...
+	Provider string `json:"provider,omitempty"`
+	App      string `json:"app,omitempty"`
+	// Field is the form field the refusal is about, when there is one.
+	Field    string `json:"field,omitempty"`
+	ClientIP string `json:"client_ip,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // OrgMemberWritten is a change to an organization's members through the
 // admin API: a member stored with exactly Roles, or removed. Envelope:
 // tenant "tenant/org", actor "admin", subject "member:<provider>/<sub>",
@@ -474,6 +501,8 @@ const (
 	EventOrgRequestRejected    = "authn.org_request_rejected"
 	EventDirectoryWritten      = "authn.directory_written"
 	EventDirectoryRejected     = "authn.directory_request_rejected"
+	EventUserRegistered        = "authn.user_registered"
+	EventRegistrationRejected  = "authn.registration_rejected"
 
 	EventToolCall          = "tool_call"
 	EventResourceRead      = "resource_read"
@@ -512,6 +541,8 @@ func (OrgInvitationAccepted) AuditEvent() string    { return EventOrgInvitationA
 func (OrgRequestRejected) AuditEvent() string       { return EventOrgRequestRejected }
 func (DirectoryWritten) AuditEvent() string         { return EventDirectoryWritten }
 func (DirectoryRequestRejected) AuditEvent() string { return EventDirectoryRejected }
+func (UserRegistered) AuditEvent() string           { return EventUserRegistered }
+func (RegistrationRejected) AuditEvent() string     { return EventRegistrationRejected }
 func (ToolCall) AuditEvent() string                 { return EventToolCall }
 func (ResourceRead) AuditEvent() string             { return EventResourceRead }
 func (ApprovalRequested) AuditEvent() string        { return EventApprovalRequested }
@@ -552,6 +583,8 @@ func Defs() []Def {
 		{TrackAuthn, OrgRequestRejected{}, NeedSubject | NeedAction | NeedDecision},
 		{TrackAuthn, DirectoryWritten{}, NeedActor | NeedSubject | NeedAction},
 		{TrackAuthn, DirectoryRequestRejected{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
+		{TrackAuthn, UserRegistered{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
+		{TrackAuthn, RegistrationRejected{}, NeedAction | NeedDecision},
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},

@@ -51,6 +51,18 @@ form.login input:focus{outline:2px solid var(--accent);outline-offset:1px}
 p.error{color:var(--danger)}
 `
 
+// registerCSS is the registration form's addition to formCSS, allowed
+// only on that page (registrationPolicy). The honeypot's field sits out of
+// sight rather than hidden, which some form fillers look for.
+const registerCSS = `
+form.login select{min-height:44px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);font:inherit}
+form.login label.check{display:flex;gap:10px;align-items:flex-start;color:var(--text)}
+form.login label.check input{min-height:auto;margin-top:4px}
+.hint{font-size:13px}
+.hp{position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+p.alt{margin:16px 0 0;font-size:14px}
+`
+
 func styleHash(css string) string {
 	sum := sha256.Sum256([]byte(css))
 	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
@@ -89,7 +101,27 @@ var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctyp
 <label>Username or email<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="320" required{{if not .Username}} autofocus{{end}}></label>
 <label>Password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required{{if .Username}} autofocus{{end}}></label>
 <button class="primary" type="submit">Sign in</button></form>
+{{if .Register}}<p class="alt">New here? <a href="{{.Register}}">Create an account</a></p>{{end}}
 {{template "bottom" .}}{{end}}
+
+{{define "register"}}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>{{.Title}}</title><style>` + pageCSS + `</style><style>` + formCSS + `</style><style>` + registerCSS + `</style></head><body><main>
+<h1>Create your account</h1><p>Create an account to sign in with {{.Provider}}.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form class="login" method="post" action="{{.Action}}"><input type="hidden" name="state" value="{{.State}}">
+<label>Username<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="128" required autofocus></label>
+{{if .Email}}<label>Email{{if not .EmailRequired}} (optional){{end}}<input type="email" name="email" value="{{.EmailValue}}" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="320"{{if .EmailRequired}} required{{end}}></label>{{end}}
+{{if .Name}}<label>Full name{{if not .NameRequired}} (optional){{end}}<input name="display_name" value="{{.NameValue}}" autocomplete="name" maxlength="256"{{if .NameRequired}} required{{end}}></label>{{end}}
+<label>Password<input type="password" name="password" autocomplete="new-password" maxlength="1024" required></label>
+{{range .Fields}}{{if eq .Kind "checkbox"}}<label class="check"><input type="checkbox" name="{{.Name}}" value="true"{{if .Checked}} checked{{end}}{{if .Required}} required{{end}}><span>{{.Label}}</span></label>
+{{else if eq .Kind "select"}}<label>{{.Label}}{{if not .Required}} (optional){{end}}<select name="{{.Name}}"{{if .Required}} required{{end}}><option value=""></option>{{range .Options}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Value}}</option>{{end}}</select></label>
+{{else}}<label>{{.Label}}{{if not .Required}} (optional){{end}}{{if .Hint}} <span class="hint">{{.Hint}}</span>{{end}}<input{{if eq .Kind "number"}} type="number" step="{{.Step}}"{{end}} name="{{.Name}}" value="{{.Value}}"{{if .MaxLength}} maxlength="{{.MaxLength}}"{{end}}{{if .Required}} required{{end}}></label>
+{{end}}{{end}}{{range .Consents}}<label class="check"><input type="checkbox" name="{{.Name}}" value="{{.Version}}"{{if .Checked}} checked{{end}}{{if .Required}} required{{end}}><span>{{.Label}}{{if .URL}} (<a href="{{.URL}}" target="_blank" rel="noopener">read it</a>){{end}}{{if not .Required}} (optional){{end}}</span></label>
+{{end}}{{.Widgets}}
+<button class="primary" type="submit">Create account</button></form>
+<p class="alt">Have an account? <a href="{{.SignIn}}">Sign in</a></p>
+</main></body></html>{{end}}
 
 {{define "choose"}}{{template "top" .}}
 <h1>Sign in to continue</h1><p>Choose how you want to sign in.</p>

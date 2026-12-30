@@ -75,8 +75,12 @@ func (s *Server) passwordForm(w http.ResponseWriter, r *http.Request, here *site
 	st.Kind = config.ProviderPassword
 	s.setLoginCookie(w, r, here, st, http.SameSiteLaxMode)
 	w.Header().Set("Content-Security-Policy", formPolicy)
-	renderPage(w, status, "password", map[string]any{"Title": "Sign in", "Provider": p.display,
-		"Action": passwordAction(here, p.id), "State": st.State, "Error": msg, "Username": username})
+	data := map[string]any{"Title": "Sign in", "Provider": p.display,
+		"Action": passwordAction(here, p.id), "State": st.State, "Error": msg, "Username": username}
+	if p.reg != nil {
+		data["Register"] = registerURL(here.public, p.id, st.App, st.Return)
+	}
+	renderPage(w, status, "password", data)
 }
 
 // retryState is a new login with the same app, return address and

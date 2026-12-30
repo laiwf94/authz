@@ -158,6 +158,10 @@ type Provider struct {
 	// idp_metadata_signing_cert_file.
 	IdPMetadataRefresh Duration `json:"idp_metadata_refresh"`
 
+	// Registration, on a password provider, lets people make their own
+	// account from its sign-in form.
+	Registration *Registration `json:"registration"`
+
 	// Filled in by Load.
 	ClientSecret string `json:"-"`
 }
@@ -653,6 +657,9 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 		if len(p.DisplayName) > maxDisplayNameLen {
 			pc.Errorf(path+".display_name", "longer than %d characters", maxDisplayNameLen)
 		}
+		if p.Registration != nil && p.Type != ProviderPassword {
+			pc.Errorf(path+".registration", "only a password provider registers users")
+		}
 		switch p.Type {
 		case ProviderOIDC:
 			p.validateOIDC(path, getenv, pc)
@@ -662,6 +669,9 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 			p.validateSAML(path, pc)
 		case ProviderPassword:
 			p.validatePassword(path, pc)
+			if p.Registration != nil {
+				p.Registration.validate(path+".registration", getenv, pc)
+			}
 		default:
 			pc.Errorf(path+".type", "must be %q or %q, or %q for the directory's users", ProviderOIDC, ProviderSAML, ProviderPassword)
 		}

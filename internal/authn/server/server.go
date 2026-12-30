@@ -256,6 +256,8 @@ func (s *Server) routes() {
 	s.envoy = s.wrap("/auth/envoy/", s.handleEnvoyAuth)
 	s.route(s.public, "GET /login", s.limited(s.handleLogin))
 	s.route(s.public, "POST /login/password/{provider}", s.limited(s.handlePasswordLogin))
+	s.route(s.public, "GET /register/{provider}", s.limited(s.handleRegisterPage))
+	s.route(s.public, "POST /register/{provider}", s.limited(s.handleRegister))
 	s.route(s.public, "GET /callback/{provider}", s.limited(s.handleCallback))
 	s.route(s.public, "POST /saml/{provider}/acs", s.limited(s.handleACS))
 	s.route(s.public, "GET /saml/{provider}/metadata", s.handleSAMLMetadata)

@@ -219,8 +219,9 @@ func (s *Store) hash(ctx context.Context, tenantID, password string, p Params) (
 // Set hashes password with tenantID's parameters and stores it as user
 // id's password, replacing any it had. The user must exist in the
 // directory (ErrNotFound). The password must be valid UTF-8 of 1 to
-// MaxLen bytes. Set applies no password policy: it is for seeding and
-// tests, and Change is what a flow that lets a password be chosen calls.
+// MaxLen bytes. Set applies no password policy: it is for seeding, for
+// tests and for a new user whose password CheckNew has passed (at
+// registration); Change is what a flow that changes a password calls.
 func (s *Store) Set(ctx context.Context, tenantID, id, password string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {

@@ -151,21 +151,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	rt := s.runtimeOf(r)
 	here := s.site(r, rt)
 	q := r.URL.Query()
-	a := rt.apps[q.Get("app")]
-	if a == nil {
-		s.errorPage(w, r, http.StatusBadRequest, "Unknown application", "This sign-in link does not name an application this gateway protects.", "")
+	a, rd, ok := s.loginTarget(w, r, rt, q)
+	if !ok {
 		return
-	}
-	rd := a.defaultURL
-	if v := q.Get("rd"); v != "" {
-		var err error
-		if rd, err = rt.redirects.Validate(v); err != nil {
-			s.audit(r.Context(), audit.Envelope{Subject: "app:" + a.id, Action: "login", Decision: audit.Deny},
-				audit.LoginRejected{Reason: "return_url_not_allowed", App: a.id},
-				slog.String("reason", "return_url_not_allowed"), slog.String("app", a.id))
-			s.errorPage(w, r, http.StatusBadRequest, "Return address not allowed", "The page asked to send you to an address this gateway does not protect.", "")
-			return
-		}
 	}
 	stepRule := q.Get("step_up")
 	var su *policy.StepUp
@@ -201,6 +189,29 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.beginLogin(w, r, rt, here, p, st, su)
+}
+
+// loginTarget is the app a sign-in link names (?app=) and the address to
+// return to (?rd=, or the app's default), or false once it has shown the
+// page that says why the link is refused.
+func (s *Server) loginTarget(w http.ResponseWriter, r *http.Request, rt *runtime, q url.Values) (*app, string, bool) {
+	a := rt.apps[q.Get("app")]
+	if a == nil {
+		s.errorPage(w, r, http.StatusBadRequest, "Unknown application", "This sign-in link does not name an application this gateway protects.", "")
+		return nil, "", false
+	}
+	rd := a.defaultURL
+	if v := q.Get("rd"); v != "" {
+		var err error
+		if rd, err = rt.redirects.Validate(v); err != nil {
+			s.audit(r.Context(), audit.Envelope{Subject: "app:" + a.id, Action: "login", Decision: audit.Deny},
+				audit.LoginRejected{Reason: "return_url_not_allowed", App: a.id},
+				slog.String("reason", "return_url_not_allowed"), slog.String("app", a.id))
+			s.errorPage(w, r, http.StatusBadRequest, "Return address not allowed", "The page asked to send you to an address this gateway does not protect.", "")
+			return nil, "", false
+		}
+	}
+	return a, rd, true
 }
 
 // beginLogin sends the browser to provider p with a new login whose

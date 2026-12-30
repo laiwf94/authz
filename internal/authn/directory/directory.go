@@ -45,6 +45,7 @@
 //	"q"                   -> the tenant's password parameters (same)
 //	"l" "u"|"i" hash      -> a sign-in failure counter, of a username or a
 //	                         client address (internal/authn/lockout)
+//	"c" id                -> the consents the user gave, as JSON
 //
 // where kind is "user" or "group".
 package directory
@@ -108,15 +109,16 @@ const (
 )
 
 const (
-	rowUser   = "u"
-	rowName   = "n"
-	rowEmail  = "e"
-	rowGroup  = "g"
-	rowMember = "m"
-	rowOf     = "o"
-	rowSchema = "s"
-	rowNest   = "x"
-	idSize    = 16
+	rowUser    = "u"
+	rowName    = "n"
+	rowEmail   = "e"
+	rowGroup   = "g"
+	rowMember  = "m"
+	rowOf      = "o"
+	rowSchema  = "s"
+	rowNest    = "x"
+	rowConsent = "c"
+	idSize     = 16
 )
 
 // Rows of storage.SpaceDirectory that internal/authn/password keeps: a
@@ -190,6 +192,45 @@ type User struct {
 	Attributes map[string]any `json:"attributes,omitempty"`
 	Created    time.Time      `json:"created"`
 	Updated    time.Time      `json:"updated"`
+}
+
+// Consent is a user's acceptance of one version of a document, such as
+// terms of service or a privacy notice, recorded when it was given.
+type Consent struct {
+	// ID names the document, such as "terms"; Version is the version
+	// accepted, such as "2026-12".
+	ID      string    `json:"id"`
+	Version string    `json:"version"`
+	Given   time.Time `json:"given"`
+}
+
+// MaxConsents is the most consents a user has recorded.
+const MaxConsents = 32
+
+// MaxConsentLen is the longest consent ID or version.
+const MaxConsentLen = 64
+
+func validConsents(cs []Consent) error {
+	if len(cs) > MaxConsents {
+		return fmt.Errorf("%w: %d consents exceed %d", ErrInvalid, len(cs), MaxConsents)
+	}
+	seen := make(map[string]bool, len(cs))
+	for _, c := range cs {
+		if c.ID == "" || c.Version == "" {
+			return fmt.Errorf("%w: a consent needs an ID and a version", ErrInvalid)
+		}
+		if err := validText("consent ID", c.ID, MaxConsentLen); err != nil {
+			return err
+		}
+		if err := validText("consent version", c.Version, MaxConsentLen); err != nil {
+			return err
+		}
+		if seen[c.ID] {
+			return fmt.Errorf("%w: consent %s given twice", ErrInvalid, c.ID)
+		}
+		seen[c.ID] = true
+	}
+	return nil
 }
 
 // Group is a named set of users and other groups.
@@ -424,8 +465,20 @@ func normalGroup(g Group) (Group, error) {
 // clock. A taken ID, username or email address is ErrExists; attributes
 // that do not fit the tenant's user schema are ErrSchema.
 func (d *Directory) CreateUser(tenantID string, u User) (User, error) {
+	return d.CreateUserConsenting(tenantID, u, nil)
+}
+
+// CreateUserConsenting is CreateUser for a user who gave consents as
+// they were made, such as at registration: the user and its consents are
+// written in one commit, so neither is ever stored without the other. A
+// consent without an ID or a version, or given twice, is ErrInvalid; one
+// without a time is given now.
+func (d *Directory) CreateUserConsenting(tenantID string, u User, consents []Consent) (User, error) {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
+		return User{}, err
+	}
+	if err := validConsents(consents); err != nil {
 		return User{}, err
 	}
 	if u.ID == "" {
@@ -458,12 +511,46 @@ func (d *Directory) CreateUser(tenantID string, u User) (User, error) {
 				return err
 			}
 		}
+		if len(consents) > 0 {
+			cs := slices.Clone(consents)
+			for i := range cs {
+				if cs[i].Given.IsZero() {
+					cs[i].Given = now
+				}
+				cs[i].Given = cs[i].Given.UTC()
+			}
+			if err := putJSON(tx, cs, rowConsent, u.ID); err != nil {
+				return err
+			}
+		}
 		return putJSON(tx, u, rowUser, u.ID)
 	})
 	if err != nil {
 		return User{}, err
 	}
 	return u, nil
+}
+
+// Consents returns the consents user id gave, in the order they were
+// recorded, or an error wrapping ErrNotFound for a user that does not
+// exist. A user who gave none has none.
+func (d *Directory) Consents(tenantID, id string) ([]Consent, error) {
+	sc, err := scopeOf(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidUserID(id); err != nil {
+		return nil, err
+	}
+	var cs []Consent
+	err = d.ts.View(sc, func(tx *tenant.Tx) error {
+		if _, err := getUser(tx, id); err != nil {
+			return err
+		}
+		_, err := getJSON(tx, &cs, rowConsent, id)
+		return err
+	})
+	return cs, err
 }
 
 // claim writes index row kind/key -> id, or fails with ErrExists if it
@@ -610,7 +697,8 @@ func (d *Directory) UpdateUser(tenantID, id string, fn func(*User) error) (User,
 
 // DeleteUser removes tenantID's user id, its username and email address
 // (free for another user from then on), its group memberships and its
-// password and password history, or returns an error wrapping ErrNotFound.
+// password and password history and its consents, or returns an error
+// wrapping ErrNotFound.
 func (d *Directory) DeleteUser(tenantID, id string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -645,6 +733,9 @@ func (d *Directory) DeleteUser(tenantID, id string) error {
 			return err
 		}
 		if err := tx.Delete(storage.SpaceDirectory, PasswordHistoryRow, id); err != nil {
+			return err
+		}
+		if err := tx.Delete(storage.SpaceDirectory, rowConsent, id); err != nil {
 			return err
 		}
 		return tx.Delete(storage.SpaceDirectory, rowUser, id)

@@ -183,8 +183,9 @@ type Changed struct {
 
 // Change holds password to tenantID's password policy and, when it
 // passes, stores it as user id's password as Set does. It is what every
-// flow that lets a password be chosen calls: the admin API now,
-// registration and reset later. A refusal is a *PolicyError (ErrPolicy)
+// flow that changes a user's password calls: the admin API now, reset
+// later (registration, whose user does not exist yet, calls CheckNew). A
+// refusal is a *PolicyError (ErrPolicy)
 // saying why, checked in order of cost: length, the user's username and
 // email address, the breached-password check, then the user's last
 // History passwords, each a hash. A breached-password source that cannot
@@ -226,6 +227,52 @@ func (s *Store) Change(ctx context.Context, tenantID, id, password string) (Chan
 		return Changed{}, err
 	}
 	pol := tp.Policy
+	out, err := s.checkFresh(ctx, pol, u, password)
+	if err != nil {
+		return out, err
+	}
+	for _, encoded := range prev {
+		same, err := s.matchesOld(ctx, encoded, password)
+		if err != nil {
+			return out, fmt.Errorf("password history of %s: %w", id, err)
+		}
+		if same {
+			return out, refuse(ReasonReused, "a password may not repeat any of the user's last %d", pol.History)
+		}
+	}
+	encoded, err := s.hash(ctx, tenantID, password, p)
+	if err != nil {
+		return out, err
+	}
+	return out, s.put(sc, id, Credential{Hash: encoded})
+}
+
+// CheckNew holds password to tenantID's policy for u, a user about to be
+// made with it (at registration, say), before anything is written: the
+// checks of Change but history, which a new user has none of. A refusal
+// is a *PolicyError; a breached-password source that cannot be read is
+// breach.ErrUnavailable when the check fails closed.
+func (s *Store) CheckNew(ctx context.Context, tenantID string, u directory.User, password string) (Changed, error) {
+	sc, err := scopeOf(tenantID)
+	if err != nil {
+		return Changed{}, err
+	}
+	if password == "" || !utf8.ValidString(password) {
+		return Changed{}, fmt.Errorf("%w: a password is valid UTF-8 of 1 to %d bytes", ErrInvalid, MaxLen)
+	}
+	var tp TenantPolicy
+	if err := s.ts.View(sc, func(tx *tenant.Tx) error {
+		tp, err = s.policy(tx)
+		return err
+	}); err != nil {
+		return Changed{}, err
+	}
+	return s.checkFresh(ctx, tp.Policy, u, password)
+}
+
+// checkFresh holds password to pol for user u, in order of cost: length,
+// u's names, then the breached-password check.
+func (s *Store) checkFresh(ctx context.Context, pol Policy, u directory.User, password string) (Changed, error) {
 	if n := utf8.RuneCountInString(password); n < pol.MinLength {
 		return Changed{}, refuse(ReasonTooShort, "a password needs at least %d characters", pol.MinLength)
 	} else if n > pol.MaxLength || len(password) > MaxLen {
@@ -243,20 +290,7 @@ func (s *Store) Change(ctx context.Context, tenantID, id, password string) (Chan
 	case err != nil:
 		return out, err
 	}
-	for _, encoded := range prev {
-		same, err := s.matchesOld(ctx, encoded, password)
-		if err != nil {
-			return out, fmt.Errorf("password history of %s: %w", id, err)
-		}
-		if same {
-			return out, refuse(ReasonReused, "a password may not repeat any of the user's last %d", pol.History)
-		}
-	}
-	encoded, err := s.hash(ctx, tenantID, password, p)
-	if err != nil {
-		return out, err
-	}
-	return out, s.put(sc, id, Credential{Hash: encoded})
+	return out, nil
 }
 
 // matchesUser names the part of u's record password is, ignoring case:

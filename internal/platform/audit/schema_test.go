@@ -75,6 +75,10 @@ func mixedEvents() []struct {
 			DirectoryWritten{Kind: "member", ID: "eng", Op: "add", Member: "user:u1"}},
 		{Envelope{Tenant: "acme", Actor: "admin", Subject: "user:u1", Action: "directory_password.import", Decision: Deny},
 			DirectoryRequestRejected{Kind: "password", ID: "u1", Op: "import", Reason: "invalid_argument", Error: "password: unsupported hash format"}},
+		{Envelope{Tenant: "acme", Actor: "u2", Subject: "user:u2", Action: "register", Decision: Allow},
+			UserRegistered{Provider: "local", App: "wiki", Consents: []string{"terms@2026-12"}, Challenges: []string{"honeypot"}, ClientIP: "203.0.113.7"}},
+		{Envelope{Tenant: "acme", Subject: "app:wiki", Action: "register", Decision: Deny},
+			RegistrationRejected{Reason: "consent_missing", Provider: "local", App: "wiki", Field: "consent.terms"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }

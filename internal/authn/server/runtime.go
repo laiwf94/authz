@@ -53,6 +53,8 @@ type provider struct {
 	cfg    config.Provider
 	claims []string
 	ring   *keys.Ring
+	// reg is a password provider's registration, or nil.
+	reg *registration
 }
 
 type app struct {
@@ -152,6 +154,8 @@ func buildRuntime(ctx context.Context, cfg *config.Config, o buildOptions) (*run
 		case config.ProviderPassword:
 			if !o.directory {
 				err = errors.New("password sign-in needs a user directory, which this gateway runs without")
+			} else if pc.Registration != nil {
+				p.reg, err = newRegistration(pc.Registration, client)
 			}
 		}
 		if err != nil {
