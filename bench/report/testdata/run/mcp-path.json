@@ -1,0 +1,100 @@
+{
+ "date": "2026-12-30",
+ "hardware": {
+  "machine": "local",
+  "cpu": "AMD EPYC 7763",
+  "vcpus": 4,
+  "memory": "",
+  "os": "",
+  "kernel": "",
+  "docker": "",
+  "cgroup": "",
+  "go": "go1.27.5"
+ },
+ "about": "The scenario is the published MCP one.",
+ "gateway_cpus": 2,
+ "rate_per_s": 200,
+ "warmup": "5s",
+ "duration": "30s",
+ "slo_p99_ms": 10,
+ "load_ceiling_per_s": 6000,
+ "target_added_p99_ms": 1,
+ "commands": [
+  "go run ./bench/cmd/authzpgo compare -before=329021d7e0c7"
+ ],
+ "upstream": [
+  {
+   "p50_ns": 800000,
+   "p99_ns": 1400000
+  },
+  {
+   "p50_ns": 900000,
+   "p99_ns": 1600000
+  },
+  {
+   "p50_ns": 850000,
+   "p99_ns": 1500000
+  }
+ ],
+ "builds": [
+  {
+   "name": "before",
+   "commit": "329021d7e0c7",
+   "binary_bytes": 27000000,
+   "rounds": [
+    {
+     "p50_ns": 2000000,
+     "p99_ns": 3400000,
+     "cpu_per_call_ns": 800000,
+     "sustained_per_s": 2000,
+     "peak_rss_bytes": 24000000
+    },
+    {
+     "p50_ns": 2100000,
+     "p99_ns": 3700000,
+     "cpu_per_call_ns": 820000,
+     "sustained_per_s": 1900,
+     "peak_rss_bytes": 25000000
+    },
+    {
+     "p50_ns": 1950000,
+     "p99_ns": 3600000,
+     "cpu_per_call_ns": 790000,
+     "sustained_per_s": 2100,
+     "peak_rss_bytes": 23000000
+    }
+   ]
+  },
+  {
+   "name": "after",
+   "commit": "347bed540c2b",
+   "binary_bytes": 27540000,
+   "rounds": [
+    {
+     "p50_ns": 1500000,
+     "p99_ns": 2300000,
+     "cpu_per_call_ns": 600000,
+     "sustained_per_s": 3000,
+     "peak_rss_bytes": 22000000
+    },
+    {
+     "p50_ns": 1700000,
+     "p99_ns": 2900000,
+     "cpu_per_call_ns": 640000,
+     "sustained_per_s": 2800,
+     "peak_rss_bytes": 22500000
+    },
+    {
+     "p50_ns": 1600000,
+     "p99_ns": 3800000,
+     "cpu_per_call_ns": 610000,
+     "sustained_per_s": 3200,
+     "peak_rss_bytes": 21000000
+    }
+   ]
+  }
+ ],
+ "notes": [
+  "The rest of the added p99 is the audit log's fsync."
+ ]
+}

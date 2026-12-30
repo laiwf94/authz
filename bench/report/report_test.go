@@ -140,6 +140,7 @@ func fixture(t *testing.T, dir string) {
 		{Reference: "openfga/openfga:v1.23.0", Digest: "sha256:cc33", Platform: "linux/amd64", CompressedBytes: 28_000_000},
 	})
 	write("pgo.json", pgoFixture())
+	write("mcp-path.json", mcpPathFixture())
 	write("run.json", Run{
 		Title: "authz against SpiceDB and OpenFGA, and authz mcp in front of an MCP upstream", Date: "2026-12-01", Commit: "0123abc",
 		Hardware: Hardware{Machine: "GitHub ubuntu-latest", CPU: "AMD EPYC 7763", VCPUs: 4, Memory: "16 GB", OS: "Ubuntu 24.04", Kernel: "6.8",
@@ -148,8 +149,9 @@ func fixture(t *testing.T, dir string) {
 		Dataset: Dataset{Size: "1m", Seed: 1, Relationships: 999999, Users: 23466},
 		Setup: []string{"docker compose -f bench/products/compose.yaml --profile authz --profile spicedb --profile openfga up -d",
 			"./authzdata load -size 1m -api http://127.0.0.1:18080 -schema"},
-		Images: "images.json",
-		PGO:    "pgo.json",
+		Images:  "images.json",
+		PGO:     "pgo.json",
+		MCPPath: "mcp-path.json",
 		Scenarios: []Scenario{
 			{Key: "check", Title: "Permission checks", About: "Checks and bulk checks | over the document-sharing graph.", Op: "check", SLO: 10,
 				Products: []Product{
@@ -397,6 +399,7 @@ func editedRun(t *testing.T, edit func(r *Run)) string {
 	}
 	join(&r.Images)
 	join(&r.PGO)
+	join(&r.MCPPath)
 	edit(&r)
 	for i := range r.Scenarios {
 		for j := range r.Scenarios[i].Products {

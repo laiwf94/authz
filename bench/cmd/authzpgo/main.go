@@ -4,6 +4,7 @@
 //
 //	authzpgo run     [flags]   record the profile, then measure both builds
 //	authzpgo measure [flags]   measure both builds with the profile -o already describes
+//	authzpgo compare -before REV [flags]   measure the gateway at REV against the tree
 //
 // run builds the tree without a profile, runs `authz mcp` in front of
 // `authz mcpfake` with the published MCP scenario's configuration at
@@ -14,6 +15,14 @@
 // gateway's CPU time per call, and a search for the highest rate it
 // sustains with p99 within -slo. The result goes to -o, which a run
 // manifest names in its pgo member so BENCHMARKS.md reports it.
+//
+// compare measures the MCP path before and after a piece of work on it:
+// it checks REV out into a git worktree, builds authz there and in the
+// tree, each with its own `go build ./cmd/authz`, and measures both in the
+// same alternating rounds, each round starting with the fake alone at
+// -rate so the latency the gateway adds is taken within the round. Its
+// result, by default bench/mcp-path.json, keeps the notes of the file it
+// replaces; a run manifest names it in its mcp_path member.
 //
 // The gateway is pinned to -gateway-cpus and the fake and authzbench to
 // -load-cpus with taskset, so the load never competes with what it
@@ -51,7 +60,7 @@ func main() {
 	os.Exit(code)
 }
 
-const usage = "usage: authzpgo run|measure [flags]; authzpgo <command> -h for the flags"
+const usage = "usage: authzpgo run|measure|compare [flags]; authzpgo <command> -h for the flags"
 
 // noDocker answers docker with "not used", since nothing here runs in
 // a container, and runs everything else.
@@ -71,10 +80,29 @@ var (
 	commitFunc  = func(ctx context.Context, root string) (string, error) {
 		return publish.Commit(ctx, publish.OS{Dir: root})
 	}
+	compareFunc  = pgo.Compare
+	checkoutFunc = checkout
 )
 
+// checkout adds a detached git worktree of rev at dir and returns its
+// commit and a function that removes it again.
+func checkout(ctx context.Context, root, rev, dir string) (string, func(), error) {
+	x := publish.OS{Dir: root}
+	out, err := x.Output(ctx, publish.Cmd{Args: []string{"git", "rev-parse", "--verify", "--short=12", rev + "^{commit}"}})
+	if err != nil {
+		return "", nil, fmt.Errorf("-before %s: %w", rev, err)
+	}
+	commit := strings.TrimSpace(string(out))
+	if _, err := x.Output(ctx, publish.Cmd{Args: []string{"git", "worktree", "add", "--detach", dir, commit}}); err != nil {
+		return "", nil, fmt.Errorf("git worktree add: %w", err)
+	}
+	return commit, func() {
+		_, _ = x.Output(context.WithoutCancel(ctx), publish.Cmd{Args: []string{"git", "worktree", "remove", "--force", dir}})
+	}, nil
+}
+
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish.Executor) int {
-	if len(args) == 0 || (args[0] != "run" && args[0] != "measure") {
+	if len(args) == 0 || (args[0] != "run" && args[0] != "measure" && args[0] != "compare") {
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "help" || args[0] == "--help") {
 			fmt.Fprintln(stdout, usage)
 			return 0
@@ -88,7 +116,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	fs.SetOutput(stderr)
 	tree := fs.String("tree", ".", "the module root to build")
 	work := fs.String("work", "", "scratch directory (default: a new temporary one, removed after)")
-	out := fs.String("o", "bench/pgo.json", "the result, relative to the tree")
+	defOut := "bench/pgo.json"
+	if cmd == "compare" {
+		defOut = "bench/mcp-path.json"
+	}
+	out := fs.String("o", defOut, "the result, relative to the tree")
+	before := fs.String("before", "", "compare: the revision to measure the tree against")
+	target := fs.Float64("target-added-p99", 1, "compare: the roadmap's goal for the added p99, in ms (0: none)")
 	profile := fs.String("profile", "cmd/authz/default.pgo", "the profile, relative to the tree")
 	machine := fs.String("machine", "local", "the machine's name, as the report should give it")
 	rounds := fs.Int("rounds", 5, "rounds per build")
@@ -114,6 +148,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "authzpgo: unexpected arguments:", fs.Args())
+		return 2
+	}
+	if (cmd == "compare") != (*before != "") || *target < 0 {
+		fmt.Fprintln(stderr, "authzpgo: -before is for compare, which needs it; -target-added-p99 cannot be negative")
 		return 2
 	}
 	for _, p := range []string{*out, *profile} {
@@ -159,9 +197,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	hw.Docker = ""
 
 	outPath := filepath.Join(root, *out)
+	line := strings.TrimSpace("go run ./bench/cmd/authzpgo " + cmd + " " + strings.Join(flagLine(fs), " "))
+	if cmd == "compare" {
+		return compare(ctx, d, root, commit, *before, outPath, *out, line, *target, *rounds, hw, stdout, stderr)
+	}
 	var rec report.PGOProfile
 	var commands []string
-	line := strings.TrimSpace("go run ./bench/cmd/authzpgo " + cmd + " " + strings.Join(flagLine(fs), " "))
 	switch cmd {
 	case "run":
 		r, err := recordFunc(ctx, d, filepath.Join(root, *profile), commit, *recordRate, *recordFor)
@@ -227,6 +268,68 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	fmt.Fprintf(stdout, "%s: p99 %.3f -> %.3f ms, CPU per call %.1f -> %.1f µs, sustained %d -> %d/s\n", *out,
 		float64(off.P99)/1e6, float64(on.P99)/1e6, float64(off.CPUPerCall)/1e3, float64(on.CPUPerCall)/1e3, off.Sustained, on.Sustained)
 	return 0
+}
+
+// compare measures the gateway at before against the tree and writes the
+// result to outPath, keeping the notes of the result it replaces.
+func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath, out, line string, target float64,
+	rounds int, hw report.Hardware, stdout, stderr io.Writer) int {
+	var notes []string
+	if b, err := os.ReadFile(outPath); err == nil {
+		var prev report.MCPPath
+		if err := json.Unmarshal(b, &prev); err != nil {
+			fmt.Fprintf(stderr, "authzpgo: %s: %v\n", out, err)
+			return 1
+		}
+		notes = prev.Notes
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	dir := filepath.Join(d.Work, "before-tree")
+	beforeCommit, cleanup, err := checkoutFunc(ctx, root, before, dir)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	defer cleanup()
+	res, err := compareFunc(ctx, d, pgo.Tree{Name: "before", Commit: beforeCommit, Dir: dir},
+		pgo.Tree{Name: "after", Commit: commit, Dir: root}, rounds)
+	if err != nil {
+		fmt.Fprintln(stderr, "authzpgo: compare:", err)
+		return 1
+	}
+	res.Date = time.Now().UTC().Format(time.DateOnly)
+	res.Hardware = hw
+	res.About = fmt.Sprintf("The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, "+
+		"through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, %d workers.", d.Workers)
+	res.TargetAddedP99 = target
+	res.Commands = []string{line}
+	res.Notes = notes
+	if err := res.Check(); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	if err := writeJSON(outPath, res); err != nil {
+		fmt.Fprintln(stderr, "authzpgo:", err)
+		return 1
+	}
+	a, b := res.Summary(0), res.Summary(1)
+	fmt.Fprintf(stdout, "%s: added p99 %.3f -> %.3f ms, CPU per call %.1f -> %.1f µs, sustained %d -> %d/s, peak memory %.1f -> %.1f MB\n", out,
+		float64(a.AddedP99)/1e6, float64(b.AddedP99)/1e6, float64(a.CPUPerCall)/1e3, float64(b.CPUPerCall)/1e3,
+		a.Sustained, b.Sustained, float64(a.PeakRSS)/(1<<20), float64(b.PeakRSS)/(1<<20))
+	return 0
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
 // flagLine is the flags set on the command line, sorted, leaving out

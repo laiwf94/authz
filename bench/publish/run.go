@@ -151,23 +151,40 @@ func (p *Publisher) Run(ctx context.Context) (err error) {
 	run.Targets = slices.DeleteFunc(slices.Clone(run.Targets), func(t report.Target) bool {
 		return !slices.ContainsFunc(run.Scenarios, func(s report.Scenario) bool { return s.Key == t.Scenario })
 	})
-	if p.Plan.PGO != "" {
-		// run.json names it relative to itself, as it does every file.
-		results, err := filepath.Abs(p.Results)
-		if err != nil {
-			return err
+	// run.json names the measurements made on their own schedule
+	// relative to itself, as it does every file.
+	for _, f := range []struct {
+		name     string
+		from     string
+		manifest *string
+	}{{"pgo", p.Plan.PGO, &run.PGO}, {"mcp_path", p.Plan.MCPPath, &run.MCPPath}} {
+		if f.from == "" {
+			continue
 		}
-		pgo, err := filepath.Abs(p.Plan.PGO)
+		rel, err := p.relative(f.from)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", f.name, err)
 		}
-		rel, err := filepath.Rel(results, pgo)
-		if err != nil {
-			return fmt.Errorf("pgo: %w", err)
-		}
-		run.PGO = filepath.ToSlash(rel)
+		*f.manifest = rel
 	}
 	return p.write(run)
+}
+
+// relative is path relative to the results directory, with slashes.
+func (p *Publisher) relative(path string) (string, error) {
+	results, err := filepath.Abs(p.Results)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(results, abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(rel), nil
 }
 
 // scenario measures every product of a scenario in turn.

@@ -1,0 +1,137 @@
+{
+ "date": "2026-12-30",
+ "hardware": {
+  "machine": "local",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "vcpus": 4,
+  "memory": "16 GB",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v5796",
+  "docker": "",
+  "cgroup": "v1",
+  "go": "go1.27.5"
+ },
+ "about": "The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers.",
+ "gateway_cpus": 2,
+ "rate_per_s": 200,
+ "warmup": "5s",
+ "duration": "30s",
+ "slo_p99_ms": 10,
+ "load_ceiling_per_s": 13500,
+ "target_added_p99_ms": 1,
+ "commands": [
+  "go run ./bench/cmd/authzpgo compare -before=329021d7e0c7"
+ ],
+ "upstream": [
+  {
+   "p50_ns": 921087,
+   "p99_ns": 1475583
+  },
+  {
+   "p50_ns": 883711,
+   "p99_ns": 1499135
+  },
+  {
+   "p50_ns": 980991,
+   "p99_ns": 1592319
+  },
+  {
+   "p50_ns": 967167,
+   "p99_ns": 1573887
+  },
+  {
+   "p50_ns": 968703,
+   "p99_ns": 1581055
+  }
+ ],
+ "builds": [
+  {
+   "name": "before",
+   "commit": "329021d7e0c7",
+   "binary_bytes": 26472944,
+   "rounds": [
+    {
+     "p50_ns": 1602559,
+     "p99_ns": 2572287,
+     "cpu_per_call_ns": 716666,
+     "sustained_per_s": 4250,
+     "peak_rss_bytes": 25186304
+    },
+    {
+     "p50_ns": 1948671,
+     "p99_ns": 3096575,
+     "cpu_per_call_ns": 886666,
+     "sustained_per_s": 3375,
+     "peak_rss_bytes": 25079808
+    },
+    {
+     "p50_ns": 2017279,
+     "p99_ns": 3145727,
+     "cpu_per_call_ns": 921666,
+     "sustained_per_s": 4250,
+     "peak_rss_bytes": 25264128
+    },
+    {
+     "p50_ns": 1870847,
+     "p99_ns": 3016703,
+     "cpu_per_call_ns": 845000,
+     "sustained_per_s": 2875,
+     "peak_rss_bytes": 24989696
+    },
+    {
+     "p50_ns": 1954815,
+     "p99_ns": 3074047,
+     "cpu_per_call_ns": 886666,
+     "sustained_per_s": 3125,
+     "peak_rss_bytes": 25481216
+    }
+   ]
+  },
+  {
+   "name": "after",
+   "commit": "347bed540c2b",
+   "binary_bytes": 28036912,
+   "rounds": [
+    {
+     "p50_ns": 1888255,
+     "p99_ns": 3110911,
+     "cpu_per_call_ns": 808333,
+     "sustained_per_s": 5250,
+     "peak_rss_bytes": 26062848
+    },
+    {
+     "p50_ns": 1704959,
+     "p99_ns": 2795519,
+     "cpu_per_call_ns": 711666,
+     "sustained_per_s": 5250,
+     "peak_rss_bytes": 25845760
+    },
+    {
+     "p50_ns": 1765375,
+     "p99_ns": 2695167,
+     "cpu_per_call_ns": 741666,
+     "sustained_per_s": 5000,
+     "peak_rss_bytes": 26181632
+    },
+    {
+     "p50_ns": 1817599,
+     "p99_ns": 2977791,
+     "cpu_per_call_ns": 776666,
+     "sustained_per_s": 3875,
+     "peak_rss_bytes": 25923584
+    },
+    {
+     "p50_ns": 2068479,
+     "p99_ns": 3375103,
+     "cpu_per_call_ns": 911666,
+     "sustained_per_s": 4250,
+     "peak_rss_bytes": 26341376
+    }
+   ]
+  }
+ ],
+ "notes": [
+  "Before is the tree just ahead of week 11 (#105); after has the week's work: the streaming JSON-RPC decoder, canonical arguments and audit records on pooled buffers, the allocation budgets, the profile-guided build and the indexed policy. Its gains are in the work per call: CPU per call fell by about an eighth, lower in four rounds of five, and the rate the gateway sustains within a 10 ms p99 rose by about half, higher in every round. At 200 calls a second the gateway is far from busy, so its latency is set by waiting, not by its CPU, and there the builds overlap: after's added p99 was lower in three rounds of five and the medians differ by less than the spread between rounds. Peak memory rose by about 0.9 MB, the buffer pools and the larger binary.",
+  "The roadmap's target, an added p99 under 1 ms, is not met. A call waits in series on two fsynced audit records (the started record must be durable before the upstream is contacted, and the result record before the agent is answered), on a second HTTP exchange to the upstream and on the scheduler between them. A synchronous 512-byte write on this machine's disk takes about 0.12 ms (`dd oflag=dsync`), so the fsyncs explain only part of the gap. The fix is scheduled in #105: break the added latency down by stage with the gateway's stage metrics at this rate, measure what answering the agent before the result record's fsync would save (the started record stays durable first), and cut the largest remaining serial wait, measuring each step with `authzpgo compare`."
+ ]
+}

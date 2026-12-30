@@ -20,7 +20,7 @@ report.
 | `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89); measures write throughput through an authz binary (#92) |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
-| `cmd/authzpgo`, `pgo` | Records `cmd/authz/default.pgo`, the profile every authz build is optimised with, from the gateway under the MCP scenario, and measures the build with and without it into `pgo.json` (#105) |
+| `cmd/authzpgo`, `pgo` | Records `cmd/authz/default.pgo`, the profile every authz build is optimised with, from the gateway under the MCP scenario, and measures the build with and without it into `pgo.json`; `compare` measures the MCP path at two commits into `mcp-path.json` (#105) |
 | `thresholds.json` | The gated numbers, their noise bands from 20 baseline runs, and absolute limits |
 | `image-baseline.json` | Image size baseline for the CI image gate (week 1) |
 
@@ -739,3 +739,33 @@ recorded. It lives beside `thresholds.json` rather than in `results/`,
 which a published run empties first: `publish.json` names it, so every
 run's `run.json` carries it and BENCHMARKS.md reports the medians, the
 change and every round.
+
+## The MCP path, before and after
+
+```
+go run ./bench/cmd/authzpgo compare -before=329021d7e0c7   # the gateway at that commit against the tree, into bench/mcp-path.json
+make bench-report                                          # BENCHMARKS.md's "MCP path, before and after" section
+```
+
+`compare` answers what a piece of work on the gateway bought, end to end.
+It checks `-before` out into a git worktree in its scratch directory, builds
+`./cmd/authz` there and in the tree, each with its own plain `go build` (so
+each with its own `default.pgo`, if it has one), and measures both in
+`-rounds` rounds (5), alternating which goes first, with the same settings
+and method as the profile-guided measurement above: the gateway pinned to
+`-gateway-cpus`, a fixed-rate run giving p50, p99 and CPU per call, then the
+throughput search. Two things are added:
+
+- Each round starts with the fake alone at the same rate, and the latency a
+  gateway adds is its p50 or p99 minus the fake's in the same round, so drift
+  on the machine between rounds is not counted as the gateway's.
+- After the fixed-rate run, the gateway's peak resident memory (`VmHWM` from
+  `/proc/<pid>/status`) is read, before the search pushes it further.
+
+Both gateways get the tree's scenario configuration and policy, and the fake
+and the load generator are the tree's, so the gateway is the only thing that
+differs. `-target-added-p99` (1 ms, the roadmap's) is the goal the report
+checks the added p99 against. `mcp-path.json` keeps every round; its `notes`
+are written by hand, say what the figures show and what is left, and survive
+a new measurement. `publish.json` names it like `pgo.json`, so every run's
+`run.json` carries it.

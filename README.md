@@ -1012,6 +1012,16 @@ a CPU profile of `authz mcp` under the MCP scenario. BENCHMARKS.md's
 builds again. On the first measurement the gain was within the noise of
 the machine: the gateway spends most of its CPU in system calls.
 
+BENCHMARKS.md's "MCP path, before and after" section measures the gateway
+before and after week 11's hot path work (#105) on the same machine, five
+rounds alternating: CPU per call fell from 887 to 777 µs and the rate it
+sustains within a 10 ms p99 rose from 1,687 to 2,500 calls a second per
+vCPU, at 0.9 MB more peak memory. The added p99 at 200 calls a second moved
+from 1.49 to 1.40 ms, within the noise between rounds, so the 1 ms target is
+not met yet: the call waits in series on two fsynced audit records and a
+second HTTP exchange, and that work is scheduled next.
+`go run ./bench/cmd/authzpgo compare -before=REV` measures it again.
+
 ## Code map
 
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model, the

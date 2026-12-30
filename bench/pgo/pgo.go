@@ -596,6 +596,12 @@ func (s Settings) ceiling(ctx context.Context, fakeBin, dir string) (int, error)
 // round measures one build once: a fixed-rate run for latency and CPU
 // per call, then the throughput search, on a fresh stack.
 func (s Settings) round(ctx context.Context, gwBin, fakeBin, dir string) (report.PGORound, []string, error) {
+	return s.roundWith(ctx, gwBin, fakeBin, dir, nil)
+}
+
+// roundWith is round, calling afterFixed (when not nil) with the stack
+// once the fixed-rate run is over and before the search.
+func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, afterFixed func(*stack) error) (report.PGORound, []string, error) {
 	st, err := s.startStack(ctx, gwBin, fakeBin, dir, "")
 	if err != nil {
 		return report.PGORound{}, nil, err
@@ -622,6 +628,11 @@ func (s Settings) round(ctx context.Context, gwBin, fakeBin, dir string) (report
 	}
 	if !fixed.Pass || fixed.OK == 0 {
 		return report.PGORound{}, nil, fmt.Errorf("the fixed-rate run at %d/s did not pass, so its latencies do not measure the build", s.Rate)
+	}
+	if afterFixed != nil {
+		if err := afterFixed(st); err != nil {
+			return report.PGORound{}, nil, err
+		}
 	}
 	r := report.PGORound{P50: fixed.P50, P99: fixed.P99, CPUPerCall: (cpu1 - cpu0).Nanoseconds() / fixed.OK}
 	if r.CPUPerCall <= 0 {

@@ -68,6 +68,7 @@ func (r *renderer) write() {
 	for _, s := range r.d.Scenarios {
 		r.scenario(s)
 	}
+	r.mcpPath()
 	r.pgo()
 	r.footprint()
 	r.method()

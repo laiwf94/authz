@@ -276,5 +276,6 @@
    "max": 25
   }
  ],
- "pgo": "../pgo.json"
+ "pgo": "../pgo.json",
+ "mcp_path": "../mcp-path.json"
 }

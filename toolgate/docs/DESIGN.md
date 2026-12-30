@@ -963,6 +963,30 @@ keeps the hot paths' inlining tied to how the gateway is really used. The
 places to look for real gains are fewer system calls per call (batching
 audit fsyncs across concurrent calls) and fewer allocations.
 
+What week 11 bought end to end is measured by `go run ./bench/cmd/authzpgo
+compare`, which builds the gateway at an earlier commit and at the tree and
+measures both in alternating rounds, each round starting with the fake alone
+so the added latency is taken within the round (bench/README.md has the
+method, BENCHMARKS.md's "MCP path, before and after" section the result).
+Against the tree just before the week (329021d), on 30 December 2026, five
+rounds: CPU per call 887 to 777 µs (lower in four rounds of five),
+sustained rate within a 10 ms p99 3,375 to 5,000 calls a second on two CPUs
+(higher in every round), peak memory 25.2 to 26.1 MB. At 200 calls a
+second the added p99 went from 1.49 to 1.40 ms and the added p50 from 0.99
+to 0.85 ms, but the rounds overlap (after's added p99 was lower in three of
+five), because at that rate the gateway is mostly idle and its latency is
+waiting, not computing. The target of an added p99 under 1 ms is not met.
+A tool call waits in series on the started record's fsync (it must be
+durable before the upstream is contacted), the HTTP exchange with the
+upstream, and the result record's fsync before the agent is answered. A
+synchronous small write takes about 0.12 ms on the measuring machine's disk,
+so the fsyncs are part of the gap, not all of it. The next step, a task in
+#105, breaks the added latency down by stage with the stage metrics at that
+rate, measures what answering the agent before the result record's fsync
+would save (the started record keeps its guarantee; the change lands only
+with the failure table saying what a crash then loses), and cuts the
+largest remaining wait, each step measured with `compare`.
+
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
 `initialize`, keeps the session, and re-initializes once when the server says

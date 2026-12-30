@@ -169,6 +169,53 @@ Throughput per vCPU is the highest rate a product sustained in its sweep with no
 
 </details>
 
+## MCP path, before and after
+
+authz mcp before (commit `329021d7e0c7`) against after (commit `347bed540c2b`), each built with `go build ./cmd/authz` from its own tree and measured on local, 4 vCPUs (Intel(R) Xeon(R) Processor @ 2.30GHz), built with go1.27.5, on 2026-12-30. The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers. Both serve the same configuration in front of the same MCP fake. The gateway is pinned to 2 vCPUs, the fake and the load generator to the others.
+
+Latency, CPU per call and peak memory come from 200 calls per second for 30s after a 5s warmup; the added latency is the gateway's minus the upstream alone's at the same rate in the same round. Sustained throughput is the highest rate a search found with nothing left unsent, errors within authzbench's limit and p99 within 10 ms, divided by the gateway's vCPUs. Each figure is the median of 5 rounds, the two builds alternating in each. The fake alone, beside the load generator, sustained 13500/s in the same search: no build can be measured above that.
+
+| Build | commit | binary | p50 | p99 | added p50 | added p99 | CPU per call | sustained per vCPU | peak memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| upstream alone | | | 0.967 ms | 1.57 ms | | | | | |
+| before | `329021d7e0c7` | 26.5 MB | 1.95 ms | 3.07 ms | 0.986 ms | 1.49 ms | 887 µs | 1687/s | 25.2 MB |
+| after | `347bed540c2b` | 28.0 MB | 1.82 ms | 2.98 ms | 0.850 ms | 1.40 ms | 777 µs | 2500/s | 26.1 MB |
+| change | | +5.9% | -6.7% | -3.1% | -13.8% | -6.0% | -12.4% | +48.1% | +3.5% |
+
+The roadmap's target, MCP added p99 under 1 ms: 1.49 ms before (not met), 1.40 ms after (**not met**).
+
+Before is the tree just ahead of week 11 (#105); after has the week's work: the streaming JSON-RPC decoder, canonical arguments and audit records on pooled buffers, the allocation budgets, the profile-guided build and the indexed policy. Its gains are in the work per call: CPU per call fell by about an eighth, lower in four rounds of five, and the rate the gateway sustains within a 10 ms p99 rose by about half, higher in every round. At 200 calls a second the gateway is far from busy, so its latency is set by waiting, not by its CPU, and there the builds overlap: after's added p99 was lower in three rounds of five and the medians differ by less than the spread between rounds. Peak memory rose by about 0.9 MB, the buffer pools and the larger binary.
+
+The roadmap's target, an added p99 under 1 ms, is not met. A call waits in series on two fsynced audit records (the started record must be durable before the upstream is contacted, and the result record before the agent is answered), on a second HTTP exchange to the upstream and on the scheduler between them. A synchronous 512-byte write on this machine's disk takes about 0.12 ms (`dd oflag=dsync`), so the fsyncs explain only part of the gap. The fix is scheduled in #105: break the added latency down by stage with the gateway's stage metrics at this rate, measure what answering the agent before the result record's fsync would save (the started record stays durable first), and cut the largest remaining serial wait, measuring each step with `authzpgo compare`.
+
+<details><summary>Every round</summary>
+
+| Round | Build | p50 ms | p99 ms | added p99 ms | CPU per call µs | sustained /s | peak memory |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | upstream alone | 0.921 | 1.48 | | | | |
+| 1 | before | 1.60 | 2.57 | 1.10 | 717 | 4250 | 25.2 MB |
+| 1 | after | 1.89 | 3.11 | 1.64 | 808 | 5250 | 26.1 MB |
+| 2 | upstream alone | 0.884 | 1.50 | | | | |
+| 2 | before | 1.95 | 3.10 | 1.60 | 887 | 3375 | 25.1 MB |
+| 2 | after | 1.70 | 2.80 | 1.30 | 712 | 5250 | 25.8 MB |
+| 3 | upstream alone | 0.981 | 1.59 | | | | |
+| 3 | before | 2.02 | 3.15 | 1.55 | 922 | 4250 | 25.3 MB |
+| 3 | after | 1.77 | 2.70 | 1.10 | 742 | 5000 | 26.2 MB |
+| 4 | upstream alone | 0.967 | 1.57 | | | | |
+| 4 | before | 1.87 | 3.02 | 1.44 | 845 | 2875 | 25.0 MB |
+| 4 | after | 1.82 | 2.98 | 1.40 | 777 | 3875 | 25.9 MB |
+| 5 | upstream alone | 0.969 | 1.58 | | | | |
+| 5 | before | 1.95 | 3.07 | 1.49 | 887 | 3125 | 25.5 MB |
+| 5 | after | 2.07 | 3.38 | 1.79 | 912 | 4250 | 26.3 MB |
+
+</details>
+
+The builds were measured with:
+
+```
+go run ./bench/cmd/authzpgo compare -before=329021d7e0c7
+```
+
 ## Profile-guided build
 
 authz is built with profile-guided optimisation: `go build ./cmd/authz` picks up `cmd/authz/default.pgo`, a CPU profile of `authz mcp` recorded at 500 calls per second for 1m0s (1,916 samples, at commit `51b0bd644e17`), and the compiler inlines and lays out the hot paths it shows. Here the same tree, at commit `51b0bd644e17`, is built with and without it and measured on local, 4 vCPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), built with go1.27.5, on 2026-12-29. The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers. The gateway is pinned to 2 vCPUs, the MCP fake and the load generator to the others.

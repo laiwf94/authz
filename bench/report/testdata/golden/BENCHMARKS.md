@@ -84,6 +84,45 @@ Each product was offered 200 requests per second of `mcp_call=1` for 30s after a
 
 </details>
 
+## MCP path, before and after
+
+authz mcp before (commit `329021d7e0c7`) against after (commit `347bed540c2b`), each built with `go build ./cmd/authz` from its own tree and measured on local, 4 vCPUs (AMD EPYC 7763), built with go1.27.5, on 2026-12-30. The scenario is the published MCP one. Both serve the same configuration in front of the same MCP fake. The gateway is pinned to 2 vCPUs, the fake and the load generator to the others.
+
+Latency, CPU per call and peak memory come from 200 calls per second for 30s after a 5s warmup; the added latency is the gateway's minus the upstream alone's at the same rate in the same round. Sustained throughput is the highest rate a search found with nothing left unsent, errors within authzbench's limit and p99 within 10 ms, divided by the gateway's vCPUs. Each figure is the median of 3 rounds, the two builds alternating in each. The fake alone, beside the load generator, sustained 6000/s in the same search: no build can be measured above that.
+
+| Build | commit | binary | p50 | p99 | added p50 | added p99 | CPU per call | sustained per vCPU | peak memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| upstream alone | | | 0.850 ms | 1.50 ms | | | | | |
+| before | `329021d7e0c7` | 27.0 MB | 2.00 ms | 3.60 ms | 1.20 ms | 2.10 ms | 800 µs | 1000/s | 24.0 MB |
+| after | `347bed540c2b` | 27.5 MB | 1.60 ms | 2.90 ms | 0.750 ms | 1.30 ms | 610 µs | 1500/s | 22.0 MB |
+| change | | +2.0% | -20.0% | -19.4% | -37.5% | -38.1% | -23.8% | +50.0% | -8.3% |
+
+The roadmap's target, MCP added p99 under 1 ms: 2.10 ms before (not met), 1.30 ms after (**not met**).
+
+The rest of the added p99 is the audit log's fsync.
+
+<details><summary>Every round</summary>
+
+| Round | Build | p50 ms | p99 ms | added p99 ms | CPU per call µs | sustained /s | peak memory |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | upstream alone | 0.800 | 1.40 | | | | |
+| 1 | before | 2.00 | 3.40 | 2.00 | 800 | 2000 | 24.0 MB |
+| 1 | after | 1.50 | 2.30 | 0.900 | 600 | 3000 | 22.0 MB |
+| 2 | upstream alone | 0.900 | 1.60 | | | | |
+| 2 | before | 2.10 | 3.70 | 2.10 | 820 | 1900 | 25.0 MB |
+| 2 | after | 1.70 | 2.90 | 1.30 | 640 | 2800 | 22.5 MB |
+| 3 | upstream alone | 0.850 | 1.50 | | | | |
+| 3 | before | 1.95 | 3.60 | 2.10 | 790 | 2100 | 23.0 MB |
+| 3 | after | 1.60 | 3.80 | 2.30 | 610 | 3200 | 21.0 MB |
+
+</details>
+
+The builds were measured with:
+
+```
+go run ./bench/cmd/authzpgo compare -before=329021d7e0c7
+```
+
 ## Profile-guided build
 
 authz is built with profile-guided optimisation: `go build ./cmd/authz` picks up `cmd/authz/default.pgo`, a CPU profile of `authz mcp` recorded at 500 calls per second for 1m0s (2,345 samples, at commit `4567def`), and the compiler inlines and lays out the hot paths it shows. Here the same tree, at commit `4567def`, is built with and without it and measured on local, 4 vCPUs (AMD EPYC 7763), built with go1.27.4, on 2026-12-02. The scenario is the published MCP one. The gateway is pinned to 2 vCPUs, the MCP fake and the load generator to the others.

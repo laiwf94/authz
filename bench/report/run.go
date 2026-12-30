@@ -45,6 +45,10 @@ type Run struct {
 	// its own schedule, when the profile is recorded again, not by every
 	// run, so it keeps its own date, commit and hardware.
 	PGO string `json:"pgo,omitempty"`
+	// MCPPath, if set, is the MCP gateway measured before and after a
+	// piece of work on it (bench/mcp-path.json, written by authzpgo
+	// compare). Like PGO it keeps its own date and hardware.
+	MCPPath string `json:"mcp_path,omitempty"`
 }
 
 // Hardware is the machine the run was made on.
@@ -139,7 +143,8 @@ type Data struct {
 	Dir       string // the manifest's directory
 	Scenarios []*ScenarioData
 	Images    map[string]collect.ImageSize
-	PGO       *PGO // nil without one
+	PGO       *PGO     // nil without one
+	MCPPath   *MCPPath // nil without one
 }
 
 // ScenarioData is a scenario with its products' results.
@@ -196,6 +201,16 @@ func Read(path string) (*Data, error) {
 			return nil, fmt.Errorf("%s: %w", run.PGO, err)
 		}
 		d.PGO = &p
+	}
+	if run.MCPPath != "" {
+		var p MCPPath
+		if err := readJSON(d.path(run.MCPPath), &p); err != nil {
+			return nil, err
+		}
+		if err := p.Check(); err != nil {
+			return nil, fmt.Errorf("%s: %w", run.MCPPath, err)
+		}
+		d.MCPPath = &p
 	}
 	for _, sc := range run.Scenarios {
 		sd := &ScenarioData{Scenario: sc}

@@ -720,6 +720,26 @@ link the roadmap issue they come from.
 
 ### Agent gateway (agents)
 
+- **MCP hot path performance** ([#105](https://github.com/laiwf94/authz/issues/105)).
+  The gateway reads JSON-RPC in one pass with a streaming decoder (fuzzed
+  against the encoding/json one it replaced) and builds canonical
+  arguments, argument previews and tool call audit records on pooled
+  buffers: an allowed call costs 183 allocations in the gateway, down from
+  387, and a denied one 103, down from 249. Every request path has an
+  allocation budget that CI holds exactly. Policies may hold 10,000 rules
+  and 4 MiB; rules are indexed by upstream, tool and subject, so a decision
+  at 10,000 rules takes under 1 µs, and agents' tools/list filters are
+  precomputed. `./cmd/authz` is built with profile-guided optimisation from
+  `cmd/authz/default.pgo` (`AUTHZ_CPU_PROFILE` profiles any run). The
+  regression gate in `bench/thresholds.json` covers the MCP allowed,
+  denied, approval and streaming paths. A member name now matches only in
+  its exact case, and whitespace JSON does not allow is refused (#302).
+  `go run ./bench/cmd/authzpgo compare -before=REV` measures the gateway at
+  two commits, and BENCHMARKS.md has a new "MCP path, before and after"
+  section: against the tree before the week, CPU per call fell 12% and the
+  sustained rate per vCPU rose 48%, while the added p99 at 200 calls a
+  second (1.49 to 1.40 ms) is within the noise and the 1 ms target is not
+  met yet.
 - **The attack corpus is published, with a threat model linked to every
   case, and releases are verified on clean machines** ([#102](https://github.com/laiwf94/authz/issues/102)).
   [docs/ATTACKS.md](docs/ATTACKS.md) lists all 90 cases by class with the

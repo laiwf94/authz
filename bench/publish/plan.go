@@ -54,6 +54,10 @@ type Plan struct {
 	// which a run starts by emptying; run.json names it so the report
 	// carries it.
 	PGO string `json:"pgo,omitempty"`
+	// MCPPath, if set, is the MCP gateway measured before and after a
+	// piece of work on it (bench/mcp-path.json, written by authzpgo
+	// compare), carried into run.json the same way.
+	MCPPath string `json:"mcp_path,omitempty"`
 }
 
 // PlanDataset is the seeded dataset every product is loaded with.
@@ -183,8 +187,10 @@ func (p *Plan) Check() error {
 	if _, err := memoryLabel(p.Limits.Memory); err != nil {
 		return err
 	}
-	if p.PGO != "" && (filepath.IsAbs(p.PGO) || !filepath.IsLocal(p.PGO)) {
-		return fmt.Errorf("pgo %q: a path inside the repository, relative to its root", p.PGO)
+	for _, f := range []struct{ name, path string }{{"pgo", p.PGO}, {"mcp_path", p.MCPPath}} {
+		if f.path != "" && (filepath.IsAbs(f.path) || !filepath.IsLocal(f.path)) {
+			return fmt.Errorf("%s %q: a path inside the repository, relative to its root", f.name, f.path)
+		}
 	}
 	if len(p.Scenarios) == 0 {
 		return errors.New("no scenarios")

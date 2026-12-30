@@ -646,6 +646,10 @@ func TestCommittedPlanRuns(t *testing.T) {
 		t.Fatal("the committed plan names no profile-guided build measurement")
 	}
 	plan.PGO = filepath.Join("..", "..", plan.PGO)
+	if plan.MCPPath == "" {
+		t.Fatal("the committed plan names no MCP path measurement")
+	}
+	plan.MCPPath = filepath.Join("..", "..", plan.MCPPath)
 	start := "http://localhost:18280/oauth/v2/authorize?client_id=3141592"
 	x := &fake{t: t, out: map[string]string{"cat": start + "\n"}}
 	p := newPublisher(t, plan, x)
@@ -735,7 +739,7 @@ func TestSum(t *testing.T) {
 	}
 }
 
-// A plan naming the profile-guided build's measurement carries it into
+// A plan naming the profile-guided build's and the MCP path's measurements carries them into
 // run.json, relative to run.json, and the report includes it; the run
 // does not touch the file, which lives outside the results it empties.
 func TestRunCarriesPGO(t *testing.T) {
@@ -751,6 +755,18 @@ func TestRunCarriesPGO(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan.PGO = pgo
+	pathSrc, err := os.ReadFile("../report/testdata/run/mcp-path.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpPath := filepath.Join(filepath.Dir(p.Results), "measured", "mcp-path.json")
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpPath, pathSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan.MCPPath = mcpPath
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -765,11 +781,17 @@ func TestRunCarriesPGO(t *testing.T) {
 	if run.PGO != "../pgo.json" {
 		t.Fatalf("run.json pgo %q, want ../pgo.json", run.PGO)
 	}
+	if run.MCPPath != "../measured/mcp-path.json" {
+		t.Fatalf("run.json mcp_path %q, want ../measured/mcp-path.json", run.MCPPath)
+	}
 	if after, err := os.ReadFile(pgo); err != nil || !bytes.Equal(after, src) {
 		t.Fatalf("the measurement changed: %v", err)
 	}
+	if after, err := os.ReadFile(mcpPath); err != nil || !bytes.Equal(after, pathSrc) {
+		t.Fatalf("the MCP path measurement changed: %v", err)
+	}
 	md, err := os.ReadFile(p.Report)
-	if err != nil || !strings.Contains(string(md), "## Profile-guided build") {
-		t.Fatalf("report without the section: %v", err)
+	if err != nil || !strings.Contains(string(md), "## Profile-guided build") || !strings.Contains(string(md), "## MCP path, before and after") {
+		t.Fatalf("report without the sections: %v", err)
 	}
 }
