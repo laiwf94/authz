@@ -261,9 +261,11 @@ func TestFollower(t *testing.T) {
 	if n := metricValue(t, leader.admin, "wicket_follower_touches_stored_total"); n < 2 {
 		t.Fatalf("the leader stored %v touches", n)
 	}
-	if n := metricValue(t, follower.admin, "wicket_follower_touches_sent_total"); n < 2 {
-		t.Fatalf("the follower sent %v touches", n)
-	}
+	// The follower counts a send once the leader's answer is back, which
+	// can be after the leader stored the touches the test saw.
+	waitUntil(t, "the follower to count the touches it sent", func() bool {
+		return metricValue(t, follower.admin, "wicket_follower_touches_sent_total") >= 2
+	})
 
 	// A revocation on the leader reaches the follower.
 	bobID := session.IDFromSecret(secrets[1])
