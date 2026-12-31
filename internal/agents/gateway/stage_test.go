@@ -21,7 +21,8 @@ func stageCounts(g *Gateway) map[string][2]uint64 {
 	out := map[string][2]uint64{}
 	for name, s := range map[string]interface{ Count(bool) uint64 }{
 		"list_tools": g.stages.listTools, "call_tool": g.stages.callTool, "policy": g.stages.policy,
-		"approval": g.stages.approval, "upstream": g.stages.upstream,
+		"approval": g.stages.approval, "upstream": g.stages.upstream, "authenticate": g.stages.authenticate,
+		"audit_started": g.stages.auditStarted, "audit_result": g.stages.auditResult,
 	} {
 		out[name] = [2]uint64{s.Count(false), s.Count(true)}
 	}
@@ -30,7 +31,7 @@ func stageCounts(g *Gateway) map[string][2]uint64 {
 
 func stageDiff(after, before map[string][2]uint64) string {
 	var b strings.Builder
-	for _, n := range []string{"list_tools", "call_tool", "policy", "approval", "upstream"} {
+	for _, n := range []string{"list_tools", "call_tool", "policy", "approval", "upstream", "authenticate", "audit_started", "audit_result"} {
 		fmt.Fprintf(&b, "%s %d/%d ", n, after[n][0]-before[n][0], after[n][1]-before[n][1])
 	}
 	return strings.TrimSpace(b.String())
@@ -58,21 +59,21 @@ func TestToolCallStages(t *testing.T) {
 			t.Errorf("%s: stages %s, want %s", name, got, want)
 		}
 	}
-	step("first call, which lists the tools", "list_tools 1/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 1/0", func() {
+	step("first call, which lists the tools", "list_tools 1/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 1/0 authenticate 1/0 audit_started 1/0 audit_result 1/0", func() {
 		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p1"}, nil); r.text() != "p1" {
 			t.Fatalf("call: %s", r.raw)
 		}
 	})
-	step("denied by the check", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 0/0", func() {
+	step("denied by the check", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 1/0", func() {
 		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p2"}, nil); !strings.Contains(r.raw, "denied") {
 			t.Fatalf("call: %s", r.raw)
 		}
 	})
-	step("unknown tool", "list_tools 0/0 call_tool 1/0 policy 0/0 approval 0/0 upstream 0/0", func() {
+	step("unknown tool", "list_tools 0/0 call_tool 1/0 policy 0/0 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 1/0", func() {
 		e.call(aliceKey, "nope.tool", map[string]any{}, nil)
 	})
 	down.Store(true)
-	step("engine down", "list_tools 0/0 call_tool 0/1 policy 0/1 approval 0/0 upstream 0/0", func() {
+	step("engine down", "list_tools 0/0 call_tool 0/1 policy 0/1 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 1/0", func() {
 		if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "p1"}, nil); r.errCode() != mcp.CodeCheckUnavailable {
 			t.Fatalf("call: %s", r.raw)
 		}
@@ -108,14 +109,14 @@ func TestToolCallStagesApprovalAndFailure(t *testing.T) {
 			t.Errorf("%s: stages %s, want %s", name, got, want)
 		}
 	}
-	step("waits for approval", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 1/0 upstream 0/0", func() {
+	step("waits for approval", "list_tools 0/0 call_tool 1/0 policy 1/0 approval 1/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 1/0", func() {
 		if r := e.call(aliceKey, "fake.translate", map[string]any{"text": "hello", "language": "de"}, lang("de")); r.errCode() != mcp.CodeApprovalPending {
 			t.Fatalf("call needing approval: %s", r.raw)
 		}
 	})
 	writePolicy(t, e, `{"version":1,"rules":[{"id":"all","effect":"allow","agents":["*"],"upstreams":["*"],"tools":["*"]}]}`)
 	e.rpc(bobKey, "tools/list", nil, nil)
-	step("failing upstream", "list_tools 0/0 call_tool 0/1 policy 1/0 approval 0/0 upstream 0/1", func() {
+	step("failing upstream", "list_tools 0/0 call_tool 0/1 policy 1/0 approval 0/0 upstream 0/1 authenticate 1/0 audit_started 1/0 audit_result 1/0", func() {
 		if r := e.call(bobKey, "bad.boom", nil, nil); r.errCode() != mcp.CodeUpstreamError {
 			t.Fatalf("call to a failing upstream: %s", r.raw)
 		}
@@ -127,7 +128,31 @@ func TestToolCallStagesApprovalAndFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failing tools/list succeeded")
 	}
-	if got := stageDiff(stageCounts(e.gw), before); got != "list_tools 0/1 call_tool 0/0 policy 0/0 approval 0/0 upstream 0/0" {
+	if got := stageDiff(stageCounts(e.gw), before); got != "list_tools 0/1 call_tool 0/0 policy 0/0 approval 0/0 upstream 0/0 authenticate 0/0 audit_started 0/0 audit_result 0/0" {
 		t.Fatalf("failed list: stages %s", got)
+	}
+}
+
+// A call the audit log cannot take is an error of the audit_started stage,
+// and of the call (an outage); the upstream is never contacted, and no
+// record ends the call, since the started record was never written.
+func TestToolCallStagesAuditFailure(t *testing.T) {
+	e := newEnv(t)
+	e.rpc(aliceKey, "tools/list", nil, nil)
+	e.auditLog.Close() // every write now fails
+	before := stageCounts(e.gw)
+	if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "x"}); r.errCode() != mcp.CodeAuditUnavailable {
+		t.Fatalf("call with the audit log closed: %s", r.raw)
+	}
+	want := "list_tools 0/0 call_tool 0/1 policy 1/0 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/1 audit_result 0/0"
+	if got := stageDiff(stageCounts(e.gw), before); got != want {
+		t.Fatalf("stages %s, want %s", got, want)
+	}
+	// A refusal's record that cannot be written is an error of audit_result.
+	before = stageCounts(e.gw)
+	e.call(aliceKey, "nope.tool", map[string]any{})
+	want = "list_tools 0/0 call_tool 1/0 policy 0/0 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 0/1"
+	if got := stageDiff(stageCounts(e.gw), before); got != want {
+		t.Fatalf("unknown tool: stages %s, want %s", got, want)
 	}
 }

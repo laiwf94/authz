@@ -58,6 +58,10 @@ type Plan struct {
 	// piece of work on it (bench/mcp-path.json, written by authzpgo
 	// compare), carried into run.json the same way.
 	MCPPath string `json:"mcp_path,omitempty"`
+	// MCPSteps, if set, are the steps of a piece of work on the MCP path,
+	// each measured on its own by authzpgo compare against the commit
+	// before it, carried into run.json the same way, in order.
+	MCPSteps []string `json:"mcp_steps,omitempty"`
 }
 
 // PlanDataset is the seeded dataset every product is loaded with.
@@ -187,7 +191,14 @@ func (p *Plan) Check() error {
 	if _, err := memoryLabel(p.Limits.Memory); err != nil {
 		return err
 	}
-	for _, f := range []struct{ name, path string }{{"pgo", p.PGO}, {"mcp_path", p.MCPPath}} {
+	files := []struct{ name, path string }{{"pgo", p.PGO}, {"mcp_path", p.MCPPath}}
+	for i, s := range p.MCPSteps {
+		if s == "" {
+			return fmt.Errorf("mcp_steps %d: no path", i+1)
+		}
+		files = append(files, struct{ name, path string }{fmt.Sprintf("mcp_steps %d", i+1), s})
+	}
+	for _, f := range files {
 		if f.path != "" && (filepath.IsAbs(f.path) || !filepath.IsLocal(f.path)) {
 			return fmt.Errorf("%s %q: a path inside the repository, relative to its root", f.name, f.path)
 		}

@@ -650,6 +650,9 @@ func TestCommittedPlanRuns(t *testing.T) {
 		t.Fatal("the committed plan names no MCP path measurement")
 	}
 	plan.MCPPath = filepath.Join("..", "..", plan.MCPPath)
+	for i, s := range plan.MCPSteps {
+		plan.MCPSteps[i] = filepath.Join("..", "..", s)
+	}
 	start := "http://localhost:18280/oauth/v2/authorize?client_id=3141592"
 	x := &fake{t: t, out: map[string]string{"cat": start + "\n"}}
 	p := newPublisher(t, plan, x)
@@ -767,6 +770,18 @@ func TestRunCarriesPGO(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan.MCPPath = mcpPath
+	// A step of the work, measured on its own, with a title.
+	var step map[string]any
+	if err := json.Unmarshal(pathSrc, &step); err != nil {
+		t.Fatal(err)
+	}
+	step["title"] = "MCP path, step 1: stage timings"
+	stepSrc, _ := json.Marshal(step)
+	stepPath := filepath.Join(filepath.Dir(p.Results), "measured", "mcp-step-1.json")
+	if err := os.WriteFile(stepPath, stepSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan.MCPSteps = []string{stepPath}
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -784,6 +799,9 @@ func TestRunCarriesPGO(t *testing.T) {
 	if run.MCPPath != "../measured/mcp-path.json" {
 		t.Fatalf("run.json mcp_path %q, want ../measured/mcp-path.json", run.MCPPath)
 	}
+	if len(run.MCPSteps) != 1 || run.MCPSteps[0] != "../measured/mcp-step-1.json" {
+		t.Fatalf("run.json mcp_steps %q, want [../measured/mcp-step-1.json]", run.MCPSteps)
+	}
 	if after, err := os.ReadFile(pgo); err != nil || !bytes.Equal(after, src) {
 		t.Fatalf("the measurement changed: %v", err)
 	}
@@ -791,7 +809,8 @@ func TestRunCarriesPGO(t *testing.T) {
 		t.Fatalf("the MCP path measurement changed: %v", err)
 	}
 	md, err := os.ReadFile(p.Report)
-	if err != nil || !strings.Contains(string(md), "## Profile-guided build") || !strings.Contains(string(md), "## MCP path, before and after") {
+	if err != nil || !strings.Contains(string(md), "## Profile-guided build") || !strings.Contains(string(md), "## MCP path, before and after") ||
+		!strings.Contains(string(md), "## MCP path, step 1: stage timings") {
 		t.Fatalf("report without the sections: %v", err)
 	}
 }

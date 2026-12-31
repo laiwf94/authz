@@ -49,6 +49,10 @@ type Run struct {
 	// piece of work on it (bench/mcp-path.json, written by authzpgo
 	// compare). Like PGO it keeps its own date and hardware.
 	MCPPath string `json:"mcp_path,omitempty"`
+	// MCPSteps, if set, are the steps of a piece of work on the MCP path,
+	// in order, each an MCPPath with a title measured against the commit
+	// before it.
+	MCPSteps []string `json:"mcp_steps,omitempty"`
 }
 
 // Hardware is the machine the run was made on.
@@ -145,6 +149,7 @@ type Data struct {
 	Images    map[string]collect.ImageSize
 	PGO       *PGO     // nil without one
 	MCPPath   *MCPPath // nil without one
+	MCPSteps  []*MCPPath
 }
 
 // ScenarioData is a scenario with its products' results.
@@ -211,6 +216,19 @@ func Read(path string) (*Data, error) {
 			return nil, fmt.Errorf("%s: %w", run.MCPPath, err)
 		}
 		d.MCPPath = &p
+	}
+	for _, path := range run.MCPSteps {
+		var p MCPPath
+		if err := readJSON(d.path(path), &p); err != nil {
+			return nil, err
+		}
+		if err := p.Check(); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if p.Title == "" {
+			return nil, fmt.Errorf("%s: a step of the MCP path needs a title", path)
+		}
+		d.MCPSteps = append(d.MCPSteps, &p)
 	}
 	for _, sc := range run.Scenarios {
 		sd := &ScenarioData{Scenario: sc}

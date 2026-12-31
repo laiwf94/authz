@@ -248,7 +248,9 @@ func New(opt Options) (*Gateway, error) {
 		approvals: approvals, ownApprovals: ownApprovals, macs: newMACPool(opt.AuditKey),
 	}
 	g.stages = gatewayStages{listTools: g.m.Stage("mcp.list_tools"), callTool: g.m.Stage("mcp.call_tool"),
-		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream")}
+		policy: g.m.Stage("mcp.policy"), approval: g.m.Stage("mcp.approval"), upstream: g.m.Stage("mcp.upstream"),
+		authenticate: g.m.Stage("mcp.authenticate"), auditStarted: g.m.Stage("mcp.audit_started"),
+		auditResult: g.m.Stage("mcp.audit_result")}
 	if opt.Counters != nil {
 		g.counters = opt.Counters(g.local)
 	}
@@ -445,6 +447,7 @@ func (g *Gateway) LocalCounters() *LocalCounters { return g.local }
 // Authenticate implements mcp.Handler: it checks the credential and the
 // agent's overall request rate.
 func (g *Gateway) Authenticate(r *http.Request) (any, string, error) {
+	defer g.stages.authenticate.Since(time.Now(), false)
 	set := g.agents.Load()
 	cred := httpx.Bearer(r)
 	id, err := set.auth.Authenticate(cred)
@@ -708,8 +711,10 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	// came from the agent, so it is cut short and kept out of metric labels.
 	early := func(outcome string, e *mcp.Error) (map[string]any, error) {
 		sp.SetString("mcp.outcome", outcome)
-		_ = g.audit(ctx, "tool_call", map[string]any{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method,
+		auditStart := time.Now()
+		aerr := g.audit(ctx, "tool_call", map[string]any{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method,
 			"requested_tool": truncate(name, 128), "decision": "deny", "stage": "refused", "outcome": outcome})
+		g.stages.auditResult.Since(auditStart, aerr != nil)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", "", "tool", "", "outcome", outcome), "Tool calls by outcome.")
 		return nil, e
 	}
@@ -764,7 +769,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		if d, ok := rec.getStr("decision"); ok {
 			sp.SetString("mcp.decision", d)
 		}
-		_ = g.auditRecord(ctx, "tool_call", rec)
+		g.auditResultRecord(ctx, rec)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", upName, "tool", toolName, "outcome", outcome), "Tool calls by outcome.")
 		return nil, e
 	}
@@ -914,7 +919,10 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	refund := func() { g.refund(context.WithoutCancel(ctx), quotas...) }
 
 	rec.str("stage", "started")
-	if err := g.auditRecord(ctx, "tool_call", rec); err != nil {
+	auditStart := time.Now()
+	err = g.auditRecord(ctx, "tool_call", rec)
+	g.stages.auditStarted.Since(auditStart, err != nil)
+	if err != nil {
 		refund()
 		return nil, rpcErr(http.StatusServiceUnavailable, mcp.CodeAuditUnavailable, nil,
 			"the audit log is unavailable, so calls are refused")
@@ -928,7 +936,7 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 		for _, f := range extra {
 			rec.set(f)
 		}
-		_ = g.auditRecord(ctx, "tool_call", rec)
+		g.auditResultRecord(ctx, rec)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", upName, "tool", toolName, "outcome", outcome), "Tool calls by outcome.")
 	}
 
@@ -1149,9 +1157,24 @@ func orDefault(s, def string) string {
 // policy decision with its relationship checks (an error when a check could
 // not be made), waiting for approval (an error when the approval store
 // failed), the upstream request and an upstream's tools/list (an error when
-// the upstream failed).
+// the upstream failed). Around them, authenticating every MCP request
+// (never an error: a refused credential is an answer), and the call's two
+// audit records, each written and fsynced while the call waits: the
+// started record before the upstream is contacted, and the record that
+// ends the call, completed or refused (an error when the log could not
+// take it). Together they break a call's added latency down by stage
+// (bench/pgo reads them over a fixed-rate run).
 type gatewayStages struct {
 	listTools, callTool, policy, approval, upstream *metrics.Stage
+	authenticate, auditStarted, auditResult         *metrics.Stage
+}
+
+// auditResultRecord writes the tool_call record that ends a call, timed
+// as the mcp.audit_result stage.
+func (g *Gateway) auditResultRecord(ctx context.Context, rec *callRecord) {
+	start := time.Now()
+	err := g.auditRecord(ctx, "tool_call", rec)
+	g.stages.auditResult.Since(start, err != nil)
 }
 
 // outage reports whether a call's error is the platform's or an upstream's

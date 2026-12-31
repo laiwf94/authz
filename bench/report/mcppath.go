@@ -3,6 +3,8 @@ package report
 import (
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -14,6 +16,9 @@ import (
 // alternating rounds; each round also measures the upstream alone at the
 // same rate, so the latency the gateway adds is taken within the round.
 type MCPPath struct {
+	// Title is the report section's heading: "MCP path, before and after"
+	// when empty. A step of a piece of work (Run.MCPSteps) names itself.
+	Title    string   `json:"title,omitempty"`
 	Date     string   `json:"date"` // YYYY-MM-DD
 	Hardware Hardware `json:"hardware"`
 	// About says what was offered, in a sentence.
@@ -68,6 +73,23 @@ type MCPRound struct {
 	// PeakRSS is the gateway's peak resident memory (VmHWM) after the
 	// fixed-rate run, in bytes.
 	PeakRSS int64 `json:"peak_rss_bytes"`
+	// Stages are the gateway's own stage timings over the fixed-rate run
+	// (authz_stage_duration_seconds, read from its admin API before and
+	// after the run), sorted by name: where the latency it adds goes. A
+	// build that times no stages has none.
+	Stages []MCPStage `json:"stages,omitempty"`
+}
+
+// MCPStage is one stage's timings over a fixed-rate run. The mean is
+// exact (the histogram's sum over its count); p50 and p99 are estimated
+// from the histogram's buckets, so they are only as fine as the bucket
+// the rank falls in (0.25, 0.5, 1, 2.5 ms, ...).
+type MCPStage struct {
+	Name string `json:"name"` // such as mcp.upstream
+	Runs int64  `json:"runs"`
+	Mean int64  `json:"mean_ns"`
+	P50  int64  `json:"p50_ns"`
+	P99  int64  `json:"p99_ns"`
 }
 
 // Check checks an MCPPath result for what the report needs.
@@ -111,6 +133,14 @@ func (p *MCPPath) Check() error {
 		for i, r := range b.Rounds {
 			if r.P50 <= 0 || r.P99 < r.P50 || r.CPUPerCall <= 0 || r.Sustained <= 0 || r.PeakRSS <= 0 {
 				return fmt.Errorf("build %q, round %d: p50, p99, cpu_per_call, sustained and peak_rss must be positive, p99 at least p50", b.Name, i+1)
+			}
+			for j, st := range r.Stages {
+				if st.Name == "" || st.Runs <= 0 || st.Mean <= 0 || st.P50 < 0 || st.P99 < st.P50 {
+					return fmt.Errorf("build %q, round %d, stage %q: runs and mean must be positive, p99 at least p50", b.Name, i+1, st.Name)
+				}
+				if j > 0 && r.Stages[j-1].Name >= st.Name {
+					return fmt.Errorf("build %q, round %d: stages must be sorted by name, each once", b.Name, i+1)
+				}
 			}
 		}
 	}
@@ -164,15 +194,21 @@ func signedMS(ns int64) string {
 }
 
 func (r *renderer) mcpPath() {
-	p := r.d.MCPPath
-	if p == nil {
-		return
+	if r.d.MCPPath != nil {
+		r.mcpPathSection(r.d.MCPPath)
 	}
+	for _, p := range r.d.MCPSteps {
+		r.mcpPathSection(p)
+	}
+}
+
+// mcpPathSection renders one before-and-after measurement of the MCP path.
+func (r *renderer) mcpPathSection(p *MCPPath) {
 	before, after := p.Builds[0], p.Builds[1]
 	a, b := p.Summary(0), p.Summary(1)
 	up := p.UpstreamSummary()
 	hw := p.Hardware
-	r.p("## MCP path, before and after\n\n")
+	r.p("## %s\n\n", nonEmpty(p.Title, "MCP path, before and after"))
 	r.p("authz mcp %s (commit `%s`) against %s (commit `%s`), each built with `go build ./cmd/authz` from its own tree "+
 		"and measured on %s, %d vCPUs (%s), built with %s, on %s. %s ",
 		before.Name, before.Commit, after.Name, after.Commit, nonEmpty(hw.Machine, "one machine"), hw.VCPUs, hw.CPU,
@@ -221,6 +257,7 @@ func (r *renderer) mcpPath() {
 		r.p("The roadmap's target, MCP added p99 under %s ms: %s ms before (%s), %s ms after (**%s**).\n\n",
 			plain(p.TargetAddedP99), signedMS(a.AddedP99), verdict(a.AddedP99), signedMS(b.AddedP99), verdict(b.AddedP99))
 	}
+	r.mcpStages(p)
 	for _, n := range p.Notes {
 		r.p("%s\n\n", n)
 	}
@@ -239,4 +276,109 @@ func (r *renderer) mcpPath() {
 		r.p("%s\n", c)
 	}
 	r.p("```\n\n")
+}
+
+// stageOrder is the order a tool call's stages run in, for the breakdown;
+// stages it does not name follow, by name.
+var stageOrder = []string{"mcp.authenticate", "mcp.call_tool", "mcp.list_tools", "mcp.policy", "mcp.approval",
+	"mcp.audit_started", "mcp.upstream", "mcp.audit_result"}
+
+// StageSummary is a stage's medians over the rounds of a build that ran it.
+type StageSummary struct {
+	Rounds         int
+	Runs           int64 // per round
+	Mean, P50, P99 int64
+}
+
+// Stages is build i's stage medians by name, over the rounds that timed
+// each stage.
+func (p *MCPPath) Stages(i int) map[string]StageSummary {
+	by := map[string][]MCPStage{}
+	for _, r := range p.Builds[i].Rounds {
+		for _, st := range r.Stages {
+			by[st.Name] = append(by[st.Name], st)
+		}
+	}
+	out := map[string]StageSummary{}
+	for name, ss := range by {
+		pick := func(f func(MCPStage) int64) int64 {
+			v := make([]int64, len(ss))
+			for j, st := range ss {
+				v[j] = f(st)
+			}
+			return median(v)
+		}
+		out[name] = StageSummary{Rounds: len(ss), Runs: pick(func(s MCPStage) int64 { return s.Runs }),
+			Mean: pick(func(s MCPStage) int64 { return s.Mean }), P50: pick(func(s MCPStage) int64 { return s.P50 }),
+			P99: pick(func(s MCPStage) int64 { return s.P99 })}
+	}
+	return out
+}
+
+// mcpStages renders where the added time goes: each build's stage timings
+// over the fixed-rate run, when a build timed any.
+func (r *renderer) mcpStages(p *MCPPath) {
+	sums := []map[string]StageSummary{p.Stages(0), p.Stages(1)}
+	names := map[string]bool{}
+	for _, m := range sums {
+		for n := range m {
+			names[n] = true
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	var order []string
+	for _, n := range stageOrder {
+		if names[n] {
+			order = append(order, n)
+			delete(names, n)
+		}
+	}
+	rest := make([]string, 0, len(names))
+	for n := range names {
+		rest = append(rest, n)
+	}
+	sort.Strings(rest)
+	order = append(order, rest...)
+	r.p("### Where the added time goes\n\n")
+	r.p("The gateway's own stage timings (`authz_stage_duration_seconds`) over the same fixed-rate run, read from its metrics before and after it. " +
+		"`mcp.call_tool` is the whole tool call inside the gateway, and the stages below it are parts of it; `mcp.authenticate` runs before it, " +
+		"and the HTTP exchange and JSON-RPC framing around both are not timed. Means are exact; p50 and p99 are estimated from the histogram's " +
+		"buckets (0.25, 0.5, 1 and 2.5 ms around these figures), so they show which bucket a stage's tail falls in, not its exact value. " +
+		"Each figure is the median over the rounds; a build that did not time a stage shows —.\n\n")
+	r.p("| Stage | runs per round |")
+	for _, b := range p.Builds {
+		r.p(" %s mean | %s p50 | %s p99 |", cell(b.Name), cell(b.Name), cell(b.Name))
+	}
+	r.p("\n| --- | ---: |%s\n", strings.Repeat(" ---: | ---: | ---: |", len(p.Builds)))
+	for _, n := range order {
+		var runs int64
+		for _, m := range sums {
+			runs = max(runs, m[n].Runs)
+		}
+		r.p("| `%s` | %d |", n, runs)
+		for _, m := range sums {
+			st, ok := m[n]
+			if !ok {
+				r.p(" — | — | — |")
+				continue
+			}
+			r.p(" %s ms | %s ms | %s ms |", ms(st.Mean), ms(st.P50), ms(st.P99))
+		}
+		r.p("\n")
+	}
+	// What the gateway itself spends inside the call, the upstream's
+	// exchange taken out.
+	r.p("| call less upstream | |")
+	for _, m := range sums {
+		c, okc := m["mcp.call_tool"]
+		u, oku := m["mcp.upstream"]
+		if !okc || !oku {
+			r.p(" — | | |")
+			continue
+		}
+		r.p(" %s ms | | |", signedMS(c.Mean-u.Mean))
+	}
+	r.p("\n\n")
 }

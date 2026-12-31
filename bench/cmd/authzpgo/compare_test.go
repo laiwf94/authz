@@ -90,7 +90,7 @@ func TestCompare(t *testing.T) {
 
 	// Measuring again keeps the notes written into the result and
 	// replaces the rest.
-	res.Notes = []string{"What the figures show."}
+	res.Notes, res.Title = []string{"What the figures show."}, "MCP path, step 1"
 	b, _ := json.Marshal(res)
 	if err := os.WriteFile(filepath.Join(tree, "bench/mcp-path.json"), b, 0o644); err != nil {
 		t.Fatal(err)
@@ -101,8 +101,16 @@ func TestCompare(t *testing.T) {
 	}
 	res = read()
 	if len(res.Notes) != 1 || res.Notes[0] != "What the figures show." || len(res.Upstream) != 1 || res.TargetAddedP99 != 0 ||
-		res.Commands[0] != "go run ./bench/cmd/authzpgo compare -before=v2 -rounds=1 -target-added-p99=0" {
+		res.Commands[0] != "go run ./bench/cmd/authzpgo compare -before=v2 -rounds=1 -target-added-p99=0" || res.Title != "MCP path, step 1" {
 		t.Fatalf("again: %+v", res)
+	}
+	// -title replaces the title kept.
+	if code := run(context.Background(), []string{"compare", "-tree", tree, "-work", work, "-before", "v2", "-rounds", "1", "-title", "MCP path, step 2"},
+		&bytes.Buffer{}, &stderr, &fakeExec{}); code != 0 {
+		t.Fatalf("titled: exit %d: %s", code, stderr.String())
+	}
+	if res = read(); res.Title != "MCP path, step 2" || len(res.Notes) != 1 {
+		t.Fatalf("titled: %+v", res)
 	}
 }
 
@@ -114,9 +122,10 @@ func TestCompareRefuses(t *testing.T) {
 		code int
 		msg  string
 	}{
-		{[]string{"compare", "-tree", tree}, 2, "-before is for compare"},
-		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before is for compare"},
+		{[]string{"compare", "-tree", tree}, 2, "-before and -title are for compare"},
+		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before and -title are for compare"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-target-added-p99", "-1"}, 2, "cannot be negative"},
+		{[]string{"measure", "-tree", tree, "-title", "x"}, 2, "-title are for compare"},
 	} {
 		var stderr bytes.Buffer
 		if code := run(context.Background(), tc.args, &bytes.Buffer{}, &stderr, &fakeExec{}); code != tc.code || !strings.Contains(stderr.String(), tc.msg) {

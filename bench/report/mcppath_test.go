@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -85,6 +86,18 @@ func TestMCPPathCheck(t *testing.T) {
 		"no cpu per call":   func(p *MCPPath) { p.Builds[0].Rounds[2].CPUPerCall = 0 },
 		"nothing held":      func(p *MCPPath) { p.Builds[0].Rounds[1].Sustained = 0 },
 		"no memory":         func(p *MCPPath) { p.Builds[1].Rounds[1].PeakRSS = 0 },
+		"unnamed stage":     func(p *MCPPath) { p.Builds[1].Rounds[0].Stages = []MCPStage{{Runs: 1, Mean: 1}} },
+		"stage never ran":   func(p *MCPPath) { p.Builds[1].Rounds[0].Stages = []MCPStage{{Name: "mcp.policy", Mean: 1}} },
+		"stage no mean":     func(p *MCPPath) { p.Builds[1].Rounds[0].Stages = []MCPStage{{Name: "mcp.policy", Runs: 1}} },
+		"stage p99 < p50": func(p *MCPPath) {
+			p.Builds[1].Rounds[0].Stages = []MCPStage{{Name: "a.b", Runs: 1, Mean: 1, P50: 2, P99: 1}}
+		},
+		"stages unsorted": func(p *MCPPath) {
+			p.Builds[0].Rounds[0].Stages = []MCPStage{{Name: "b.b", Runs: 1, Mean: 1}, {Name: "a.b", Runs: 1, Mean: 1}}
+		},
+		"stage twice": func(p *MCPPath) {
+			p.Builds[0].Rounds[0].Stages = []MCPStage{{Name: "a.b", Runs: 1, Mean: 1}, {Name: "a.b", Runs: 1, Mean: 1}}
+		},
 	} {
 		p := mcpPathFixture()
 		f(&p)
@@ -152,6 +165,19 @@ func TestReportMCPPathVariants(t *testing.T) {
 			[]string{"under 1.5 ms: 2.10 ms before (not met), 1.30 ms after (**met**)"}, nil},
 		{"no target, no notes", func(p *MCPPath) { p.TargetAddedP99, p.Notes = 0, nil },
 			nil, []string{"roadmap's target", "fsync"}},
+		{"no stages", func(p *MCPPath) {}, nil, []string{"Where the added time goes"}},
+		{"stages", withStages, []string{
+			"### Where the added time goes",
+			"| Stage | runs per round | before mean | before p50 | before p99 | after mean | after p50 | after p99 |",
+			// Medians over the rounds; the before build timed no audit
+			// stages, and the after build timed one stage only once.
+			"| `mcp.authenticate` | 6000 | 0.010 ms | 0.008 ms | 0.025 ms | 0.010 ms | 0.008 ms | 0.025 ms |",
+			"| `mcp.call_tool` | 6000 | 1.90 ms | 1.80 ms | 3.00 ms | 1.40 ms | 1.30 ms | 2.10 ms |",
+			"| `mcp.audit_started` | 6000 | — | — | — | 0.200 ms | 0.180 ms | 0.450 ms |",
+			"| `mcp.upstream` | 6000 | 1.20 ms | 1.10 ms | 2.00 ms | 0.900 ms | 0.850 ms | 1.60 ms |",
+			"| `mcp.zz_other` | 5 | — | — | — | 0.001 ms | 0.001 ms | 0.001 ms |",
+			"| call less upstream | | 0.700 ms | | | 0.500 ms | | |",
+		}, nil},
 		{"faster than the upstream", func(p *MCPPath) {
 			for i := range p.Builds[1].Rounds {
 				p.Builds[1].Rounds[i].P50 = p.Upstream[i].P50 - 50_000
@@ -173,6 +199,55 @@ func TestReportMCPPathVariants(t *testing.T) {
 	}
 }
 
+// withStages gives each round stage timings: the before build without
+// the audit stages, the after build with them, the call and the upstream
+// varying between rounds so the medians are taken.
+func withStages(p *MCPPath) {
+	for i := range p.Builds {
+		for j := range p.Builds[i].Rounds {
+			d := int64(j-1) * 100_000 // -0.1, 0, +0.1 ms
+			call, up := int64(1_900_000), int64(1_200_000)
+			if i == 1 {
+				call, up = 1_400_000, 900_000
+			}
+			st := []MCPStage{
+				{Name: "mcp.authenticate", Runs: 6000, Mean: 10_000, P50: 8_000, P99: 25_000},
+				{Name: "mcp.call_tool", Runs: 6000, Mean: call + d, P50: call - 100_000 + d, P99: call*3/2 + d + 150_000*int64(1-i)},
+				{Name: "mcp.upstream", Runs: 6000, Mean: up + d, P50: up - 50_000 - 50_000*int64(1-i) + d, P99: up*16/9*int64(i) + 2_000_000*int64(1-i) + d},
+			}
+			if i == 1 {
+				st = append(st, MCPStage{Name: "mcp.audit_started", Runs: 6000, Mean: 200_000, P50: 180_000, P99: 450_000})
+				if j == 0 {
+					st = append(st, MCPStage{Name: "mcp.zz_other", Runs: 5, Mean: 1_000, P50: 1_000, P99: 1_000})
+				}
+			}
+			slices.SortFunc(st, func(a, b MCPStage) int { return strings.Compare(a.Name, b.Name) })
+			p.Builds[i].Rounds[j].Stages = st
+		}
+	}
+}
+
+func TestMCPPathStages(t *testing.T) {
+	p := mcpPathFixture()
+	withStages(&p)
+	if err := p.Check(); err != nil {
+		t.Fatal(err)
+	}
+	a, b := p.Stages(0), p.Stages(1)
+	if len(a) != 3 || len(b) != 5 {
+		t.Fatalf("before %v, after %v", a, b)
+	}
+	if got := b["mcp.call_tool"]; got != (StageSummary{Rounds: 3, Runs: 6000, Mean: 1_400_000, P50: 1_300_000, P99: 2_100_000}) {
+		t.Fatalf("after call_tool %+v", got)
+	}
+	if got := b["mcp.zz_other"]; got.Rounds != 1 || got.Runs != 5 {
+		t.Fatalf("a stage in one round %+v", got)
+	}
+	if _, ok := a["mcp.audit_started"]; ok {
+		t.Fatal("before has a stage it never timed")
+	}
+}
+
 func TestReadMCPPathErrors(t *testing.T) {
 	if _, err := Read(editedRun(t, func(r *Run) { r.MCPPath = filepath.Join(t.TempDir(), "missing.json") })); err == nil {
 		t.Fatal("a missing mcp_path file read")
@@ -183,5 +258,60 @@ func TestReadMCPPathErrors(t *testing.T) {
 	md := string(render(t, editedRun(t, func(r *Run) { r.MCPPath = "" }), t.TempDir())[0].Body)
 	if strings.Contains(md, "MCP path, before and after") {
 		t.Fatal("a section without a measurement")
+	}
+}
+
+// The steps of a piece of work on the MCP path each get a section of
+// their own after the before-and-after one, in order, under their titles.
+func TestReportMCPSteps(t *testing.T) {
+	dir := t.TempDir()
+	var steps []string
+	for i, title := range []string{"MCP path, step 1: stage timings", "MCP path, step 2: earlier answers"} {
+		p := mcpPathFixture()
+		p.Title = title
+		withStages(&p)
+		b, _ := json.Marshal(p)
+		path := filepath.Join(dir, "step-"+string(rune('1'+i))+".json")
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		steps = append(steps, path)
+	}
+	md := string(render(t, editedRun(t, func(r *Run) { r.MCPSteps = steps }), t.TempDir())[0].Body)
+	i := strings.Index(md, "## MCP path, before and after")
+	j := strings.Index(md, "## MCP path, step 1: stage timings")
+	k := strings.Index(md, "## MCP path, step 2: earlier answers")
+	l := strings.Index(md, "## Profile-guided build")
+	if i < 0 || j < i || k < j || l < k {
+		t.Fatalf("sections out of order (%d %d %d %d):\n%s", i, j, k, l, md)
+	}
+	if n := strings.Count(md[j:l], "### Where the added time goes"); n != 2 {
+		t.Fatalf("%d stage breakdowns in the steps, want 2", n)
+	}
+	if strings.Contains(md[i:j], "### Where the added time goes") {
+		t.Fatal("the section without stage timings has a breakdown")
+	}
+
+	// A step without a title, or one that does not check, is refused.
+	p := mcpPathFixture()
+	b, _ := json.Marshal(p)
+	untitled := filepath.Join(dir, "untitled.json")
+	if err := os.WriteFile(untitled, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(editedRun(t, func(r *Run) { r.MCPSteps = []string{untitled} })); err == nil || !strings.Contains(err.Error(), "title") {
+		t.Fatalf("an untitled step: %v", err)
+	}
+	p.Title, p.Upstream = "x", nil
+	b, _ = json.Marshal(p)
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(editedRun(t, func(r *Run) { r.MCPSteps = []string{bad} })); err == nil || !strings.Contains(err.Error(), "upstream") {
+		t.Fatalf("a step that does not check: %v", err)
+	}
+	if _, err := Read(editedRun(t, func(r *Run) { r.MCPSteps = []string{filepath.Join(dir, "missing.json")} })); err == nil {
+		t.Fatal("a missing step read")
 	}
 }

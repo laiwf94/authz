@@ -22,7 +22,12 @@
 // same alternating rounds, each round starting with the fake alone at
 // -rate so the latency the gateway adds is taken within the round. Its
 // result, by default bench/mcp-path.json, keeps the notes of the file it
-// replaces; a run manifest names it in its mcp_path member.
+// replaces; a run manifest names it in its mcp_path member. Each step of
+// a piece of work can be measured into a file of its own with -o and
+// -title, the section's heading, against the commit before the step; a
+// run manifest lists those in its mcp_steps member. Every round also
+// reads the gateway's stage timings over the fixed-rate run from its
+// metrics, which the report breaks the added latency down by.
 //
 // The gateway is pinned to -gateway-cpus and the fake and authzbench to
 // -load-cpus with taskset, so the load never competes with what it
@@ -123,6 +128,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	out := fs.String("o", defOut, "the result, relative to the tree")
 	before := fs.String("before", "", "compare: the revision to measure the tree against")
 	target := fs.Float64("target-added-p99", 1, "compare: the roadmap's goal for the added p99, in ms (0: none)")
+	title := fs.String("title", "", "compare: the report section's heading, for a step of a piece of work (default: the replaced result's)")
 	profile := fs.String("profile", "cmd/authz/default.pgo", "the profile, relative to the tree")
 	machine := fs.String("machine", "local", "the machine's name, as the report should give it")
 	rounds := fs.Int("rounds", 5, "rounds per build")
@@ -150,8 +156,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 		fmt.Fprintln(stderr, "authzpgo: unexpected arguments:", fs.Args())
 		return 2
 	}
-	if (cmd == "compare") != (*before != "") || *target < 0 {
-		fmt.Fprintln(stderr, "authzpgo: -before is for compare, which needs it; -target-added-p99 cannot be negative")
+	if (cmd == "compare") != (*before != "") || *target < 0 || (*title != "" && cmd != "compare") {
+		fmt.Fprintln(stderr, "authzpgo: -before and -title are for compare, which needs -before; -target-added-p99 cannot be negative")
 		return 2
 	}
 	for _, p := range []string{*out, *profile} {
@@ -199,7 +205,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	outPath := filepath.Join(root, *out)
 	line := strings.TrimSpace("go run ./bench/cmd/authzpgo " + cmd + " " + strings.Join(flagLine(fs), " "))
 	if cmd == "compare" {
-		return compare(ctx, d, root, commit, *before, outPath, *out, line, *target, *rounds, hw, stdout, stderr)
+		return compare(ctx, d, root, commit, *before, outPath, *out, line, *title, *target, *rounds, hw, stdout, stderr)
 	}
 	var rec report.PGOProfile
 	var commands []string
@@ -271,17 +277,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 }
 
 // compare measures the gateway at before against the tree and writes the
-// result to outPath, keeping the notes of the result it replaces.
-func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath, out, line string, target float64,
+// result to outPath, keeping the notes of the result it replaces, and its
+// title unless title replaces it.
+func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath, out, line, title string, target float64,
 	rounds int, hw report.Hardware, stdout, stderr io.Writer) int {
 	var notes []string
+	keepTitle := ""
 	if b, err := os.ReadFile(outPath); err == nil {
 		var prev report.MCPPath
 		if err := json.Unmarshal(b, &prev); err != nil {
 			fmt.Fprintf(stderr, "authzpgo: %s: %v\n", out, err)
 			return 1
 		}
-		notes = prev.Notes
+		notes, keepTitle = prev.Notes, prev.Title
 	} else if !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(stderr, "authzpgo:", err)
 		return 1
@@ -306,6 +314,7 @@ func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath,
 	res.TargetAddedP99 = target
 	res.Commands = []string{line}
 	res.Notes = notes
+	res.Title = nonEmpty(title, keepTitle)
 	if err := res.Check(); err != nil {
 		fmt.Fprintln(stderr, "authzpgo:", err)
 		return 1
@@ -344,4 +353,11 @@ func flagLine(fs *flag.FlagSet) []string {
 	})
 	slices.Sort(set)
 	return set
+}
+
+func nonEmpty(s, def string) string {
+	if s != "" {
+		return s
+	}
+	return def
 }

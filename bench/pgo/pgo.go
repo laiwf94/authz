@@ -285,6 +285,7 @@ func parseStat(s string) (time.Duration, error) {
 type stack struct {
 	fake, gw *proc
 	mcpURL   string
+	adminURL string // the gateway's admin API, for its metrics
 }
 
 // cleanEnv is the environment without authz's own variables, so a
@@ -430,6 +431,7 @@ func (s Settings) startStack(ctx context.Context, gwBin, fakeBin, dir, profile s
 		return nil, fmt.Errorf("authz mcp: %w", err)
 	}
 	st.mcpURL = "http://" + addr + "/mcp"
+	st.adminURL = "http://" + admin
 	return st, nil
 }
 
@@ -596,12 +598,13 @@ func (s Settings) ceiling(ctx context.Context, fakeBin, dir string) (int, error)
 // round measures one build once: a fixed-rate run for latency and CPU
 // per call, then the throughput search, on a fresh stack.
 func (s Settings) round(ctx context.Context, gwBin, fakeBin, dir string) (report.PGORound, []string, error) {
-	return s.roundWith(ctx, gwBin, fakeBin, dir, nil)
+	return s.roundWith(ctx, gwBin, fakeBin, dir, nil, nil)
 }
 
-// roundWith is round, calling afterFixed (when not nil) with the stack
-// once the fixed-rate run is over and before the search.
-func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, afterFixed func(*stack) error) (report.PGORound, []string, error) {
+// roundWith is round, calling beforeFixed (when not nil) with the stack
+// after the warmup and before the fixed-rate run, and afterFixed (when not
+// nil) once the fixed-rate run is over and before the search.
+func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, beforeFixed, afterFixed func(*stack) error) (report.PGORound, []string, error) {
 	st, err := s.startStack(ctx, gwBin, fakeBin, dir, "")
 	if err != nil {
 		return report.PGORound{}, nil, err
@@ -611,6 +614,11 @@ func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, aft
 	// measured run is the measured run's alone.
 	if s.Warmup > 0 {
 		if _, err := s.bench(ctx, st, s.Rate, 0, s.Warmup, filepath.Join(dir, "warmup.json")); err != nil {
+			return report.PGORound{}, nil, err
+		}
+	}
+	if beforeFixed != nil {
+		if err := beforeFixed(st); err != nil {
 			return report.PGORound{}, nil, err
 		}
 	}

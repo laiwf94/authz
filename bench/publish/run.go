@@ -167,6 +167,13 @@ func (p *Publisher) Run(ctx context.Context) (err error) {
 		}
 		*f.manifest = rel
 	}
+	for i, s := range p.Plan.MCPSteps {
+		rel, err := p.relative(s)
+		if err != nil {
+			return fmt.Errorf("mcp_steps %d: %w", i+1, err)
+		}
+		run.MCPSteps = append(run.MCPSteps, rel)
+	}
 	return p.write(run)
 }
 

@@ -153,16 +153,31 @@ func Compare(ctx context.Context, s Settings, before, after Tree, rounds int) (*
 }
 
 // measuredRound is round with the gateway's peak memory, read once the
-// fixed-rate run is over and before the search pushes it further.
+// fixed-rate run is over and before the search pushes it further, and its
+// stage timings over the fixed-rate run, read from its metrics before and
+// after it.
 func (s Settings) measuredRound(ctx context.Context, gwBin, fakeBin, dir string) (report.MCPRound, error) {
 	var rss int64
+	var before stageSnapshot
+	var stages []report.MCPStage
 	r, _, err := s.roundWith(ctx, gwBin, fakeBin, dir, func(st *stack) error {
 		var err error
-		rss, err = st.gw.peakRSS()
+		before, err = scrapeStages(ctx, st.adminURL)
+		return err
+	}, func(st *stack) error {
+		var err error
+		if rss, err = st.gw.peakRSS(); err != nil {
+			return err
+		}
+		after, err := scrapeStages(ctx, st.adminURL)
+		if err != nil {
+			return err
+		}
+		stages, err = stagesBetween(before, after)
 		return err
 	})
 	if err != nil {
 		return report.MCPRound{}, err
 	}
-	return report.MCPRound{P50: r.P50, P99: r.P99, CPUPerCall: r.CPUPerCall, Sustained: r.Sustained, PeakRSS: rss}, nil
+	return report.MCPRound{P50: r.P50, P99: r.P99, CPUPerCall: r.CPUPerCall, Sustained: r.Sustained, PeakRSS: rss, Stages: stages}, nil
 }

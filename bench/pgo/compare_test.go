@@ -60,6 +60,18 @@ func TestCompareSameTree(t *testing.T) {
 			if r.Sustained < 40 || r.Sustained > 80 || r.PeakRSS < 1<<20 {
 				t.Errorf("%s: sustained %d outside the search's range, or peak memory %d", bd.Name, r.Sustained, r.PeakRSS)
 			}
+			// The stages over the fixed-rate run: every call authenticated,
+			// decided, recorded twice and sent upstream, none waiting for
+			// approval.
+			runs := map[string]int64{}
+			for _, st := range r.Stages {
+				runs[st.Name] = st.Runs
+			}
+			calls := runs["mcp.call_tool"]
+			if calls == 0 || runs["mcp.policy"] != calls || runs["mcp.audit_started"] != calls || runs["mcp.audit_result"] != calls ||
+				runs["mcp.upstream"] != calls || runs["mcp.authenticate"] < calls || runs["mcp.approval"] != 0 {
+				t.Errorf("%s: stages %+v", bd.Name, r.Stages)
+			}
 		}
 	}
 	// Each round starts with the upstream alone, then alternates.
