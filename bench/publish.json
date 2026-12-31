@@ -219,6 +219,7 @@
  ],
  "pgo": "bench/pgo.json",
  "mcp_path": "bench/mcp-path.json",
+ "mcp_steps": ["bench/mcp-steps/1-stage-timings.json"],
  "targets": [
   {"name": "check p99 under 5 ms", "scenario": "check", "product": "authz", "metric": "p99", "max": 5},
   {"name": "forward-auth p99 under 1 ms", "scenario": "forward-auth", "product": "authz gateway", "metric": "p99", "max": 1},

@@ -277,5 +277,8 @@
   }
  ],
  "pgo": "../pgo.json",
- "mcp_path": "../mcp-path.json"
+ "mcp_path": "../mcp-path.json",
+ "mcp_steps": [
+  "../mcp-steps/1-stage-timings.json"
+ ]
 }

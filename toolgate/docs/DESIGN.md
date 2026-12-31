@@ -980,12 +980,27 @@ A tool call waits in series on the started record's fsync (it must be
 durable before the upstream is contacted), the HTTP exchange with the
 upstream, and the result record's fsync before the agent is answered. A
 synchronous small write takes about 0.12 ms on the measuring machine's disk,
-so the fsyncs are part of the gap, not all of it. The next step, a task in
-#105, breaks the added latency down by stage with the stage metrics at that
-rate, measures what answering the agent before the result record's fsync
-would save (the started record keeps its guarantee; the change lands only
-with the failure table saying what a crash then loses), and cuts the
-largest remaining wait, each step measured with `compare`.
+so the fsyncs are part of the gap, not all of it.
+
+The first step breaks the added latency down. Besides the call's existing
+stages, the gateway times `mcp.authenticate` and both audit records,
+`mcp.audit_started` and `mcp.audit_result` (each the record's encoding,
+write and fsync while the call waits), and `compare` reads every stage from
+the gateway's `/metrics` before and after the fixed-rate run, so each round
+carries the stages' runs, exact means and bucket-estimated p50 and p99. A
+step of the work is measured into a file of its own (`-o`, `-title`) that
+`bench/publish.json` lists under `mcp_steps`, and BENCHMARKS.md gives each a
+section with a "Where the added time goes" table. Measured against d8b0532
+at 200 calls a second on 4 vCPUs, a tool call spent 1.28 ms on average
+inside the gateway: 0.45 ms on the started record, 0.35 ms on the result
+record, 0.43 ms on the upstream exchange, 5 µs authenticating and 2 µs on
+the policy. The audit log is 63% of it, and each record waits four to five
+times a single synchronous write on that disk (0.09 ms), which points at
+records of concurrent calls queueing behind one another's fsyncs. The
+remaining task in #105 measures answering the agent before the result
+record's fsync (the started record keeps its guarantee; the change lands
+only with the failure table saying what a crash then loses), then cuts the
+queueing between the records' fsyncs, each step measured with `compare`.
 
 As a client to upstreams, the gateway speaks 2026-07-28 first. An HTTP 400,
 404 or 405 without a recognized modern error means a legacy server: it runs
