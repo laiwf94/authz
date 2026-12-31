@@ -170,6 +170,31 @@ var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctyp
 <h1>You joined {{.Org}}</h1><p>You are a member as <span class="who">{{.User}}</span>{{if .Roles}}, with the roles {{.Roles}}{{end}}. You can close this window.</p>
 {{template "bottom" .}}{{end}}
 
+{{define "confirmemail"}}{{template "top" .}}
+<h1>{{.Heading}}</h1>
+<p>{{if .Change}}Confirm that you want your account's email address to be <span class="who">{{.Email}}</span>.{{else}}Confirm that <span class="who">{{.Email}}</span> is your email address.{{end}}</p>
+<form method="post" action="{{.Action}}"><input type="hidden" name="token" value="{{.Token}}"><button class="primary" type="submit">{{.Button}}</button></form>
+<p class="code">The link works until {{.Expires}}</p>
+{{template "bottom" .}}{{end}}
+
+{{define "emailconfirmed"}}{{template "top" .}}
+<h1>{{.Heading}}</h1><p><span class="who">{{.Email}}</span> is your account's email address. Applications see it from your next sign-in. You can close this window.</p>
+{{template "bottom" .}}{{end}}
+
+{{define "accountemail"}}{{template "topform" .}}
+<h1>Your email address</h1><p>Signed in as <span class="who">{{.User}}</span>.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}{{if .Notice}}<p role="status">{{.Notice}}</p>{{end}}
+{{if .Email}}<p>Your address is <span class="who">{{.Email}}</span>{{if .Verified}}, confirmed.{{else}}, not yet confirmed.{{end}}</p>
+{{if not .Verified}}<form method="post" action="{{.Action}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="resend"><button type="submit">Send a new confirmation link</button></form>{{end}}
+{{else}}<p>Your account has no email address.</p>{{end}}
+{{if .Pending}}<p>A change to <span class="who">{{.Pending}}</span> is waiting for its link, until {{.PendingExpires}}.</p>
+<form method="post" action="{{.Action}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="cancel"><button type="submit">Cancel the change</button></form>{{end}}
+<form class="login" method="post" action="{{.Action}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="change">
+<label>New email address<input type="email" name="new_email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="320" required></label>
+<label>Current password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label>
+<button class="primary" type="submit">{{if .Email}}Change address{{else}}Add address{{end}}</button></form>
+{{template "bottom" .}}{{end}}
+
 {{define "loggedout"}}{{template "top" .}}
 <h1>You are signed out</h1><p>You can close this window.</p>
 {{template "bottom" .}}{{end}}

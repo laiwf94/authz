@@ -46,6 +46,8 @@
 //	"l" "u"|"i" hash      -> a sign-in failure counter, of a username or a
 //	                         client address (internal/authn/lockout)
 //	"c" id                -> the consents the user gave, as JSON
+//	"v" id purpose        -> the user's outstanding email link of purpose
+//	                         "verify" or "change" (internal/authn/emailtoken)
 //
 // where kind is "user" or "group".
 package directory
@@ -131,6 +133,13 @@ const (
 	PasswordHistoryRow = "h"
 	PasswordPolicyRow  = "r"
 )
+
+// EmailTokenRow starts the rows of storage.SpaceDirectory that
+// internal/authn/emailtoken keeps: a user's outstanding email
+// verification and change-of-email links, keyed by user ID and purpose,
+// each holding the hash of its link's secret. Deleting a user deletes
+// them.
+const EmailTokenRow = "v"
 
 // LockoutRow starts the rows of storage.SpaceDirectory that
 // internal/authn/lockout keeps: failed sign-in counters, by the hash of
@@ -645,49 +654,9 @@ func (d *Directory) UpdateUser(tenantID, id string, fn func(*User) error) (User,
 	}
 	var out User
 	_, err = d.ts.Update(sc, func(tx *tenant.Tx) error {
-		old, err := getUser(tx, id)
-		if err != nil {
-			return err
-		}
-		u := old
-		u.Attributes = cloneAttributes(old.Attributes)
-		if err := fn(&u); err != nil {
-			return err
-		}
-		u.ID, u.Created, u.Updated = old.ID, old.Created, d.clk.Now().UTC()
-		if e, err := NormalEmail(u.Email); err == nil && e != old.Email && u.EmailVerified == old.EmailVerified {
-			// A new address is not verified because the old one was; a
-			// caller that verified it says so by setting the flag.
-			u.EmailVerified = false
-		}
-		if u, err = normalUser(u); err != nil {
-			return err
-		}
-		if err := d.checkSchema(tx, KindUser, u.ID, u.Attributes); err != nil {
-			return err
-		}
-		if u.Username != old.Username {
-			if err := claim(tx, rowName, u.Username, u.ID); err != nil {
-				return err
-			}
-			if err := tx.Delete(storage.SpaceDirectory, rowName, old.Username); err != nil {
-				return err
-			}
-		}
-		if u.Email != old.Email {
-			if u.Email != "" {
-				if err := claim(tx, rowEmail, u.Email, u.ID); err != nil {
-					return err
-				}
-			}
-			if old.Email != "" {
-				if err := tx.Delete(storage.SpaceDirectory, rowEmail, old.Email); err != nil {
-					return err
-				}
-			}
-		}
-		out = u
-		return putJSON(tx, u, rowUser, u.ID)
+		var err error
+		out, err = d.UpdateUserIn(tx, id, fn)
+		return err
 	})
 	if err != nil {
 		return User{}, err
@@ -695,10 +664,88 @@ func (d *Directory) UpdateUser(tenantID, id string, fn func(*User) error) (User,
 	return out, nil
 }
 
+// UpdateUserIn is UpdateUser in tx, a transaction of the user's tenant:
+// a package that changes a user together with rows of its own, such as
+// an email link used up in the commit that verifies the address, does
+// both in one commit. Nothing is written if fn or a check fails, but tx
+// is the caller's to abandon.
+func (d *Directory) UpdateUserIn(tx *tenant.Tx, id string, fn func(*User) error) (User, error) {
+	return d.updateIn(tx, id, fn, false)
+}
+
+// VerifyEmailIn sets user id's email address to email, verified, in tx,
+// a transaction of the user's tenant, and returns the user as stored:
+// for a package that has just proved the user holds the address, such as
+// by an email link used up in the same commit. The address may be the
+// user's own or a new one; one another user holds is ErrExists.
+func (d *Directory) VerifyEmailIn(tx *tenant.Tx, id, email string) (User, error) {
+	e, err := NormalEmail(email)
+	if err != nil {
+		return User{}, err
+	}
+	if e == "" {
+		return User{}, fmt.Errorf("%w: empty email", ErrInvalid)
+	}
+	return d.updateIn(tx, id, func(u *User) error {
+		u.Email, u.EmailVerified = e, true
+		return nil
+	}, true)
+}
+
+// updateIn is UpdateUserIn; verified says the caller proved the address
+// fn sets, so a new address keeps the flag fn gives it.
+func (d *Directory) updateIn(tx *tenant.Tx, id string, fn func(*User) error, verified bool) (User, error) {
+	if err := ValidUserID(id); err != nil {
+		return User{}, err
+	}
+	old, err := getUser(tx, id)
+	if err != nil {
+		return User{}, err
+	}
+	u := old
+	u.Attributes = cloneAttributes(old.Attributes)
+	if err := fn(&u); err != nil {
+		return User{}, err
+	}
+	u.ID, u.Created, u.Updated = old.ID, old.Created, d.clk.Now().UTC()
+	if e, err := NormalEmail(u.Email); err == nil && !verified && e != old.Email && u.EmailVerified == old.EmailVerified {
+		// A new address is not verified because the old one was; a
+		// caller that verified it says so by setting the flag.
+		u.EmailVerified = false
+	}
+	if u, err = normalUser(u); err != nil {
+		return User{}, err
+	}
+	if err := d.checkSchema(tx, KindUser, u.ID, u.Attributes); err != nil {
+		return User{}, err
+	}
+	if u.Username != old.Username {
+		if err := claim(tx, rowName, u.Username, u.ID); err != nil {
+			return User{}, err
+		}
+		if err := tx.Delete(storage.SpaceDirectory, rowName, old.Username); err != nil {
+			return User{}, err
+		}
+	}
+	if u.Email != old.Email {
+		if u.Email != "" {
+			if err := claim(tx, rowEmail, u.Email, u.ID); err != nil {
+				return User{}, err
+			}
+		}
+		if old.Email != "" {
+			if err := tx.Delete(storage.SpaceDirectory, rowEmail, old.Email); err != nil {
+				return User{}, err
+			}
+		}
+	}
+	return u, putJSON(tx, u, rowUser, u.ID)
+}
+
 // DeleteUser removes tenantID's user id, its username and email address
 // (free for another user from then on), its group memberships and its
-// password and password history and its consents, or returns an error
-// wrapping ErrNotFound.
+// password and password history, its consents and its outstanding
+// email links, or returns an error wrapping ErrNotFound.
 func (d *Directory) DeleteUser(tenantID, id string) error {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
@@ -737,6 +784,15 @@ func (d *Directory) DeleteUser(tenantID, id string) error {
 		}
 		if err := tx.Delete(storage.SpaceDirectory, rowConsent, id); err != nil {
 			return err
+		}
+		links, err := scanTail(tx, EmailTokenRow, id)
+		if err != nil {
+			return err
+		}
+		for _, p := range links {
+			if err := tx.Delete(storage.SpaceDirectory, EmailTokenRow, id, p); err != nil {
+				return err
+			}
 		}
 		return tx.Delete(storage.SpaceDirectory, rowUser, id)
 	})

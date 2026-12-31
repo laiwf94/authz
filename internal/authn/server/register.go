@@ -367,6 +367,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		slog.String("provider", p.id), slog.String("app", st.App), slog.String("user", u.ID),
 		slog.Any("consents", given), slog.Any("challenges", kinds), slog.String("client_ip", ip))
 	s.m.Counter("wicket_registrations_total", `result="success",reason="ok"`, "Registrations by result.").Inc()
+	s.verifyAfterRegistration(r.Context(), dl, here, u)
 	id, err := s.directoryIdentity(dl, tn, p, &u)
 	if err != nil {
 		s.loginFailed(w, r, rt, pid, st.App, "internal_error", err)

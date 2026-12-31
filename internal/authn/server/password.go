@@ -12,7 +12,9 @@ import (
 
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/directory"
+	"github.com/laiwf94/authz/internal/authn/emailtoken"
 	"github.com/laiwf94/authz/internal/authn/lockout"
+	"github.com/laiwf94/authz/internal/authn/mail"
 	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/password"
 	"github.com/laiwf94/authz/internal/authn/policy"
@@ -30,6 +32,13 @@ type DirectoryLogin struct {
 	// Lockout counts failures per username and per client address, and
 	// throttles both (the configuration's passwords.lockout).
 	Lockout *lockout.Store
+	// Emails keeps the email verification and change-of-email links;
+	// with Mail and MailFrom it turns them on (email.go). Without all
+	// three no link is sent and the pages that use them answer 404.
+	Emails *emailtoken.Store
+	// Mail delivers the links, from the address MailFrom.
+	Mail     mail.Sender
+	MailFrom string
 }
 
 func (d *DirectoryLogin) valid() bool {

@@ -13,7 +13,9 @@ import (
 	"github.com/laiwf94/authz/cmd/authz/internal/promotion"
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/directory"
+	"github.com/laiwf94/authz/internal/authn/emailtoken"
 	"github.com/laiwf94/authz/internal/authn/lockout"
+	"github.com/laiwf94/authz/internal/authn/mail"
 	"github.com/laiwf94/authz/internal/authn/orgs"
 	"github.com/laiwf94/authz/internal/authn/password"
 	"github.com/laiwf94/authz/internal/authn/server"
@@ -384,6 +386,22 @@ func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time, pw 
 	}
 	ss.directory = &server.DirectoryLogin{Users: users, Passwords: pws, Lockout: lo}
 	ss.closeBreach = closeBreach
+	return nil
+}
+
+// openEmails turns on the email verification and change-of-email links
+// of the directory's users, sealed with keys and written as files to the
+// pickup directory dir from the address from. Without a directory, or
+// without dir, there are none.
+func (ss *sessionStorage) openEmails(keys *seal.Keyring, now func() time.Time, dir, from string) error {
+	if ss.directory == nil || dir == "" {
+		return nil
+	}
+	es, err := emailtoken.New(ss.tenants, keys, ss.directory.Users, emailtoken.Options{Clock: nowClock{Clock: clock.Real(), now: now}})
+	if err != nil {
+		return fmt.Errorf("email links: %w", err)
+	}
+	ss.directory.Emails, ss.directory.Mail, ss.directory.MailFrom = es, &mail.Pickup{Dir: dir, Now: now}, from
 	return nil
 }
 

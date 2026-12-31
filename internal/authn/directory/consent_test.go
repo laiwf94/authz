@@ -126,3 +126,43 @@ func TestAttributeError(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyEmailIn(t *testing.T) {
+	e := newEnv(t, nil)
+	u := e.user(t, "acme", directory.User{Username: "alice", Email: "alice@example.com", EmailVerified: true})
+	e.user(t, "acme", directory.User{Username: "bob", Email: "bob@example.com"})
+	in := func(fn func(tx *tenant.Tx) error) error {
+		_, err := e.ts.Update(tenant.In("acme"), fn)
+		return err
+	}
+	// A verified user moved to a proved new address stays verified, where
+	// UpdateUser would take the flag as the old address's.
+	var got directory.User
+	if err := in(func(tx *tenant.Tx) error {
+		var err error
+		got, err = e.d.VerifyEmailIn(tx, u.ID, "Alice@New.example")
+		return err
+	}); err != nil || got.Email != "alice@new.example" || !got.EmailVerified {
+		t.Fatalf("moved: %+v %v", got, err)
+	}
+	if byMail, err := e.d.UserByEmail("acme", "alice@new.example"); err != nil || byMail.ID != u.ID {
+		t.Fatalf("index: %+v %v", byMail, err)
+	}
+	if _, err := e.d.UserByEmail("acme", "alice@example.com"); !errors.Is(err, directory.ErrNotFound) {
+		t.Fatalf("old index: %v", err)
+	}
+	for addr, want := range map[string]error{"bob@example.com": directory.ErrExists, "": directory.ErrInvalid, "no at": directory.ErrInvalid} {
+		if err := in(func(tx *tenant.Tx) error { _, err := e.d.VerifyEmailIn(tx, u.ID, addr); return err }); !errors.Is(err, want) {
+			t.Errorf("%q: %v, want %v", addr, err, want)
+		}
+	}
+	if err := in(func(tx *tenant.Tx) error { _, err := e.d.VerifyEmailIn(tx, "nobody", "x@example.com"); return err }); !errors.Is(err, directory.ErrNotFound) {
+		t.Fatalf("missing user: %v", err)
+	}
+	// UpdateUser keeps its rule: a new address set by an admin is not
+	// verified because the old one was.
+	got, err := e.d.UpdateUser("acme", u.ID, func(u *directory.User) error { u.Email = "alice@third.example"; return nil })
+	if err != nil || got.EmailVerified {
+		t.Fatalf("admin change: %+v %v", got, err)
+	}
+}

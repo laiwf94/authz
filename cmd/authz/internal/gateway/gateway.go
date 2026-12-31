@@ -40,6 +40,10 @@
 //	WICKET_TRUSTED_PROXIES  CIDRs whose X-Forwarded-For is believed (default loopback)
 //	WICKET_LOGIN_RATE       login requests per minute per client address (default 30)
 //	WICKET_LOG_LEVEL        debug, info, warn or error (default info)
+//	WICKET_MAIL_DIR         a directory that each email to a directory user (verification
+//	                        and change-of-email links) is written to as an .eml file, for
+//	                        a mail transfer agent to pick up; with WICKET_MAIL_FROM, the
+//	                        From address, it turns those links on
 //	WICKET_AUDIT_LOG        the platform's hash-chained audit log; empty writes audit
 //	                        events to the JSON log only
 //	WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
@@ -104,6 +108,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	netmail "net/mail"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -189,6 +194,11 @@ else comes from the environment:
   WICKET_TRUSTED_PROXIES  CIDRs whose X-Forwarded-For is believed (default loopback)
   WICKET_LOGIN_RATE       login requests per minute per client address (default 30)
   WICKET_LOG_LEVEL        debug, info, warn or error (default info)
+  WICKET_MAIL_DIR         directory each email to a directory user (verification and
+                          change-of-email links) is written to as an .eml file, for a mail
+                          transfer agent to pick up; needs WICKET_MAIL_FROM
+  WICKET_MAIL_FROM        the From address of those emails, such as
+                          "Example <no-reply@example.com>"
   WICKET_AUDIT_LOG        hash-chained audit log file; empty writes audit events to the log only
   WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
                           many bytes (at least 4096; default 0, no limit)
@@ -360,6 +370,8 @@ type settings struct {
 	follow      string             // WICKET_FOLLOW: the leader's public base URL; set on a follower
 	replKeys    []string           // WICKET_REPLICATION_KEYS: the keys followers present; a follower presents the first
 	maxLag      time.Duration      // WICKET_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
+	mailDir     string             // WICKET_MAIL_DIR: the pickup directory of emails to directory users
+	mailFrom    string             // WICKET_MAIL_FROM: their From address
 }
 
 // replicationError is the first replication problem, named by its
@@ -475,6 +487,9 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	if s.http, err = httpserver.FromEnv(getenv, "WICKET_"); err != nil {
 		return s, err
 	}
+	if s.mailDir, s.mailFrom, err = mailFromEnv(getenv); err != nil {
+		return s, err
+	}
 	s.follow = strings.TrimSpace(getenv("WICKET_FOLLOW"))
 	s.replKeys = splitList(getenv("WICKET_REPLICATION_KEYS"))
 	if v := getenv("WICKET_FOLLOW_MAX_LAG"); v != "" {
@@ -488,6 +503,36 @@ func loadSettings(getenv func(string) string) (settings, error) {
 		return s, err
 	}
 	return s, nil
+}
+
+// mailFromEnv reads WICKET_MAIL_DIR and WICKET_MAIL_FROM (mailProblem).
+func mailFromEnv(getenv func(string) string) (dir, from string, err error) {
+	dir, from = getenv("WICKET_MAIL_DIR"), strings.TrimSpace(getenv("WICKET_MAIL_FROM"))
+	if field, msg := mailProblem(dir, from); field != "" {
+		return "", "", fmt.Errorf("WICKET_%s: %s", strings.ToUpper(field), msg)
+	}
+	return dir, from, nil
+}
+
+// mailProblem is what is wrong with a pickup directory and From address,
+// as the member at fault and why, or "" when nothing is: they are set
+// both or neither, the directory exists and the address is one address.
+func mailProblem(dir, from string) (field, msg string) {
+	switch {
+	case dir == "" && from == "":
+		return "", ""
+	case dir == "":
+		return "mail_dir", "is required with mail_from"
+	case from == "":
+		return "mail_from", "is required with mail_dir"
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return "mail_dir", fmt.Sprintf("%q is not a directory", dir)
+	}
+	if a, err := netmail.ParseAddress(from); err != nil || !strings.Contains(a.Address, "@") {
+		return "mail_from", fmt.Sprintf("%q is not one email address", from)
+	}
+	return "", ""
 }
 
 // splitList splits a comma-separated list, dropping empty entries.
@@ -701,6 +746,9 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		return err
 	}
 	if err := stored.openDirectory(follower != nil, clk, cfg.Passwords); err != nil {
+		return err
+	}
+	if err := stored.openEmails(cookies, clk, st.mailDir, st.mailFrom); err != nil {
 		return err
 	}
 	sessions := stored.sessions

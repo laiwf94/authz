@@ -279,9 +279,8 @@ the form, shown again, says; it keeps what was typed but the password:
 
 The new user is then signed in, as a password sign-in would sign it in,
 and sent on to the app. Its email address is unverified, so it is left
-out of the session, as it is for any unverified address, until
-verification (the next part of
-[#97](https://github.com/laiwf94/authz/issues/97)) confirms it. The
+out of the session, as it is for any unverified address, until the user
+follows the link the gateway mails it ([below](#email-verification-and-change-of-address)). The
 user's record keeps each consent it gave as `id`, `version` and the time
 it was `given`, which `GET /users/{id}` shows.
 
@@ -302,6 +301,89 @@ other page still allows no script at all.
 Registration tells whether a username or an email address is taken, as
 the admin API does; making taken addresses look the same as new ones is
 part of verification.
+
+## Email verification and change of address
+
+The gateway proves that a directory user holds an email address by
+mailing it a link. It sends two kinds:
+
+- a **verification link** for the address the user has, mailed when a
+  registration gives one and whenever the user asks for a new one; it
+  marks the address verified, and from the user's next sign-in the
+  session carries it (an unverified address is never in a session);
+- a **change-of-email link** for a new address the user asks for; it
+  moves the user to that address, verified, and the old address is told
+  of the change.
+
+Links are on when the gateway has somewhere to send mail. Until the SMTP
+sender of [#97](https://github.com/laiwf94/authz/issues/97) lands, that
+is a pickup directory: `WICKET_MAIL_DIR` (`mail_dir` in the
+configuration file's gateway section) names a directory that each
+message is written to as an `.eml` file (RFC 5322, UTF-8, quoted-printable,
+readable only by the gateway's user), for a mail transfer agent or a
+mail catcher to pick up, and `WICKET_MAIL_FROM` (`mail_from`) is the From address, such
+as `Example <no-reply@example.com>`. Both or neither; without them no
+link is sent and the pages below answer 404. A change to either applies
+when the gateway restarts.
+
+A link is `{public_url}/verify-email?token=...`, always at the tenant's
+configured public URL, never the Host or X-Forwarded-Host of the request
+that asked for it, so a forged header cannot send a user's link to
+another site. Opening it shows what it will do and a button; only the
+button's POST uses it, because mail scanners and link previews fetch
+links nobody clicked.
+
+| | Verification | Change of address |
+| --- | --- | --- |
+| Works for | 24 hours | 1 hour |
+| Sent to | the user's address | the new address |
+| Refused when | used, replaced, expired, or the user's address changed since (`email_stale`) | used, replaced, cancelled, expired, or another account took the address since (`email_taken`) |
+
+The token is sealed with the gateway's cookie key ring for its purpose,
+so it cannot be forged, or moved to another user, tenant or purpose. It
+also carries a random secret of 32 bytes, of which only the SHA-256 is
+stored, in one row per user and purpose: someone who can read the store
+cannot make a working link, and a new link of a kind replaces the last,
+which stops working. Using a link deletes its row in the same commit that
+verifies or moves the address, so of two uses of one link exactly one
+succeeds; a change also drops any verification link left for the old
+address. Rotating the cookie keys out, or deleting the user, ends its
+links. A refused link reads the same whatever is wrong with it, but for
+an expired one: `invalid_link` covers tampered, replaced, used, cancelled
+and other tenants' links alike.
+
+### The account email page
+
+A user signed in with a password provider manages its address at
+`GET /account/email`: it shows the address and whether it is verified,
+any change waiting for its link (which it can cancel), a button to send a
+new verification link, and a form to change the address. Each form posts
+to `POST /account/email` with a CSRF token bound to the session, and only
+from the gateway's own origin.
+
+- **A new verification link** (`action=resend`) is refused within a
+  minute of the last one (429 `too_soon`, with Retry-After), so the form
+  cannot flood a mailbox.
+- **A change** (`action=change`, `new_email` and `password`) needs the
+  current password, checked under the same lockout as a sign-in, since a
+  session left open must not be enough to move the account's mail, and
+  with it its recovery, elsewhere. A wrong password is
+  `bad_credentials` and counts towards the lockout. Then the page says
+  "If that address can be used, we sent a link to it" whether or not
+  another account holds the address: it mails no link then, but does not
+  say so, so the form tells nobody which addresses have accounts.
+- **Cancelling** (`action=cancel`) withdraws a waiting change; its link
+  stops working.
+
+Each link followed is audited as `authn.email_confirmed` (the purpose,
+the address and, for a change, the previous one) and each refusal as
+`authn.email_request_rejected` with its kind (`link`, `resend` or
+`change`) and reason. `wicket_emails_total{kind,result}` counts the
+messages handed to the sender, `wicket_email_links_total{result,reason}`
+the links followed and `wicket_email_requests_total{kind,reason}` the
+requests refused. A registration whose verification link cannot be sent
+still stands; the failure is logged and counted, and the user can ask for
+another link.
 
 ## Cost of a sign-in
 

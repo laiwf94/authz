@@ -64,7 +64,10 @@ The main image (the root `Dockerfile`) contains the same binary, so
   `WICKET_ADMIN_TOKEN_FILE`, `WICKET_COOKIE_KEYS_FILE` and
   `WICKET_REPLICATION_KEYS_FILE` name it, and the file must be one other
   users can neither change nor read (mode 0600, or 0640 for the service's
-  group). One variable is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
+  group). `WICKET_MAIL_DIR` and `WICKET_MAIL_FROM`, also new and
+  optional, turn on the email verification and change-of-email links of
+  directory users, written as files to a pickup directory (see "Email
+  verification and change of address" in docs/DIRECTORY.md). Another is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
   hash-chained audit log, which then also receives every audit event as a
   typed record (see "One audit log" in docs/DESIGN.md), and with it
   `WICKET_AUDIT_ROTATE_BYTES` and `WICKET_AUDIT_ROTATE_AGE` cut that log

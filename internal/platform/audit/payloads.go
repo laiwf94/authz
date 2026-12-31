@@ -217,6 +217,30 @@ type RegistrationRejected struct {
 	Error    string `json:"error,omitempty"`
 }
 
+// EmailConfirmed is an email link a directory user followed: an address
+// verified, or the user moved to a new address it proved it holds.
+// Envelope: tenant, actor the user's ID, subject "user:<id>", action
+// "email.verify" or "email.change", decision allow.
+type EmailConfirmed struct {
+	Purpose string `json:"purpose"` // verify, change
+	Email   string `json:"email"`
+	// Previous is the address a change moved the user from.
+	Previous string `json:"previous,omitempty"`
+	ClientIP string `json:"client_ip,omitempty"`
+}
+
+// EmailRequestRejected is an email link refused when followed, or a
+// request for one refused: a verification link resent too soon, or a
+// change of address asked with a wrong password. Envelope: tenant, actor
+// the user's ID when known, subject "user:<id>" when known, action
+// "email.verify", "email.change" or "email.resend", decision deny.
+type EmailRequestRejected struct {
+	Kind     string `json:"kind"`   // verify, change, resend
+	Reason   string `json:"reason"` // invalid_link, link_expired, email_stale, email_taken, too_soon, bad_credentials, ...
+	ClientIP string `json:"client_ip,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // OrgMemberWritten is a change to an organization's members through the
 // admin API: a member stored with exactly Roles, or removed. Envelope:
 // tenant "tenant/org", actor "admin", subject "member:<provider>/<sub>",
@@ -503,6 +527,8 @@ const (
 	EventDirectoryRejected     = "authn.directory_request_rejected"
 	EventUserRegistered        = "authn.user_registered"
 	EventRegistrationRejected  = "authn.registration_rejected"
+	EventEmailConfirmed        = "authn.email_confirmed"
+	EventEmailRejected         = "authn.email_request_rejected"
 
 	EventToolCall          = "tool_call"
 	EventResourceRead      = "resource_read"
@@ -543,6 +569,8 @@ func (DirectoryWritten) AuditEvent() string         { return EventDirectoryWritt
 func (DirectoryRequestRejected) AuditEvent() string { return EventDirectoryRejected }
 func (UserRegistered) AuditEvent() string           { return EventUserRegistered }
 func (RegistrationRejected) AuditEvent() string     { return EventRegistrationRejected }
+func (EmailConfirmed) AuditEvent() string           { return EventEmailConfirmed }
+func (EmailRequestRejected) AuditEvent() string     { return EventEmailRejected }
 func (ToolCall) AuditEvent() string                 { return EventToolCall }
 func (ResourceRead) AuditEvent() string             { return EventResourceRead }
 func (ApprovalRequested) AuditEvent() string        { return EventApprovalRequested }
@@ -585,6 +613,8 @@ func Defs() []Def {
 		{TrackAuthn, DirectoryRequestRejected{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
 		{TrackAuthn, UserRegistered{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
 		{TrackAuthn, RegistrationRejected{}, NeedAction | NeedDecision},
+		{TrackAuthn, EmailConfirmed{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
+		{TrackAuthn, EmailRequestRejected{}, NeedAction | NeedDecision},
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},

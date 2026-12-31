@@ -79,6 +79,10 @@ func mixedEvents() []struct {
 			UserRegistered{Provider: "local", App: "wiki", Consents: []string{"terms@2026-12"}, Challenges: []string{"honeypot"}, ClientIP: "203.0.113.7"}},
 		{Envelope{Tenant: "acme", Subject: "app:wiki", Action: "register", Decision: Deny},
 			RegistrationRejected{Reason: "consent_missing", Provider: "local", App: "wiki", Field: "consent.terms"}},
+		{Envelope{Tenant: "acme", Actor: "u2", Subject: "user:u2", Action: "email.change", Decision: Allow},
+			EmailConfirmed{Purpose: "change", Email: "new@example.com", Previous: "old@example.com", ClientIP: "203.0.113.7"}},
+		{Envelope{Tenant: "acme", Action: "email.verify", Decision: Deny},
+			EmailRequestRejected{Kind: "verify", Reason: "invalid_link", ClientIP: "203.0.113.7"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }

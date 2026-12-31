@@ -125,6 +125,13 @@ type Settings struct {
 	// 0s, the default, never fails readiness for lag; otherwise at least
 	// 2s, twice the leader's heartbeat.
 	FollowMaxLag pcfg.Duration `json:"follow_max_lag"`
+	// MailDir is WICKET_MAIL_DIR: a directory each email to a directory
+	// user (verification and change-of-email links) is written to as an
+	// .eml file, for a mail transfer agent to pick up. With mail_from it
+	// turns those links on.
+	MailDir string `json:"mail_dir"`
+	// MailFrom is WICKET_MAIL_FROM: the From address of those emails.
+	MailFrom string `json:"mail_from"`
 
 	// The members of wicket's file (WICKET_CONFIG), checked by wicket's
 	// own rules.
@@ -291,6 +298,9 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("log_level"), "%q is not debug, info, warn or error", s.LogLevel)
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
+	if field, msg := mailProblem(s.MailDir, strings.TrimSpace(s.MailFrom)); field != "" {
+		c.Errorf(c.Field(field), "%s", msg)
+	}
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
 
 	checkHTTP(s, c)

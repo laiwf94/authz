@@ -144,6 +144,16 @@ wicket_bearer_introspections_total{source="provider"} 1
 # TYPE wicket_bearer_tokens_total counter
 wicket_bearer_tokens_total{result="access_token_wrong_audience"} 1
 wicket_bearer_tokens_total{result="valid"} 1
+# HELP wicket_email_links_total Email links followed, by result.
+# TYPE wicket_email_links_total counter
+wicket_email_links_total{result="failure",reason="invalid_link"} 1
+wicket_email_links_total{result="success",reason="verify"} 1
+# HELP wicket_email_requests_total Requests for email links refused, by kind and reason.
+# TYPE wicket_email_requests_total counter
+wicket_email_requests_total{kind="resend",reason="too_soon"} 1
+# HELP wicket_emails_total Emails handed to the sender, by kind.
+# TYPE wicket_emails_total counter
+wicket_emails_total{kind="verify_email",result="success"} 2
 # HELP wicket_follower_redirects_total Requests a follower redirected to its leader.
 # TYPE wicket_follower_redirects_total counter
 wicket_follower_redirects_total 3
