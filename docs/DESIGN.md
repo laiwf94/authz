@@ -3887,13 +3887,19 @@ authz_stage_duration_seconds{stage="mcp.policy",outcome="ok"}
   `authz.lookup_resources`, `authz.lookup_subjects`, `authz.write` and
   `authz.delete` (the engine); `mcp.call_tool`, `mcp.policy`, `mcp.approval`,
   `mcp.upstream` and `mcp.list_tools` (the MCP gateway). A stage has the
-  name of its span.
+  name of its span. Three MCP stages have no span of their own, because
+  they exist to break a tool call's added latency down (#105):
+  `mcp.authenticate` (every MCP request's credential and agent rate limit,
+  before the call), and `mcp.audit_started` and `mcp.audit_result`, the
+  call's two audit records, each written and fsynced while the call waits.
 - **Outcome** is `ok`, or `error` when the stage could not do its work: a
   relationship check the engine could not answer (`authn.decide`,
   `mcp.policy`), an upstream that failed (`mcp.upstream`, `mcp.list_tools`),
   a tool call that ended in a 5xx answer (`mcp.call_tool`), a failed
-  approval store (`mcp.approval`), or an engine operation that returned an
-  error. A denial or a call waiting for approval is `ok`.
+  approval store (`mcp.approval`), an audit record the log could not take
+  (`mcp.audit_started`, `mcp.audit_result`), or an engine operation that
+  returned an error. A refused credential is an answer, so
+  `mcp.authenticate` is always `ok`. A denial or a call waiting for approval is `ok`.
 - **Buckets** run from 10 µs, an in-process check, to 30 s, an upstream call
   or a wait for approval: 20 bounds.
 - **Bounded labels.** `Registry.Stage(name)` takes a name of the form

@@ -34,6 +34,8 @@ stage of a request for all traffic, whether its trace is sampled or not:
 | `mcp.policy` | mcp | a tool rule's relationship check could not be made |
 | `mcp.approval` | mcp | the approval store failed |
 | `mcp.upstream`, `mcp.list_tools` | mcp | the upstream failed |
+| `mcp.authenticate` | mcp | never: a refused credential is an answer |
+| `mcp.audit_started`, `mcp.audit_result` | mcp | the audit log could not take the call's record |
 
 **Kept in step with the code.** Every query and rule here is checked by
 `TestMonitoring` (internal/platform/metrics) against

@@ -125,6 +125,9 @@ stage authz.lookup_resources
 stage authz.lookup_subjects
 stage authz.write
 stage mcp.approval
+stage mcp.audit_result
+stage mcp.audit_started
+stage mcp.authenticate
 stage mcp.call_tool
 stage mcp.list_tools
 stage mcp.policy
