@@ -17,7 +17,7 @@ report.
 | `hdr` | High dynamic range latency histogram (standard library only) |
 | `ops` | The operations: checks, bulk checks, lookups, writes, forward-auth, OIDC login, MCP `tools/call` |
 | `cmd/authzgate`, `gate` | The regression gate: measures the gated numbers on a base and a head tree and fails on a significant regression, and holds the store on disk at scale to absolute limits |
-| `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89); measures write throughput through an authz binary (#92) |
+| `cmd/authzdisk`, `disk` | Loads a dataset into the authorization store on disk, restarts it in a fresh process and measures checks, memory and size on disk (#89); measures write throughput through an authz binary (#92); runs a leader and two followers through load, a promotion and a stale leader returning, and measures catch-up into `replicas.json` (#95) |
 | `cmd/authzreport`, `report` | Writes BENCHMARKS.md and its SVG charts from a run's result files, and checks a committed report against them |
 | `cmd/authzpublish`, `publish`, `publish.json` | The whole run from one plan: `make bench-publish` |
 | `cmd/authzpgo`, `pgo` | Records `cmd/authz/default.pgo`, the profile every authz build is optimised with, from the gateway under the MCP scenario, and measures the build with and without it into `pgo.json`; `compare` measures the MCP path at two commits into `mcp-path.json` (#105) |

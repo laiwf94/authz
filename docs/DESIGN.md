@@ -1552,6 +1552,57 @@ epoch as new as this one. `TestPromote`, `TestPromoteUnfenced`,
 `TestPromoteRefuses`, `TestPromoteConfigFile` and `TestFencedLeader`
 cover this.
 
+**End to end, with catch-up times (#95).** `bench/disk.Replicas`
+(`authzdisk replicas`) runs a leader and two followers as `authz serve`
+processes from a built binary, each on its own data directory, and fails
+on the first wrong answer:
+
+1. The leader, on a disk store, takes 20,000 relationships. Followers a
+   and b start from empty copies on disk and catch up.
+2. Eight writers write one relationship at a time to the leader for 30 s.
+   Four readers on each follower check the newest acknowledged write at
+   the consistency token that write returned. A follower must answer
+   allowed, or redirect with 307 to the leader once the follow wait runs
+   out. Follower b is stopped for the middle 10 s and restarted while the
+   writes go on.
+3. Once both followers have the leader's head, 1,000 sampled writes are
+   checked on each. a is stopped, the leader takes ten more writes that
+   only b applies, and `authz serve promote` promotes a's copy and fences
+   the leader, which then answers writes with 503 `fenced`.
+4. a leads from its copy, in epoch 1, with the sampled writes and none
+   of the ten. b, pointed at a, holds writes a never had, so it must
+   restore a checkpoint. The load then runs again for 10 s against a.
+5. The old leader is restarted. It comes back fenced: `/readyz` answers
+   503 with `fenced_by` 1, writes get 503, and checks are still answered.
+
+Every server must exit 0 on SIGTERM. Catch-up times come from each
+follower's own log line (`caught up with the leader`, with the copy's
+revision from `copy of the leader's store on disk`); the process's time
+to its listening line, which a follower writes only once it has caught
+up, is beside them. `TestReplicasEndToEnd` runs the same scenario in CI
+for 1.5 s with four writers. `bench/replicas.json` holds a 30 s run on 4
+vCPUs with every commit fsynced:
+
+| Catch-up | Revisions | How | Seconds | Revisions/s |
+| --- | ---: | --- | ---: | ---: |
+| A new follower (a, then b) | 41 | stream | 0.03 | 1,300 to 1,500 |
+| b after 10 s down under load | 71,107 | stream | 0.65 | 108,700 |
+| b onto the promoted leader | 161,607 (head) | checkpoint | 0.11 | — |
+
+| Load | Writes/s | Write p99 | Follower reads | Read p50 / p99 | Redirected |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First leader, two followers | 5,241 | 7.0 ms | 366,495 | 0.37 / 3.7 ms | 0 |
+| Promoted leader, one follower | 6,342 | 5.7 ms | 79,151 | 0.35 / 3.3 ms | 0 |
+
+Every follower read saw the write its token named, without a wait long
+enough to redirect it. In 1,187 samples of `/readyz`, 50 ms apart, the
+followers were 0 revisions behind. `lag_seconds` read up to 1.0 s because
+it counts from the last heartbeat that found the follower caught up, and
+heartbeats come once a second. Both followers had the head 1 ms after the
+load stopped. Promotion took 0.30 s, the promoted leader listened 0.37 s
+after it started, and the restarted old leader listened, fenced, after
+0.37 s.
+
 ### Gateway followers
 
 A forward-auth replica answers `/auth` beside the proxy from the leader's

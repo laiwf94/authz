@@ -6,6 +6,7 @@
 //	authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
 //	authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
 //	authzdisk writes  -dir DIR -authz BIN [-label NAME] [-storage log,disk] [-writers 1,4,16,64,256] [-duration D] [-warmup D] [-o FILE]
+//	authzdisk replicas -dir DIR -authz BIN [-writers N] [-readers N] [-preload N] [-duration D] [-follow-wait D] [-o FILE]
 //
 // load writes the seeded dataset of SIZE (1m, 10m, 100m or a count) into a
 // new disk store under DIR and closes it. measure opens it again in this
@@ -22,7 +23,11 @@
 // number of closed-loop writers, a fresh "authz serve" in a new directory
 // under DIR takes one-touch writes for -duration, then must reopen at the
 // head the acknowledged writes reached (bench/disk.Writes). Running it with
-// two builds on the same DIR compares them on the same disk.
+// two builds on the same DIR compares them on the same disk. replicas runs
+// a leader and two followers of it from BIN under load, stops and catches
+// up one follower, promotes the other and brings the old leader back
+// fenced, checking every answer and measuring how long followers take to
+// catch up (bench/disk.Replicas).
 //
 // The exit status is 0 on success, 1 when a measurement fails (a wrong
 // answer, a store that does not open) and 2 for bad flags.
@@ -60,6 +65,7 @@ const usage = `usage:
   authzdisk run     -dir DIR -size SIZE [load and measure flags] [-o FILE]
   authzdisk serve   -dir DIR -authz BIN [-checks N] [-warmup N] [-workers N] [-zipf S] [-o FILE]
   authzdisk writes  -dir DIR -authz BIN [-label NAME] [-storage log,disk] [-writers 1,4,16,64,256] [-duration D] [-warmup D] [-o FILE]
+  authzdisk replicas -dir DIR -authz BIN [-writers N] [-readers N] [-preload N] [-duration D] [-follow-wait D] [-o FILE]
 `
 
 // self is the program run for run's child; a variable for tests.
@@ -116,12 +122,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		out = fs.String("o", "", "also write the result to `FILE`")
 		wo.Log = stderr
 	}
+	var ro disk.ReplicasOptions
+	if mode == "replicas" {
+		fs.StringVar(&ro.Binary, "authz", "", "the authz `binary` to run serve from (required)")
+		fs.IntVar(&ro.Writers, "writers", 8, "concurrent writers on the leader")
+		fs.IntVar(&ro.Readers, "readers", 4, "concurrent readers on each follower")
+		fs.IntVar(&ro.Preload, "preload", 20_000, "relationships the leader holds before the followers start")
+		fs.DurationVar(&ro.Duration, "duration", 30*time.Second, "length of the load on the first leader")
+		fs.DurationVar(&ro.FollowWait, "follow-wait", 0, "the followers' GRANTD_FOLLOW_WAIT (default the server's, 500ms)")
+		out = fs.String("o", "", "also write the result to `FILE`")
+		ro.Log = stderr
+	}
 	var cpuprofile *string
 	if mode == "measure" {
 		cpuprofile = fs.String("cpuprofile", "", "write a CPU profile of the checks to `FILE`")
 	}
 	switch mode {
-	case "load", "measure", "run", "serve", "writes":
+	case "load", "measure", "run", "serve", "writes", "replicas":
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -129,8 +146,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") || (mode == "serve" && so.Binary == "") || (mode == "writes" && wo.Binary == "") {
-		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, -size for load and run, -authz for serve and writes; no arguments\n", mode)
+	if fs.NArg() > 0 || *dir == "" || (size != nil && *size == "") || (mode == "serve" && so.Binary == "") || (mode == "writes" && wo.Binary == "") ||
+		(mode == "replicas" && ro.Binary == "") {
+		fmt.Fprintf(stderr, "authzdisk %s: -dir is required, -size for load and run, -authz for serve, writes and replicas; no arguments\n", mode)
 		return 2
 	}
 	fail := func(err error) int {
@@ -213,6 +231,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		printWrites(stderr, r)
+		stdout.Write(b)
+		return 0
+	case "replicas":
+		if ro.Writers <= 0 || ro.Readers <= 0 || ro.Duration <= 0 {
+			fmt.Fprintln(stderr, "authzdisk replicas: -writers, -readers and -duration must be positive")
+			return 2
+		}
+		if ro.Preload == 0 {
+			ro.Preload = -1 // none, where the package reads 0 as its default
+		}
+		r, err := disk.Replicas(ctx, *dir, ro)
+		if err != nil {
+			return fail(err)
+		}
+		b, _ := json.MarshalIndent(r, "", "  ")
+		b = append(b, '\n')
+		if *out != "" {
+			if err := os.WriteFile(*out, b, 0o644); err != nil {
+				return fail(err)
+			}
+		}
+		printReplicas(stderr, r)
 		stdout.Write(b)
 		return 0
 	}
@@ -301,6 +341,33 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// printReplicas summarises a replicas run: each catch-up, then each load.
+func printReplicas(w io.Writer, r disk.ReplicasResult) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "catch-up\tfollower\trevisions\tcheckpoint\tseconds\trevisions/s\t")
+	row := func(what string, c disk.CatchUp) {
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%v\t%.3f\t%.0f\t\n", what, c.Follower, c.Revisions, c.Checkpoint, c.Seconds, c.PerSecond)
+	}
+	for _, c := range r.Start {
+		row("start", c)
+	}
+	row("outage", r.Outage)
+	row("new leader", r.Promotion.Follower)
+	tw.Flush()
+	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "load\twrites/s\twrite p99 ms\treads\tread p99 ms\tredirected\tlag p99\tlag max\tlag max s\t")
+	for _, l := range []struct {
+		what string
+		l    disk.ReplicaLoad
+	}{{"first leader", r.Load}, {"new leader", r.NewLeaderLoad}} {
+		fmt.Fprintf(tw, "%s\t%.0f\t%.2f\t%d\t%.2f\t%d\t%.0f\t%.0f\t%.3f\t\n", l.what, l.l.WritesPerSecond, l.l.WriteLatency.P99/1e6,
+			l.l.Reads, l.l.ReadLatency.P99/1e6, l.l.Redirected, l.l.LagRevisions.P99, l.l.LagRevisions.Max, l.l.LagSeconds.Max)
+	}
+	tw.Flush()
+	fmt.Fprintf(w, "drained in %.3f s; promoted to epoch %d in %.3f s, old leader fenced (%d), back fenced by %d after a restart\n",
+		r.DrainSeconds, r.Promotion.Epoch, r.Promotion.PromoteSeconds, r.Promotion.FencedStatus, r.StaleLeader.FencedBy)
 }
 
 func printWrites(w io.Writer, r disk.WritesResult) {

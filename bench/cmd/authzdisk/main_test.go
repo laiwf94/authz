@@ -177,7 +177,7 @@ func TestServeModeEndToEnd(t *testing.T) {
 
 // writes through the real binary prints its table and writes its result.
 func TestWritesMode(t *testing.T) {
-	if code, _, errs := runDisk(t, "writes", "-dir", t.TempDir()); code != 2 || !strings.Contains(errs, "-authz for serve and writes") {
+	if code, _, errs := runDisk(t, "writes", "-dir", t.TempDir()); code != 2 || !strings.Contains(errs, "-authz for serve, writes and replicas") {
 		t.Fatalf("writes without -authz: exit %d\n%s", code, errs)
 	}
 	if code, _, errs := runDisk(t, "writes", "-dir", t.TempDir(), "-authz", "x", "-storage", "memory"); code != 1 || !strings.Contains(errs, `storage "memory": want log or disk`) {
@@ -212,6 +212,47 @@ func TestWritesMode(t *testing.T) {
 	for _, line := range []string{"disk        1 ", "disk        4 "} {
 		if !strings.Contains(errs, line) {
 			t.Errorf("table lacks %q:\n%s", line, errs)
+		}
+	}
+}
+
+// replicas checks its flags, reports a run that fails, and prints a
+// summary of a result.
+func TestReplicasMode(t *testing.T) {
+	for _, args := range [][]string{
+		{"replicas", "-dir", t.TempDir()},
+		{"replicas", "-dir", t.TempDir(), "-authz", "x", "-writers", "0"},
+		{"replicas", "-dir", t.TempDir(), "-authz", "x", "-readers", "-2"},
+		{"replicas", "-dir", t.TempDir(), "-authz", "x", "-duration", "0s"},
+	} {
+		if code, _, errs := runDisk(t, args...); code != 2 {
+			t.Errorf("%q: exit %d\n%s", args, code, errs)
+		}
+	}
+	fake := filepath.Join(t.TempDir(), "authz")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := runDisk(t, "replicas", "-dir", t.TempDir(), "-authz", fake, "-preload", "0"); code != 1 || !strings.Contains(errs, "authzdisk replicas: starting leader") {
+		t.Fatalf("a server that exits: exit %d\n%s", code, errs)
+	}
+
+	var b bytes.Buffer
+	cu := disk.CatchUp{Follower: "b", Revisions: 1200, Checkpoint: true, Seconds: 0.25, PerSecond: 4800}
+	printReplicas(&b, disk.ReplicasResult{Start: []disk.CatchUp{{Follower: "a", Revisions: 41, Seconds: 0.01, PerSecond: 4100}}, Outage: cu,
+		Load: disk.ReplicaLoad{WritesPerSecond: 900, WriteLatency: disk.Quantiles{P99: 4e6}, Reads: 5000, ReadLatency: disk.Quantiles{P99: 2e6},
+			Redirected: 3, LagRevisions: disk.LagQuantiles{P99: 7, Max: 9}, LagSeconds: disk.LagQuantiles{Max: 0.012}},
+		DrainSeconds: 0.004, Promotion: disk.Promotion{Epoch: 1, PromoteSeconds: 0.02, FencedStatus: 503, Follower: cu},
+		StaleLeader: disk.StaleLeader{FencedBy: 1}})
+	for _, want := range []string{
+		"catch-up  follower  revisions  checkpoint  seconds  revisions/s",
+		"start         a         41       false    0.010         4100",
+		"outage         b       1200        true    0.250         4800",
+		"first leader       900          4.00   5000         2.00           3        7        9      0.012",
+		"drained in 0.004 s; promoted to epoch 1 in 0.020 s, old leader fenced (503), back fenced by 1 after a restart",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("summary lacks %q:\n%s", want, b.String())
 		}
 	}
 }

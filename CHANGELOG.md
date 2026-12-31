@@ -189,6 +189,30 @@ link the roadmap issue they come from.
   log store's figures at high revision counts are held back by
   [#288](https://github.com/laiwf94/authz/issues/288).
   `authzdisk writes` runs the comparison (bench/README.md).
+- **Read replicas for the whole platform**
+  ([#95](https://github.com/laiwf94/authz/issues/95)). A leader on a disk
+  store with `GRANTD_REPLICATION_KEYS` serves its committed writes at
+  `/v1/replication`, as a chunked stream with heartbeats, and a checkpoint
+  for followers behind its retention window. `authz serve` with
+  `GRANTD_FOLLOW` is a read-only follower: it serves reads at any revision
+  it has applied and redirects writes to the leader with 307. A read whose
+  consistency token is newer than the follower's revision waits up to
+  `GRANTD_FOLLOW_WAIT` (default 500ms), then is redirected. `/readyz` and
+  the `grantd_replication_*` gauges report the lag, and
+  `GRANTD_FOLLOW_MAX_LAG` fails readiness beyond a limit. With
+  `GRANTD_STORAGE=disk` a follower keeps its copy on disk and streams on
+  from it after a restart. `authz serve promote` promotes a stopped
+  follower's copy to a new epoch and fences the old leader, which refuses
+  writes with 503 `fenced` from then on, also after a restart. The gateway
+  (`WICKET_FOLLOW`, tenancy included) and the MCP gateway
+  (`AUTHZ_MCP_FOLLOW`) have followers too: sessions, pins, approvals and
+  rate limits come from the leader's stream, writes go to the leader, and
+  `authz gateway promote` and `authz mcp promote` promote them the same
+  way. `authzdisk replicas` checks a leader and two followers end to end
+  through load, a promotion and the old leader returning. In a 30 s run
+  on 4 vCPUs, followers answered every read at the newest write's token
+  without a redirect. A follower 71,107 revisions behind caught up in
+  0.65 s, and promotion took 0.30 s (`bench/replicas.json`).
 - **Online checkpoints.** With `GRANTD_STORAGE=log`, the write-ahead log is
   checkpointed into a new file while writes continue, and then switched in
   atomically. This starts once the log reaches 64 MiB, or twice its size

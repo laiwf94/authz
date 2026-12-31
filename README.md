@@ -245,6 +245,17 @@ $ GRANTD_FOLLOW=http://leader:8080 GRANTD_REPLICATION_KEYS=$RK GRANTD_TOKEN_KEY=
 }
 ```
 
+`authzdisk replicas` runs all of this end to end against a built binary:
+a leader and two followers under load, one follower stopped and caught up
+again, a promotion, and the old leader coming back fenced
+(docs/DESIGN.md, "End to end, with catch-up times"). In a 30 s run on 4
+vCPUs, the leader took 5,200 fsynced writes per second. Followers answered
+366,000 reads at the tokens of the newest writes, at p99 3.7 ms. Every
+read saw its write, and none was redirected. A follower stopped for 10 s
+streamed the 71,107 revisions it had missed in 0.65 s. A follower that
+had diverged from the promoted leader restored its checkpoint in 0.11 s.
+Promotion took 0.30 s. The numbers are in `bench/replicas.json`.
+
 The gateway has forward-auth followers too. A gateway with
 `WICKET_DATA_DIR` and `WICKET_REPLICATION_KEYS` is a leader. A gateway with
 `WICKET_FOLLOW` set to the leader's public URL, one of the keys and the

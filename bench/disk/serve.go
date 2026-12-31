@@ -250,6 +250,18 @@ type server struct {
 	ready  time.Duration
 	exited chan error
 	stderr *tail
+	// lines holds the last log line of each message the server wrote
+	// to standard output, such as "restored a checkpoint from the leader".
+	lines sync.Map
+}
+
+// logged is the last log line with message msg, or nil.
+func (s *server) logged(msg string) map[string]any {
+	v, ok := s.lines.Load(msg)
+	if !ok {
+		return nil
+	}
+	return v.(map[string]any)
 }
 
 // startServer starts bin serve and waits for its listening line.
@@ -275,16 +287,15 @@ func startServer(ctx context.Context, bin string, env []string, log io.Writer, w
 		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 		found := false
 		for sc.Scan() {
-			if found {
+			var line map[string]any
+			if json.Unmarshal(sc.Bytes(), &line) != nil {
 				continue
 			}
-			var line struct {
-				Msg  string `json:"msg"`
-				Addr string `json:"addr"`
-			}
-			if json.Unmarshal(sc.Bytes(), &line) == nil && line.Msg == "listening" && line.Addr != "" {
+			msg, _ := line["msg"].(string)
+			s.lines.Store(msg, line)
+			if addr, _ := line["addr"].(string); !found && msg == "listening" && addr != "" {
 				found = true
-				addrc <- line.Addr
+				addrc <- addr
 			}
 		}
 		_, _ = io.Copy(io.Discard, out)
@@ -373,7 +384,9 @@ func newClient(addr string, env []string, workers int) *client {
 	tr := &http.Transport{MaxIdleConns: workers * 2, MaxIdleConnsPerHost: workers * 2, IdleConnTimeout: time.Minute,
 		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
 	return &client{base: "http://" + addr, key: strings.Split(envValue(env, "GRANTD_API_KEYS"), ",")[0],
-		http: &http.Client{Transport: tr, Timeout: time.Minute}}
+		// A follower's 307 is an answer to count, not to follow.
+		http: &http.Client{Transport: tr, Timeout: time.Minute,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 func (c *client) do(ctx context.Context, method, path string, body []byte, out any) error {

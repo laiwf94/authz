@@ -1,0 +1,140 @@
+{
+  "writers": 8,
+  "readers_per_follower": 4,
+  "preload_relationships": 20000,
+  "load_seconds": 30,
+  "follow_wait_seconds": 0.5,
+  "start": [
+    {
+      "follower": "a",
+      "from_revision": 0,
+      "to_revision": 41,
+      "revisions": 41,
+      "checkpoint": false,
+      "seconds": 0.031,
+      "ready_seconds": 0.042,
+      "revisions_per_second": 1333
+    },
+    {
+      "follower": "b",
+      "from_revision": 0,
+      "to_revision": 41,
+      "revisions": 41,
+      "checkpoint": false,
+      "seconds": 0.027,
+      "ready_seconds": 0.039,
+      "revisions_per_second": 1492
+    }
+  ],
+  "load": {
+    "writes": 161565,
+    "writes_per_second": 5241,
+    "write_latency": {
+      "p50_ns": 1181695,
+      "p90_ns": 2635775,
+      "p99_ns": 6979583,
+      "p999_ns": 14196735,
+      "max_ns": 56607130,
+      "mean_ns": 1523907
+    },
+    "follower_reads": 366495,
+    "redirected_reads": 0,
+    "read_latency": {
+      "p50_ns": 366079,
+      "p90_ns": 1057791,
+      "p99_ns": 3713023,
+      "p999_ns": 8097791,
+      "max_ns": 32948211,
+      "mean_ns": 551883
+    },
+    "lag_revisions": {
+      "samples": 991,
+      "p50": 0,
+      "p99": 0,
+      "max": 0
+    },
+    "lag_seconds": {
+      "samples": 991,
+      "p50": 0.501,
+      "p99": 0.993,
+      "max": 0.999
+    },
+    "head": 161606,
+    "verified": 1000
+  },
+  "outage": {
+    "follower": "b",
+    "from_revision": 48038,
+    "to_revision": 119145,
+    "revisions": 71107,
+    "checkpoint": false,
+    "seconds": 0.654,
+    "ready_seconds": 0.821,
+    "revisions_per_second": 108668
+  },
+  "drain_seconds": 0.001,
+  "promotion": {
+    "stale_writes": 10,
+    "promote_seconds": 0.303,
+    "epoch": 1,
+    "old_leader_fenced": true,
+    "fenced_write_status": 503,
+    "leader_ready_seconds": 0.37,
+    "follower": {
+      "follower": "b",
+      "from_revision": 0,
+      "to_revision": 161607,
+      "revisions": 161607,
+      "checkpoint": true,
+      "seconds": 0.113,
+      "ready_seconds": 0.402,
+      "revisions_per_second": 1436325
+    },
+    "verified": 1001
+  },
+  "new_leader_load": {
+    "writes": 63422,
+    "writes_per_second": 6342,
+    "write_latency": {
+      "p50_ns": 1030143,
+      "p90_ns": 1983487,
+      "p99_ns": 5693439,
+      "p999_ns": 10559487,
+      "max_ns": 16254225,
+      "mean_ns": 1259223
+    },
+    "follower_reads": 79151,
+    "redirected_reads": 0,
+    "read_latency": {
+      "p50_ns": 349183,
+      "p90_ns": 909311,
+      "p99_ns": 3338239,
+      "p999_ns": 7716863,
+      "max_ns": 19920952,
+      "mean_ns": 502250
+    },
+    "lag_revisions": {
+      "samples": 196,
+      "p50": 0,
+      "p99": 0,
+      "max": 0
+    },
+    "lag_seconds": {
+      "samples": 196,
+      "p50": 0.497,
+      "p99": 0.994,
+      "max": 0.996
+    },
+    "head": 225030,
+    "verified": 1000
+  },
+  "stale_leader": {
+    "ready_seconds": 0.37,
+    "fenced_by": 1,
+    "readyz_status": 503,
+    "write_status": 503,
+    "reads_answered": true
+  },
+  "go": "go1.27.5",
+  "cpus": 4
+}
