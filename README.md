@@ -331,19 +331,29 @@ $ AUTHZ_MCP_FOLLOW=https://mcp.example.com AUTHZ_MCP_REPLICATION_KEYS=$RK \
   AUTHZ_MCP_DATA_DIR=/var/lib/mcp-follower authz mcp promote
 ```
 
-`authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` and
-the address in `AUTHZ_URL` (default `http://localhost:8080`):
+`authz ctl` talks to a running server, with the key in `AUTHZ_API_KEY` (or
+a file named by `AUTHZ_API_KEY_FILE`, as a mounted secret is) and the
+address in `AUTHZ_URL` (default `http://localhost:8080`):
 
 ```console
 $ export AUTHZ_API_KEY=local-dev-key-0123456
 $ authz ctl schema write examples/docs.schema
-$ tok=$(authz ctl rel touch group:eng#member@user:alice doc:design#editor@group:eng#member)
+$ tok=$(authz ctl write group:eng#member@user:alice doc:design#editor@group:eng#member)
 $ authz ctl check -token "$tok" doc:design edit user:alice
 allowed
-$ authz ctl rel read doc:design            # pages through every match at one snapshot
+$ authz ctl read doc:design                # pages through every match at one snapshot
 $ authz ctl lookup doc view user:alice
+$ authz ctl subjects doc:design edit user
+$ authz ctl expand -recursive doc:design edit   # who holds it, as a userset tree
+$ authz ctl watch                          # changes as they commit, until ^C
 ```
 
+`write -` takes one relationship per line on stdin, each optionally led by
+`touch`, `create` or `delete`, and applies them all as one revision. With
+`AUTHZ_TOKEN_FILE` (or `-token-file`) set, every write keeps its
+consistency token in that file and every read without `-token` or `-full`
+reads at least as fresh as it, so a script reads its own writes without
+passing tokens around; `authz ctl token head|save|show|clear` manages it.
 `check` exits 0 when allowed and 3 when denied; every subcommand exits 2 for
 a usage error. `authz check -relationships file -schema file` validates a
 file of relationships against a schema before you load it, and
@@ -1042,7 +1052,7 @@ the trade-offs taken and what would change to run this across many machines.
 ```text
 cmd/authz                   the one binary: subcommand dispatcher and version
 cmd/authz/internal/serve    authz serve (formerly grantd): configuration and startup
-cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, checks
+cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, checks, lookups, expand, watch and tokens
 cmd/authz/internal/checkcmd authz check: validate the config file, environment, agents config, tool policy, schema and relationship files
 cmd/authz/internal/runcmd   authz run: serve, gateway and mcp in one process, one listener group and one registry
 cmd/authz/internal/part     what a serving subcommand takes from its process: listeners, registry, log name, the engine

@@ -1,6 +1,10 @@
 // Package ctl implements "authz ctl", a command-line client for a running
 // "authz serve": it reads and writes the schema and relationships, runs
-// checks and lookups, and pages through long answers at one snapshot.
+// checks, lookups and expands, follows the change stream, and pages through
+// long answers at one snapshot. Every command is built on the standard flag
+// package; the server address, the API key and a consistency token file
+// come from the environment, so scripts and CI jobs need no flags to reach
+// a server or to read their own writes.
 package ctl
 
 import (
@@ -19,6 +23,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authz/store"
+	pcfg "github.com/laiwf94/authz/internal/platform/config"
 )
 
 // Summary is the one-line description shown in "authz help".
@@ -39,28 +44,50 @@ const DefaultAddr = "http://localhost:8080"
 // 1000 relationships, well under this.
 const maxResponse = 8 << 20
 
-const usage = `usage: authz ctl [-addr url] [-timeout 10s] <command> [arguments]
+const usage = `usage: authz ctl [-addr url] [-timeout 10s] [-token-file path] <command> [arguments]
 
 Commands:
   schema read                          print the current schema
   schema write [-dry-run] <file|->     replace the schema; prints the write's token.
                                        -dry-run writes nothing and prints the changes,
                                        affected permissions and broken relationships
-  rel touch|create|delete <rel...|->   one atomic write of relationships (or one per
-                                       line on stdin); prints the write's token
-  rel read <filter>                    print matching relationships, one per line
+  write [-op touch] <rel...|->         one atomic write of relationships; on stdin, one
+                                       per line, each optionally led by touch, create
+                                       or delete; prints the write's token
+  read <filter>                        print matching relationships, one per line
+  rel touch|create|delete <rel...|->   write with one operation for every relationship
+  rel read <filter>                    the same as read
   check <resource> <permission> <subject>
                                        print allowed or denied
   lookup <type> <permission> <subject> print the IDs of resources the subject can access
+  subjects <resource> <permission> <type[#relation]>
+                                       print the subjects of a type that hold the permission
+  expand [-recursive] [-max-nodes n] [-json] <resource> <permission>
+                                       print who holds the permission as a userset tree
+  watch [-after t] [-wait 30s] [-count n] [-once]
+                                       print relationship changes as they commit, one per
+                                       line, until interrupted; the token to resume from
+                                       is printed on stderr at the end
+  token head                           print a token for the server's newest revision
+  token save [t]                       keep t (default: the newest revision) in the token file
+  token show                           print the token kept in the token file
+  token clear                          remove the token file
 
 A relationship is type:id#relation@type:id[#relation]. A filter is
 type[:id][#relation][@type[:id][#relation]], for example doc#viewer@user:alice.
 Reads take -token t (at least as fresh as t), -exact (exactly t's snapshot) or
 -full (the newest write). Long answers are paged at one snapshot.
 
-The server address comes from -addr or AUTHZ_URL (default ` + DefaultAddr + `);
-the API key comes from AUTHZ_API_KEY, never from a flag, so it stays out of
-process listings.
+Environment:
+  AUTHZ_URL            the server address when -addr is not given (default ` + DefaultAddr + `)
+  AUTHZ_API_KEY        the API key, one of the server's GRANTD_API_KEYS; never a
+                       flag, so it stays out of process listings
+  AUTHZ_API_KEY_FILE   a file holding the API key instead, as a mounted secret
+                       is; it must not be readable by every user
+  AUTHZ_TOKEN_FILE     the token file when -token-file is not given. Every write
+                       keeps its token there, and every read without -token or
+                       -full reads at least as fresh as it, so a script reads
+                       its own writes without passing tokens around.
 
 Exit codes: 0 done (check: allowed), 1 request failed, 2 usage error,
 3 check denied.
@@ -72,6 +99,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "", "server `url` (default $AUTHZ_URL or "+DefaultAddr+")")
 	timeout := fs.Duration("timeout", 10*time.Second, "time limit for each request")
+	tokenFile := fs.String("token-file", "", "keep the token of each write in this `file` and read at least as fresh as it (default $AUTHZ_TOKEN_FILE)")
 	fs.Usage = func() { fmt.Fprint(fs.Output(), usage) }
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -99,43 +127,72 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprint(stderr, "authz ctl: -timeout must be positive\n")
 		return Usage
 	}
+	if *tokenFile == "" {
+		*tokenFile = getenv("AUTHZ_TOKEN_FILE")
+	}
 	c := &client{
-		base:   strings.TrimRight(base, "/"),
-		key:    getenv("AUTHZ_API_KEY"),
-		http:   &http.Client{Timeout: *timeout},
-		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
+		base:      strings.TrimRight(base, "/"),
+		http:      &http.Client{Timeout: *timeout},
+		timeout:   *timeout,
+		tokenFile: *tokenFile,
+		stdin:     stdin,
+		stdout:    stdout,
+		stderr:    stderr,
 	}
 	cmd, rest := fs.Arg(0), fs.Args()[1:]
 	var run func(context.Context, []string) int
 	switch cmd {
 	case "schema":
 		run = c.schema
+	case "write":
+		run = c.writeMixed
+	case "read":
+		run = c.read
 	case "rel", "relationships":
 		run = c.rel
 	case "check":
 		run = c.check
 	case "lookup":
 		run = c.lookup
+	case "subjects":
+		run = c.subjects
+	case "expand":
+		run = c.expand
+	case "watch":
+		run = c.watch
+	case "token":
+		run = c.token
+		if len(rest) > 0 && (rest[0] == "show" || rest[0] == "clear") {
+			// These only touch the local token file.
+			return run(ctx, rest)
+		}
 	default:
 		fmt.Fprintf(stderr, "authz ctl: unknown command %q; run \"authz ctl -h\" for the list\n", cmd)
 		return Usage
 	}
-	if c.key == "" {
-		fmt.Fprint(stderr, "authz ctl: set AUTHZ_API_KEY to one of the server's GRANTD_API_KEYS\n")
+	env, err := pcfg.SecretFileEnv(getenv, "AUTHZ_API_KEY")
+	if err != nil {
+		fmt.Fprintln(stderr, "authz ctl:", err)
+		return Usage
+	}
+	if c.key = env("AUTHZ_API_KEY"); c.key == "" {
+		fmt.Fprint(stderr, "authz ctl: set AUTHZ_API_KEY, or AUTHZ_API_KEY_FILE, to one of the server's GRANTD_API_KEYS\n")
 		return Usage
 	}
 	return run(ctx, rest)
 }
 
 type client struct {
-	base   string
-	key    string
-	http   *http.Client
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
+	base    string
+	key     string
+	http    *http.Client
+	timeout time.Duration
+	// tokenFile, when set, keeps the token of the last write; reads with
+	// no consistency flag read at least as fresh as it.
+	tokenFile string
+	stdin     io.Reader
+	stdout    io.Writer
+	stderr    io.Writer
 }
 
 // apiError is the server's error body.
@@ -157,6 +214,12 @@ func (e *apiError) Error() string {
 // call sends body as JSON (or no body when nil) and decodes a 200 answer
 // into out.
 func (c *client) call(ctx context.Context, method, path string, body, out any) error {
+	return c.callWith(ctx, c.http, method, path, body, out)
+}
+
+// callWith is call on the given HTTP client, for a request that may take
+// longer than -timeout, such as a watch's long poll.
+func (c *client) callWith(ctx context.Context, hc *http.Client, method, path string, body, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -173,7 +236,7 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) e
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -272,8 +335,7 @@ func (c *client) schema(ctx context.Context, args []string) int {
 		if err := c.call(ctx, http.MethodPut, "/v1/schema", map[string]string{"schema": string(src)}, &out); err != nil {
 			return c.fail(err)
 		}
-		fmt.Fprintln(c.stdout, out.WrittenAt)
-		return OK
+		return c.written(out.WrittenAt)
 	default:
 		return c.usageErr("unknown schema command %q; use read or write", args[0])
 	}
@@ -335,7 +397,16 @@ func (cs *consistency) register(fs *flag.FlagSet) {
 	fs.BoolVar(&cs.full, "full", false, "read the newest committed write")
 }
 
-func (cs *consistency) body() (map[string]string, error) {
+// body is the request's consistency. With no flag it reads at least as
+// fresh as the token in file, when file is set and holds one.
+func (cs *consistency) body(file string) (map[string]string, error) {
+	if !cs.full && cs.token == "" && !cs.exact && file != "" {
+		t, err := readTokenFile(file)
+		if err != nil {
+			return nil, err
+		}
+		cs.token = t
+	}
 	switch {
 	case cs.full && cs.token != "":
 		return nil, errors.New("-full and -token cannot be combined")
@@ -388,11 +459,7 @@ func (c *client) write(ctx context.Context, op string, args []string) int {
 	if len(args) == 0 {
 		return c.usageErr("usage: rel %s <relationship...|->", op)
 	}
-	type where struct {
-		src string
-		rel string
-	}
-	var rels []where
+	var ups []update
 	if len(args) == 1 && args[0] == "-" {
 		sc := bufio.NewScanner(c.stdin)
 		sc.Buffer(make([]byte, 4096), 64<<10)
@@ -401,47 +468,17 @@ func (c *client) write(ctx context.Context, op string, args []string) int {
 			if line == "" || strings.HasPrefix(line, "//") {
 				continue
 			}
-			rels = append(rels, where{fmt.Sprintf("stdin:%d", n), line})
+			ups = append(ups, update{src: fmt.Sprintf("stdin:%d", n), Op: op, Relationship: line})
 		}
 		if err := sc.Err(); err != nil {
 			return c.fail(fmt.Errorf("reading stdin: %w", err))
 		}
 	} else {
 		for i, a := range args {
-			rels = append(rels, where{fmt.Sprintf("argument %d", i+1), a})
+			ups = append(ups, update{src: fmt.Sprintf("argument %d", i+1), Op: op, Relationship: a})
 		}
 	}
-	if len(rels) == 0 {
-		return c.usageErr("no relationships to %s", op)
-	}
-	if len(rels) > store.MaxUpdatesPerWrite {
-		// One write is atomic; splitting it would silently give that up.
-		return c.usageErr("%d relationships is more than the %d one atomic write can hold", len(rels), store.MaxUpdatesPerWrite)
-	}
-	type update struct {
-		Op           string `json:"op"`
-		Relationship string `json:"relationship"`
-	}
-	updates := make([]update, len(rels))
-	bad := 0
-	for i, r := range rels {
-		if _, err := store.ParseRelationship(r.rel); err != nil {
-			fmt.Fprintf(c.stderr, "authz ctl: %s: %s\n", r.src, strings.TrimPrefix(err.Error(), store.ErrInvalid.Error()+": "))
-			bad++
-		}
-		updates[i] = update{op, r.rel}
-	}
-	if bad > 0 {
-		return Usage
-	}
-	var out struct {
-		WrittenAt string `json:"written_at"`
-	}
-	if err := c.call(ctx, http.MethodPost, "/v1/relationships/write", map[string]any{"updates": updates}, &out); err != nil {
-		return c.fail(err)
-	}
-	fmt.Fprintln(c.stdout, out.WrittenAt)
-	return OK
+	return c.send(ctx, op, ups)
 }
 
 // parseFilter parses type[:id][#relation][@type[:id][#relation]].
@@ -480,7 +517,7 @@ func (c *client) read(ctx context.Context, args []string) int {
 	if err != nil {
 		return c.usageErr("%v", err)
 	}
-	cons, err := cs.body()
+	cons, err := cs.body(c.tokenFile)
 	if err != nil {
 		return c.usageErr("%v", err)
 	}
@@ -516,7 +553,7 @@ func (c *client) check(ctx context.Context, args []string) int {
 	if fs.NArg() != 3 {
 		return c.usageErr("usage: check [flags] <resource> <permission> <subject>")
 	}
-	cons, err := cs.body()
+	cons, err := cs.body(c.tokenFile)
 	if err != nil {
 		return c.usageErr("%v", err)
 	}
@@ -548,7 +585,7 @@ func (c *client) lookup(ctx context.Context, args []string) int {
 	if fs.NArg() != 3 {
 		return c.usageErr("usage: lookup [flags] <type> <permission> <subject>")
 	}
-	cons, err := cs.body()
+	cons, err := cs.body(c.tokenFile)
 	if err != nil {
 		return c.usageErr("%v", err)
 	}
