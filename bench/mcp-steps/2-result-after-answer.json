@@ -1,0 +1,653 @@
+{
+ "title": "MCP path, step 2: answering before the result record's fsync",
+ "date": "2027-01-01",
+ "hardware": {
+  "machine": "local",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "vcpus": 4,
+  "memory": "16 GB",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v5796",
+  "docker": "",
+  "cgroup": "v1",
+  "go": "go1.27.5"
+ },
+ "about": "The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers.",
+ "gateway_cpus": 2,
+ "rate_per_s": 200,
+ "warmup": "5s",
+ "duration": "30s",
+ "slo_p99_ms": 10,
+ "load_ceiling_per_s": 13500,
+ "target_added_p99_ms": 1,
+ "commands": [
+  "go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -before=5f10ba0 -o=bench/mcp-steps/2-result-after-answer.json -title=MCP path, step 2: answering before the result record's fsync"
+ ],
+ "upstream": [
+  {
+   "p50_ns": 863231,
+   "p99_ns": 1421311
+  },
+  {
+   "p50_ns": 937471,
+   "p99_ns": 1509375
+  },
+  {
+   "p50_ns": 955391,
+   "p99_ns": 1556479
+  },
+  {
+   "p50_ns": 914431,
+   "p99_ns": 1471487
+  },
+  {
+   "p50_ns": 861695,
+   "p99_ns": 1429503
+  }
+ ],
+ "builds": [
+  {
+   "name": "before",
+   "commit": "5f10ba0465b1",
+   "binary_bytes": 28459943,
+   "rounds": [
+    {
+     "p50_ns": 1520639,
+     "p99_ns": 2439167,
+     "cpu_per_call_ns": 608333,
+     "sustained_per_s": 6750,
+     "peak_rss_bytes": 26710016,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 189783,
+       "p50_ns": 188225,
+       "p99_ns": 592857
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 228075,
+       "p50_ns": 201329,
+       "p99_ns": 714286
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3523,
+       "p50_ns": 5026,
+       "p99_ns": 9951
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 699767,
+       "p50_ns": 756059,
+       "p99_ns": 2142259
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 284000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1421,
+       "p50_ns": 5010,
+       "p99_ns": 9920
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 254481,
+       "p50_ns": 237363,
+       "p99_ns": 499532
+      }
+     ]
+    },
+    {
+     "p50_ns": 1678335,
+     "p99_ns": 2598911,
+     "cpu_per_call_ns": 711666,
+     "sustained_per_s": 6250,
+     "peak_rss_bytes": 26599424,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 210467,
+       "p50_ns": 196670,
+       "p99_ns": 499031
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 243036,
+       "p50_ns": 214300,
+       "p99_ns": 583333
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3809,
+       "p50_ns": 5023,
+       "p99_ns": 9946
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 795007,
+       "p50_ns": 774276,
+       "p99_ns": 2347170
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 379000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1635,
+       "p50_ns": 5012,
+       "p99_ns": 9923
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 309443,
+       "p50_ns": 357444,
+       "p99_ns": 668605
+      }
+     ]
+    },
+    {
+     "p50_ns": 1663999,
+     "p99_ns": 2516991,
+     "cpu_per_call_ns": 713333,
+     "sustained_per_s": 6500,
+     "peak_rss_bytes": 26726400,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 212412,
+       "p50_ns": 196837,
+       "p99_ns": 497891
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 241154,
+       "p50_ns": 211996,
+       "p99_ns": 499610
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 4238,
+       "p50_ns": 5038,
+       "p99_ns": 9975
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 800937,
+       "p50_ns": 770076,
+       "p99_ns": 2312925
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 326000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1687,
+       "p50_ns": 5012,
+       "p99_ns": 9923
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 314824,
+       "p50_ns": 367389,
+       "p99_ns": 719101
+      }
+     ]
+    },
+    {
+     "p50_ns": 1617919,
+     "p99_ns": 2490367,
+     "cpu_per_call_ns": 671666,
+     "sustained_per_s": 6750,
+     "peak_rss_bytes": 26529792,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 200317,
+       "p50_ns": 192201,
+       "p99_ns": 495598
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 227998,
+       "p50_ns": 204336,
+       "p99_ns": 497264
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3804,
+       "p50_ns": 5035,
+       "p99_ns": 9970
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 748096,
+       "p50_ns": 763176,
+       "p99_ns": 2220257
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 304000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1548,
+       "p50_ns": 5022,
+       "p99_ns": 9943
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 289176,
+       "p50_ns": 339688,
+       "p99_ns": 540323
+      }
+     ]
+    },
+    {
+     "p50_ns": 1608703,
+     "p99_ns": 2633727,
+     "cpu_per_call_ns": 660000,
+     "sustained_per_s": 6750,
+     "peak_rss_bytes": 26624000,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 202940,
+       "p50_ns": 192745,
+       "p99_ns": 559322
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 231706,
+       "p50_ns": 204797,
+       "p99_ns": 700000
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3515,
+       "p50_ns": 5033,
+       "p99_ns": 9965
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 743527,
+       "p50_ns": 769846,
+       "p99_ns": 2345361
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 308000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1505,
+       "p50_ns": 5012,
+       "p99_ns": 9923
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 279337,
+       "p50_ns": 292321,
+       "p99_ns": 672414
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "after",
+   "commit": "2f7b9e6a4925",
+   "binary_bytes": 28463191,
+   "env": [
+    "AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer"
+   ],
+   "rounds": [
+    {
+     "p50_ns": 1355775,
+     "p99_ns": 2055167,
+     "cpu_per_call_ns": 578333,
+     "sustained_per_s": 7500,
+     "peak_rss_bytes": 26189824,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 45783,
+       "p50_ns": 42322,
+       "p99_ns": 99784
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 216023,
+       "p50_ns": 195541,
+       "p99_ns": 498988
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3280,
+       "p50_ns": 5017,
+       "p99_ns": 9933
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 527471,
+       "p50_ns": 519935,
+       "p99_ns": 1050000
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 251000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1237,
+       "p50_ns": 5007,
+       "p99_ns": 9913
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 240869,
+       "p50_ns": 210213,
+       "p99_ns": 495765
+      }
+     ]
+    },
+    {
+     "p50_ns": 1551359,
+     "p99_ns": 2357247,
+     "cpu_per_call_ns": 701666,
+     "sustained_per_s": 6750,
+     "peak_rss_bytes": 26316800,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 58684,
+       "p50_ns": 62344,
+       "p99_ns": 165730
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 244563,
+       "p50_ns": 216671,
+       "p99_ns": 526786
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 4257,
+       "p50_ns": 5054,
+       "p99_ns": 11535
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 640926,
+       "p50_ns": 732225,
+       "p99_ns": 1600000
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 1012000,
+       "p50_ns": 1750000,
+       "p99_ns": 2485000
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1534,
+       "p50_ns": 5018,
+       "p99_ns": 9935
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 306619,
+       "p50_ns": 360916,
+       "p99_ns": 589552
+      }
+     ]
+    },
+    {
+     "p50_ns": 1551359,
+     "p99_ns": 2363391,
+     "cpu_per_call_ns": 711666,
+     "sustained_per_s": 6500,
+     "peak_rss_bytes": 26062848,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 60443,
+       "p50_ns": 64337,
+       "p99_ns": 182212
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 242792,
+       "p50_ns": 214126,
+       "p99_ns": 567164
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 4359,
+       "p50_ns": 5032,
+       "p99_ns": 9963
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 649966,
+       "p50_ns": 736514,
+       "p99_ns": 1796875
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 428000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1633,
+       "p50_ns": 5012,
+       "p99_ns": 9923
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 314800,
+       "p50_ns": 362122,
+       "p99_ns": 729167
+      }
+     ]
+    },
+    {
+     "p50_ns": 1553407,
+     "p99_ns": 2928639,
+     "cpu_per_call_ns": 716666,
+     "sustained_per_s": 6250,
+     "peak_rss_bytes": 26447872,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 59613,
+       "p50_ns": 64967,
+       "p99_ns": 156897
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 330350,
+       "p50_ns": 222683,
+       "p99_ns": 1473684
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 4445,
+       "p50_ns": 5043,
+       "p99_ns": 9985
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 740279,
+       "p50_ns": 741929,
+       "p99_ns": 2419162
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 286000,
+       "p50_ns": 375000,
+       "p99_ns": 497500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1674,
+       "p50_ns": 5008,
+       "p99_ns": 9915
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 318079,
+       "p50_ns": 363211,
+       "p99_ns": 722772
+      }
+     ]
+    },
+    {
+     "p50_ns": 1329151,
+     "p99_ns": 2127871,
+     "cpu_per_call_ns": 573333,
+     "sustained_per_s": 3875,
+     "peak_rss_bytes": 26320896,
+     "stages": [
+      {
+       "name": "mcp.audit_result",
+       "runs": 6000,
+       "mean_ns": 46605,
+       "p50_ns": 43997,
+       "p99_ns": 99651
+      },
+      {
+       "name": "mcp.audit_started",
+       "runs": 6000,
+       "mean_ns": 210213,
+       "p50_ns": 195643,
+       "p99_ns": 496212
+      },
+      {
+       "name": "mcp.authenticate",
+       "runs": 6001,
+       "mean_ns": 3264,
+       "p50_ns": 5028,
+       "p99_ns": 9955
+      },
+      {
+       "name": "mcp.call_tool",
+       "runs": 6000,
+       "mean_ns": 522353,
+       "p50_ns": 495580,
+       "p99_ns": 996217
+      },
+      {
+       "name": "mcp.list_tools",
+       "runs": 1,
+       "mean_ns": 238000,
+       "p50_ns": 175000,
+       "p99_ns": 248500
+      },
+      {
+       "name": "mcp.policy",
+       "runs": 6000,
+       "mean_ns": 1225,
+       "p50_ns": 5010,
+       "p99_ns": 9920
+      },
+      {
+       "name": "mcp.upstream",
+       "runs": 6000,
+       "mean_ns": 240649,
+       "p50_ns": 211084,
+       "p99_ns": 496864
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "notes": [
+  "**What this step changes.** Before is 5f10ba0, main with step 1 and the other tracks' work since. After is 2f7b9e6, which adds `audit_result_sync` to authz mcp, and it runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer`: the record that ends a tool call is written to the audit log before the agent is answered, and the log's flusher fsyncs it just after (docs/DESIGN.md, \"When the result record is fsynced\", says what a power loss then loses). The started record is still fsynced before the upstream is contacted. The default, `before_answer`, is unchanged, so a deployment that sets nothing gets the before figures. After was measured as 2f7b9e6 and is on main as 91779ff, the same change rebased onto 7282e0b. 7282e0b adds the authn track's password reset, and under internal/platform only an audit payload schema for it, which a tool call does not use.",
+  "**What it saves.** The median added p99 fell from 1.02 to 0.81 ms, under the 1 ms target; after was lower in four rounds of five, and the fifth (round 4, 1.46 ms) had a stall of the kind both builds showed in step 1. Inside the gateway, `mcp.audit_result` is now the write alone: 0.059 ms on average instead of 0.203 ms with its fsync, and a tool call takes 0.641 ms instead of 0.748 ms (medians of the rounds' means). The call's p99 moved down a bucket (2.5 to under 2.5 ms, estimated 2.31 to 1.60 ms). CPU per call and peak memory did not change beyond the spread between rounds (573 to 717 µs for both builds). Sustained throughput is the same within its spread (3,125 to 3,750/s per vCPU for both builds in four rounds of five); in round 5 after's search run at 4,000/s had a p99 of 13.5 ms, over the 10 ms bound, and the search settled at 3,875/s (1,938/s per vCPU), which pulls after's median down a step.",
+  "**Against step 1.** This run's before build added 1.02 ms at p99 where step 1's after build added 2.26 ms, on the same kind of machine. The upstream alone was also faster here (p50 0.86 to 0.96 ms against 1.01 to 1.08 ms), and the stage means are lower across the board (the started record 0.232 against 0.447 ms, the upstream 0.289 against 0.426 ms), so the host was less loaded; that is why each step is measured against its own before in the same alternating rounds, and why the step's figures, not the gap between sections, are what it changed.",
+  "**What is left.** The started record's write and fsync is now the largest wait a call makes for the gateway's own sake: 0.243 ms on average, against 0.307 ms for the upstream exchange. It cannot move after the upstream, so the next step makes the fsync itself cheaper: an appended record's fsync also commits the file's new size and blocks (a 512-byte synchronous append takes 0.094 ms on this disk, an overwrite of already allocated blocks 0.053 ms), which preallocating the active segment would avoid. Whether `after_answer` becomes the default is decided with that step's figures."
+ ]
+}
