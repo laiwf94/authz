@@ -2870,6 +2870,45 @@ other append under group commit; a bulk check's records are written with
 gateway writes that does not match its agents schema is refused before it
 reaches the file, as serve's and the gateway's are.
 
+### When the result record is fsynced
+
+A tool call writes two records: `started`, before the upstream is
+contacted, and the record that ends it (`completed`, or `refused` for a call
+that never got that far). With the default, `audit_result_sync` set to
+`before_answer` (`AUTHZ_MCP_AUDIT_RESULT_SYNC`), both are fsynced while the
+call waits, so the agent waits for two fsyncs. Step 1 of the added-latency
+work (#105, BENCHMARKS.md) found them to be 63% of a tool call's time inside
+the gateway. With `after_answer` the result record is written to the file,
+in chain order, before the agent is answered, and its fsync is left to the
+log's flusher (`audit.Log.AppendDeferred`): a goroutine that fsyncs
+whatever was written as soon as it is woken, through the same group commit
+as every durable append. Under load, a call's result record usually rides
+along with the next call's `started` fsync instead of costing one of its
+own. The `started` record is fsynced before the upstream in both modes.
+
+What each failure loses, beyond what it loses in either mode (a call whose
+`started` record is durable and whose answer was never sent):
+
+| Failure | `before_answer` (default) | `after_answer` |
+|---|---|---|
+| The process dies (SIGKILL, panic, out of memory) | nothing an agent was told | nothing an agent was told: the record was written, and the kernel keeps what a dead process wrote |
+| Power loss or kernel crash | nothing an agent was told | the result records of calls answered in the last moments, normally under one fsync (well under a millisecond at the benchmark's load); their `started` records remain, so each such call reads as started and never finished |
+| The result record's fsync fails | the call, which the upstream already ran, is answered; the failure is counted (`toolgate_audit_failures_total`, an `mcp.audit_result` error) and logged, the log stops, and every later call is answered 503 `-31010` | the same, except that the flusher reports the failure (a log line) after the answer instead of the call |
+| The result record's write fails (a full disk) | as above, with the failure counted for the call | the same: the write happens before the answer in both modes |
+
+The chain stays valid in every case: `Open` cuts a torn final line and the
+records before it verify. Checkpoints only sign what is on disk (they fsync
+first), so a checkpoint never covers a record a power loss could take. A
+shipper may have sent a record that a power loss then took from the log; the
+sink reports that as a diverged log (`ErrShipDiverged`), as it would for a
+record lost between its write and its fsync in the default mode.
+
+`TestMCPSurvivesSIGKILL` runs in both modes and holds `after_answer` to the
+same promises as the default, since a killed process cannot show the
+difference. `after_answer` is for deployments that accept losing the last
+moment's result records to a power loss for a faster answer; BENCHMARKS.md's
+step 2 measures what it saves.
+
 ### One file, three writers
 
 The three subcommands usually run as separate processes on one host, and
@@ -3891,7 +3930,9 @@ authz_stage_duration_seconds{stage="mcp.policy",outcome="ok"}
   they exist to break a tool call's added latency down (#105):
   `mcp.authenticate` (every MCP request's credential and agent rate limit,
   before the call), and `mcp.audit_started` and `mcp.audit_result`, the
-  call's two audit records, each written and fsynced while the call waits.
+  call's two audit records, each written and fsynced while the call waits
+  (with `audit_result_sync` set to `after_answer`, `mcp.audit_result` is the
+  write alone; see "When the result record is fsynced").
 - **Outcome** is `ok`, or `error` when the stage could not do its work: a
   relationship check the engine could not answer (`authn.decide`,
   `mcp.policy`), an upstream that failed (`mcp.upstream`, `mcp.list_tools`),

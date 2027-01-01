@@ -55,6 +55,12 @@ type Settings struct {
 	AuditRotateBytes int64 `json:"audit_rotate_bytes"`
 	// AuditRotateAge is AUTHZ_MCP_AUDIT_ROTATE_AGE; 0 sets no age limit.
 	AuditRotateAge pcfg.Duration `json:"audit_rotate_age"`
+	// AuditResultSync is AUTHZ_MCP_AUDIT_RESULT_SYNC: before_answer (the
+	// default) fsyncs the record that ends a tool call before the agent
+	// is answered; after_answer answers once it is written and fsyncs it
+	// just after, so a power loss can lose it (docs/DESIGN.md, "When the
+	// result record is fsynced").
+	AuditResultSync string `json:"audit_result_sync"`
 	// AuditShip is the AUTHZ_MCP_AUDIT_SHIP_ variables: the sink the audit
 	// log is shipped to (part.ShipSettings).
 	AuditShip part.ShipSettings `json:"audit_ship"`
@@ -197,6 +203,9 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
+	if _, err := parseResultSync(s.AuditResultSync); err != nil {
+		c.Errorf(c.Field("audit_result_sync"), "%v", err)
+	}
 	if !s.AuditKey.IsSet() {
 		c.Errorf(c.Field("audit_key"), "is required")
 	} else if v := s.AuditKey.Value(); v != "" || blankSecret(s.AuditKey) {

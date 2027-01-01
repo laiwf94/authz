@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,7 +35,7 @@ func stubCompare(t *testing.T) (trees *[]pgo.Tree, checkouts *[]string, removed 
 		tr = append(tr, before, after)
 		res := &report.MCPPath{GatewayCPUs: 2, Rate: s.Rate, Warmup: s.Warmup.String(), Duration: s.Duration.String(), SLO: 10, LoadCeiling: 5000}
 		for _, t := range []pgo.Tree{before, after} {
-			res.Builds = append(res.Builds, report.MCPBuild{Name: t.Name, Commit: t.Commit, BinaryBytes: 10})
+			res.Builds = append(res.Builds, report.MCPBuild{Name: t.Name, Commit: t.Commit, BinaryBytes: 10, Env: t.Env})
 		}
 		for n := range rounds {
 			res.Upstream = append(res.Upstream, report.MCPLatency{P50: 1e6, P99: 2e6})
@@ -57,8 +59,8 @@ func TestCompare(t *testing.T) {
 	if len(*checkouts) != 2 || (*checkouts)[0] != "v1^" || (*checkouts)[1] != filepath.Join(work, "before-tree") || *removed != 1 {
 		t.Fatalf("checkouts %q, removed %d", *checkouts, *removed)
 	}
-	if got := *trees; len(got) != 2 || got[0] != (pgo.Tree{Name: "before", Commit: "be4e00000000", Dir: filepath.Join(work, "before-tree")}) ||
-		got[1] != (pgo.Tree{Name: "after", Commit: "c0ffee", Dir: tree}) {
+	if got := *trees; len(got) != 2 || !reflect.DeepEqual(got[0], pgo.Tree{Name: "before", Commit: "be4e00000000", Dir: filepath.Join(work, "before-tree")}) ||
+		!reflect.DeepEqual(got[1], pgo.Tree{Name: "after", Commit: "c0ffee", Dir: tree}) {
 		t.Fatalf("trees %+v", got)
 	}
 	read := func() report.MCPPath {
@@ -112,6 +114,23 @@ func TestCompare(t *testing.T) {
 	if res = read(); res.Title != "MCP path, step 2" || len(res.Notes) != 1 {
 		t.Fatalf("titled: %+v", res)
 	}
+	// -after-env reaches the after build only, is recorded in the result
+	// and repeated in the command line, once per value.
+	*trees = nil
+	if code := run(context.Background(), []string{"compare", "-tree", tree, "-work", work, "-before", "v2", "-rounds", "1",
+		"-after-env", "AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "-after-env", "AUTHZ_MCP_LOG_LEVEL=error"},
+		&bytes.Buffer{}, &stderr, &fakeExec{}); code != 0 {
+		t.Fatalf("after-env: exit %d: %s", code, stderr.String())
+	}
+	wantEnv := []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "AUTHZ_MCP_LOG_LEVEL=error"}
+	if got := *trees; len(got) != 2 || got[0].Env != nil || !slices.Equal(got[1].Env, wantEnv) {
+		t.Fatalf("after-env: trees %+v", got)
+	}
+	res = read()
+	if res.Builds[0].Env != nil || !slices.Equal(res.Builds[1].Env, wantEnv) ||
+		res.Commands[0] != "go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -after-env=AUTHZ_MCP_LOG_LEVEL=error -before=v2 -rounds=1" {
+		t.Fatalf("after-env: %+v", res)
+	}
 }
 
 func TestCompareRefuses(t *testing.T) {
@@ -122,10 +141,14 @@ func TestCompareRefuses(t *testing.T) {
 		code int
 		msg  string
 	}{
-		{[]string{"compare", "-tree", tree}, 2, "-before and -title are for compare"},
-		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before and -title are for compare"},
+		{[]string{"compare", "-tree", tree}, 2, "-before, -title and -after-env are for compare"},
+		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before, -title and -after-env are for compare"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-target-added-p99", "-1"}, 2, "cannot be negative"},
-		{[]string{"measure", "-tree", tree, "-title", "x"}, 2, "-title are for compare"},
+		{[]string{"measure", "-tree", tree, "-title", "x"}, 2, "-after-env are for compare"},
+		{[]string{"run", "-tree", tree, "-after-env", "AUTHZ_MCP_X=1"}, 2, "-after-env are for compare"},
+		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "PATH=/tmp"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
+		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "AUTHZ_MCP_X"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
+		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "AUTHZ_MCP_=1"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
 	} {
 		var stderr bytes.Buffer
 		if code := run(context.Background(), tc.args, &bytes.Buffer{}, &stderr, &fakeExec{}); code != tc.code || !strings.Contains(stderr.String(), tc.msg) {

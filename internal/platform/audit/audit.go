@@ -147,6 +147,13 @@ type Log struct {
 	// Retention (retain.go).
 	ret           Retention
 	onRetainError func(error)
+
+	// The flusher fsyncs records AppendDeferred wrote (see flush.go).
+	flushOnce   sync.Once
+	flushC      chan struct{} // one pending wake-up
+	flushStop   chan struct{}
+	flushDone   chan struct{}
+	onSyncError func(error)
 }
 
 // Options configures OpenWith.
@@ -191,6 +198,10 @@ type Options struct {
 	// OnRetainError, if set, is told about segments that could not be
 	// removed; that fails no append, and the next rotation tries again.
 	OnRetainError func(error)
+	// OnSyncError, if set, is told when the flusher could not fsync
+	// records AppendDeferred wrote. The log is then unusable, as after
+	// any failed fsync: every later append fails with ErrBroken.
+	OnSyncError func(error)
 }
 
 // Open opens or creates the log at path. An existing log is verified first; a
@@ -271,7 +282,8 @@ func OpenWith(path string, o Options) (*Log, error) {
 		return nil, fmt.Errorf("audit: %w", err)
 	}
 	l := &Log{f: f, seq: res.Records, head: res.Head, size: res.Size, synced: res.Size, now: now, sch: o.Schemas,
-		path: path, rot: o.Rotation, first: res.First, started: parseTime(res.FirstTime, now)}
+		path: path, rot: o.Rotation, first: res.First, started: parseTime(res.FirstTime, now),
+		onSyncError: o.OnSyncError}
 	if canLock {
 		l.osf = f
 		// Under the lock no rotation of this file can be under way, so
@@ -585,6 +597,12 @@ func (l *Log) Healthy() bool {
 func (l *Log) Close() error {
 	var cpErr error
 	l.closeOnce.Do(func() {
+		// Records AppendDeferred wrote are fsynced before the file
+		// closes; Checkpoint below would fsync them too, but only with
+		// a signer.
+		if err := l.stopFlusher(); err != nil && !errors.Is(err, ErrBroken) {
+			cpErr = err
+		}
 		if l.signer == nil {
 			return
 		}

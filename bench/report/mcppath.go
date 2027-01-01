@@ -55,10 +55,14 @@ type MCPLatency struct {
 
 // MCPBuild is one commit's build and its rounds.
 type MCPBuild struct {
-	Name        string     `json:"name"`
-	Commit      string     `json:"commit"`
-	BinaryBytes int64      `json:"binary_bytes"`
-	Rounds      []MCPRound `json:"rounds"`
+	Name        string `json:"name"`
+	Commit      string `json:"commit"`
+	BinaryBytes int64  `json:"binary_bytes"`
+	// Env is the environment the build's gateway ran with on top of the
+	// scenario's, NAME=VALUE each: a setting a step of the work measures
+	// (authzpgo compare -after-env). Empty for most builds.
+	Env    []string   `json:"env,omitempty"`
+	Rounds []MCPRound `json:"rounds"`
 }
 
 // MCPRound is one round's figures for a build.
@@ -126,6 +130,11 @@ func (p *MCPPath) Check() error {
 	for _, b := range p.Builds {
 		if b.Name == "" || b.Commit == "" || b.BinaryBytes <= 0 {
 			return fmt.Errorf("build %q needs a name, its commit and binary_bytes", b.Name)
+		}
+		for _, kv := range b.Env {
+			if k, _, ok := strings.Cut(kv, "="); !ok || k == "" || strings.ContainsAny(kv, "`\n|") {
+				return fmt.Errorf("build %q: env %q, want NAME=VALUE without backquotes, bars or newlines", b.Name, kv)
+			}
 		}
 		if len(b.Rounds) != n {
 			return fmt.Errorf("build %q: %d rounds, want one per round of the upstream (%d)", b.Name, len(b.Rounds), n)
@@ -213,7 +222,13 @@ func (r *renderer) mcpPathSection(p *MCPPath) {
 		"and measured on %s, %d vCPUs (%s), built with %s, on %s. %s ",
 		before.Name, before.Commit, after.Name, after.Commit, nonEmpty(hw.Machine, "one machine"), hw.VCPUs, hw.CPU,
 		nonEmpty(hw.Go, "?"), p.Date, p.About)
-	r.p("Both serve the same configuration in front of the same MCP fake. The gateway is pinned to %d vCPUs, the fake and the load generator to the others.\n\n", p.GatewayCPUs)
+	r.p("Both serve the same configuration in front of the same MCP fake")
+	for _, bd := range p.Builds {
+		if len(bd.Env) > 0 {
+			r.p(", except that %s runs with `%s`", bd.Name, strings.Join(bd.Env, "` and `"))
+		}
+	}
+	r.p(". The gateway is pinned to %d vCPUs, the fake and the load generator to the others.\n\n", p.GatewayCPUs)
 	r.p("Latency, CPU per call and peak memory come from %d calls per second for %s after a %s warmup; the added latency is the gateway's minus "+
 		"the upstream alone's at the same rate in the same round. Sustained throughput is the highest rate a search found with nothing left unsent, "+
 		"errors within authzbench's limit and p99 within %s ms, divided by the gateway's vCPUs. ",

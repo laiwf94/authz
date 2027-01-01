@@ -106,6 +106,14 @@ type Options struct {
 	// in: a follower of an mcp leader counts through the leader, falling
 	// back to the counts given. nil counts in memory.
 	Counters func(local Counters) Counters
+	// DeferResultSync answers a tool call before the record that ends it
+	// is fsynced: the record is written to the audit log, in chain order,
+	// before the answer, and the log's flusher fsyncs it just after
+	// (audit.Log.AppendDeferred). The started record is still durable
+	// before the upstream is contacted. A process crash loses nothing; a
+	// power loss or kernel crash can lose the result records of the last
+	// fsync's worth of calls, whose started records remain.
+	DeferResultSync bool
 	// Engine returns the authorization engine that rules with a
 	// relationship check ask, in process (part.Host.Engine under authz
 	// run). It is called during a call that reaches such a rule; nil, or
@@ -655,12 +663,27 @@ func (g *Gateway) ListTools(ctx context.Context, c *mcp.Caller) ([]mcp.Tool, err
 }
 
 func (g *Gateway) audit(ctx context.Context, event string, data map[string]any) error {
+	return g.auditMap(ctx, event, data, false)
+}
+
+// appendAudit writes one record, durable before it returns unless the
+// record ends a call and Options.DeferResultSync is set.
+func (g *Gateway) appendAudit(ctx context.Context, event string, data any, ends bool) error {
+	// The envelope carries only the correlation ID, so the data is
+	// toolgate's record as it was and recorded decisions do not change.
+	env := audit.Envelope{CorrelationID: logging.CorrelationID(ctx)}
+	if ends && g.opt.DeferResultSync {
+		return g.opt.Audit.AppendDeferred(event, env, data)
+	}
+	return g.opt.Audit.AppendWith(event, env, data)
+}
+
+// auditMap is audit for a record that may end a call (ends).
+func (g *Gateway) auditMap(ctx context.Context, event string, data map[string]any, ends bool) error {
 	if rid := httpx.RequestID(ctx); rid != "" {
 		data["request_id"] = rid
 	}
-	// The envelope carries only the correlation ID, so the data is
-	// toolgate's record as it was and recorded decisions do not change.
-	err := g.opt.Audit.AppendWith(event, audit.Envelope{CorrelationID: logging.CorrelationID(ctx)}, data)
+	err := g.appendAudit(ctx, event, data, ends)
 	if err != nil {
 		g.count("toolgate_audit_failures_total", "", "Audit records that could not be written.")
 		g.log.ErrorContext(ctx, "audit append failed", "event", event, "error", err.Error())
@@ -712,8 +735,8 @@ func (g *Gateway) CallTool(ctx context.Context, c *mcp.Caller, name string, args
 	early := func(outcome string, e *mcp.Error) (map[string]any, error) {
 		sp.SetString("mcp.outcome", outcome)
 		auditStart := time.Now()
-		aerr := g.audit(ctx, "tool_call", map[string]any{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method,
-			"requested_tool": truncate(name, 128), "decision": "deny", "stage": "refused", "outcome": outcome})
+		aerr := g.auditMap(ctx, "tool_call", map[string]any{"agent": id.AgentID, "owner": id.Owner, "auth": id.Method,
+			"requested_tool": truncate(name, 128), "decision": "deny", "stage": "refused", "outcome": outcome}, true)
 		g.stages.auditResult.Since(auditStart, aerr != nil)
 		g.count("toolgate_tool_calls_total", metrics.Labels("upstream", "", "tool", "", "outcome", outcome), "Tool calls by outcome.")
 		return nil, e
@@ -1170,10 +1193,11 @@ type gatewayStages struct {
 }
 
 // auditResultRecord writes the tool_call record that ends a call, timed
-// as the mcp.audit_result stage.
+// as the mcp.audit_result stage: with Options.DeferResultSync its write
+// only, the fsync following the answer.
 func (g *Gateway) auditResultRecord(ctx context.Context, rec *callRecord) {
 	start := time.Now()
-	err := g.auditRecord(ctx, "tool_call", rec)
+	err := g.auditRecordEnds(ctx, "tool_call", rec, true)
 	g.stages.auditResult.Since(start, err != nil)
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,9 @@ type Tree struct {
 	Name   string // how the report names it: "before", "after"
 	Commit string
 	Dir    string // the module root
+	// Env is added to the gateway's environment, NAME=VALUE each, after
+	// the scenario's own, so a step can measure a setting.
+	Env []string
 }
 
 // peakRSS is the process's peak resident set size (VmHWM in
@@ -98,6 +102,11 @@ func Compare(ctx context.Context, s Settings, before, after Tree, rounds int) (*
 		if t.Name == "" || t.Commit == "" || t.Dir == "" {
 			return nil, errors.New("each tree needs a name, a commit and a directory")
 		}
+		for _, kv := range t.Env {
+			if k, _, ok := strings.Cut(kv, "="); !ok || !strings.HasPrefix(k, "AUTHZ_MCP_") {
+				return nil, fmt.Errorf("%s: env %q, want AUTHZ_MCP_NAME=VALUE", t.Name, kv)
+			}
+		}
 	}
 	if err := s.buildBench(ctx); err != nil {
 		return nil, err
@@ -109,7 +118,7 @@ func Compare(ctx context.Context, s Settings, before, after Tree, rounds int) (*
 	bins := make([]string, 2)
 	for i, t := range trees {
 		bins[i] = filepath.Join(s.Work, "authz-"+t.Name)
-		res.Builds = append(res.Builds, report.MCPBuild{Name: t.Name, Commit: t.Commit})
+		res.Builds = append(res.Builds, report.MCPBuild{Name: t.Name, Commit: t.Commit, Env: slices.Clone(t.Env)})
 		s.logf("building %s at %s", t.Name, t.Commit)
 		var err error
 		if res.Builds[i].BinaryBytes, err = Build(ctx, t.Dir, bins[i], "auto"); err != nil {
@@ -139,7 +148,7 @@ func Compare(ctx context.Context, s Settings, before, after Tree, rounds int) (*
 			order = []int{1, 0}
 		}
 		for _, i := range order {
-			r, err := s.measuredRound(ctx, bins[i], fakeBin, filepath.Join(s.Work, fmt.Sprintf("round-%d-%s", n+1, trees[i].Name)))
+			r, err := s.measuredRound(ctx, bins[i], fakeBin, filepath.Join(s.Work, fmt.Sprintf("round-%d-%s", n+1, trees[i].Name)), trees[i].Env)
 			if err != nil {
 				return nil, fmt.Errorf("round %d, %s: %w", n+1, trees[i].Name, err)
 			}
@@ -156,11 +165,11 @@ func Compare(ctx context.Context, s Settings, before, after Tree, rounds int) (*
 // fixed-rate run is over and before the search pushes it further, and its
 // stage timings over the fixed-rate run, read from its metrics before and
 // after it.
-func (s Settings) measuredRound(ctx context.Context, gwBin, fakeBin, dir string) (report.MCPRound, error) {
+func (s Settings) measuredRound(ctx context.Context, gwBin, fakeBin, dir string, env []string) (report.MCPRound, error) {
 	var rss int64
 	var before stageSnapshot
 	var stages []report.MCPStage
-	r, _, err := s.roundWith(ctx, gwBin, fakeBin, dir, func(st *stack) error {
+	r, _, err := s.roundWith(ctx, gwBin, fakeBin, dir, env, func(st *stack) error {
 		var err error
 		before, err = scrapeStages(ctx, st.adminURL)
 		return err

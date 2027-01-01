@@ -14,8 +14,6 @@ import (
 
 	"github.com/laiwf94/authz/internal/agents/httpx"
 	"github.com/laiwf94/authz/internal/agents/jsonrpc"
-	"github.com/laiwf94/authz/internal/platform/audit"
-	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/metrics"
 )
 
@@ -173,12 +171,18 @@ func (r *callRecord) encode() (json.RawMessage, error) {
 
 // auditRecord writes rec as event, with the request's ID, as audit does.
 func (g *Gateway) auditRecord(ctx context.Context, event string, rec *callRecord) error {
+	return g.auditRecordEnds(ctx, event, rec, false)
+}
+
+// auditRecordEnds is auditRecord for a record that may end a call (ends),
+// which Options.DeferResultSync leaves to the log's flusher to fsync.
+func (g *Gateway) auditRecordEnds(ctx context.Context, event string, rec *callRecord, ends bool) error {
 	if rid := httpx.RequestID(ctx); rid != "" {
 		rec.str("request_id", rid)
 	}
 	data, err := rec.encode()
 	if err == nil {
-		err = g.opt.Audit.AppendWith(event, audit.Envelope{CorrelationID: logging.CorrelationID(ctx)}, data)
+		err = g.appendAudit(ctx, event, data, ends)
 	}
 	if err != nil {
 		g.count("toolgate_audit_failures_total", "", "Audit records that could not be written.")

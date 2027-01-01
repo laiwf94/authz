@@ -25,7 +25,9 @@
 // replaces; a run manifest names it in its mcp_path member. Each step of
 // a piece of work can be measured into a file of its own with -o and
 // -title, the section's heading, against the commit before the step; a
-// run manifest lists those in its mcp_steps member. Every round also
+// run manifest lists those in its mcp_steps member. A step that measures
+// a setting passes it with -after-env NAME=VALUE (repeatable), which only
+// the after build's gateway gets. Every round also
 // reads the gateway's stage timings over the fixed-rate run from its
 // metrics, which the report breaks the added latency down by.
 //
@@ -129,6 +131,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	before := fs.String("before", "", "compare: the revision to measure the tree against")
 	target := fs.Float64("target-added-p99", 1, "compare: the roadmap's goal for the added p99, in ms (0: none)")
 	title := fs.String("title", "", "compare: the report section's heading, for a step of a piece of work (default: the replaced result's)")
+	var afterEnv envList
+	fs.Var(&afterEnv, "after-env", "compare: NAME=VALUE added to the after build's gateway environment, for a step that measures a setting (repeatable; AUTHZ_MCP_ names only)")
 	profile := fs.String("profile", "cmd/authz/default.pgo", "the profile, relative to the tree")
 	machine := fs.String("machine", "local", "the machine's name, as the report should give it")
 	rounds := fs.Int("rounds", 5, "rounds per build")
@@ -156,8 +160,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 		fmt.Fprintln(stderr, "authzpgo: unexpected arguments:", fs.Args())
 		return 2
 	}
-	if (cmd == "compare") != (*before != "") || *target < 0 || (*title != "" && cmd != "compare") {
-		fmt.Fprintln(stderr, "authzpgo: -before and -title are for compare, which needs -before; -target-added-p99 cannot be negative")
+	if (cmd == "compare") != (*before != "") || *target < 0 || ((*title != "" || len(afterEnv) > 0) && cmd != "compare") {
+		fmt.Fprintln(stderr, "authzpgo: -before, -title and -after-env are for compare, which needs -before; -target-added-p99 cannot be negative")
 		return 2
 	}
 	for _, p := range []string{*out, *profile} {
@@ -205,7 +209,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 	outPath := filepath.Join(root, *out)
 	line := strings.TrimSpace("go run ./bench/cmd/authzpgo " + cmd + " " + strings.Join(flagLine(fs), " "))
 	if cmd == "compare" {
-		return compare(ctx, d, root, commit, *before, outPath, *out, line, *title, *target, *rounds, hw, stdout, stderr)
+		return compare(ctx, d, root, commit, *before, outPath, *out, line, *title, afterEnv, *target, *rounds, hw, stdout, stderr)
 	}
 	var rec report.PGOProfile
 	var commands []string
@@ -279,7 +283,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, x publish
 // compare measures the gateway at before against the tree and writes the
 // result to outPath, keeping the notes of the result it replaces, and its
 // title unless title replaces it.
-func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath, out, line, title string, target float64,
+func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath, out, line, title string, afterEnv []string, target float64,
 	rounds int, hw report.Hardware, stdout, stderr io.Writer) int {
 	var notes []string
 	keepTitle := ""
@@ -302,7 +306,7 @@ func compare(ctx context.Context, d pgo.Settings, root, commit, before, outPath,
 	}
 	defer cleanup()
 	res, err := compareFunc(ctx, d, pgo.Tree{Name: "before", Commit: beforeCommit, Dir: dir},
-		pgo.Tree{Name: "after", Commit: commit, Dir: root}, rounds)
+		pgo.Tree{Name: "after", Commit: commit, Dir: root, Env: afterEnv}, rounds)
 	if err != nil {
 		fmt.Fprintln(stderr, "authzpgo: compare:", err)
 		return 1
@@ -349,6 +353,12 @@ func flagLine(fs *flag.FlagSet) []string {
 		if f.Name == "work" || f.Name == "tree" {
 			return
 		}
+		if l, ok := f.Value.(*envList); ok {
+			for _, kv := range *l {
+				set = append(set, "-"+f.Name+"="+kv)
+			}
+			return
+		}
 		set = append(set, "-"+f.Name+"="+f.Value.String())
 	})
 	slices.Sort(set)
@@ -360,4 +370,18 @@ func nonEmpty(s, def string) string {
 		return s
 	}
 	return def
+}
+
+// envList is a repeatable NAME=VALUE flag.
+type envList []string
+
+func (l *envList) String() string { return strings.Join(*l, " ") }
+
+func (l *envList) Set(v string) error {
+	k, _, ok := strings.Cut(v, "=")
+	if !ok || !strings.HasPrefix(k, "AUTHZ_MCP_") || len(k) == len("AUTHZ_MCP_") {
+		return fmt.Errorf("%q: want AUTHZ_MCP_NAME=VALUE", v)
+	}
+	*l = append(*l, v)
+	return nil
 }

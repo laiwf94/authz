@@ -95,6 +95,10 @@ func TestMCPPathCheck(t *testing.T) {
 		"stages unsorted": func(p *MCPPath) {
 			p.Builds[0].Rounds[0].Stages = []MCPStage{{Name: "b.b", Runs: 1, Mean: 1}, {Name: "a.b", Runs: 1, Mean: 1}}
 		},
+		"env without =": func(p *MCPPath) { p.Builds[1].Env = []string{"AUTHZ_MCP_X"} },
+		"env no name":   func(p *MCPPath) { p.Builds[1].Env = []string{"=1"} },
+		"env backquote": func(p *MCPPath) { p.Builds[1].Env = []string{"AUTHZ_MCP_X=`x`"} },
+		"env bar":       func(p *MCPPath) { p.Builds[0].Env = []string{"AUTHZ_MCP_X=a|b"} },
 		"stage twice": func(p *MCPPath) {
 			p.Builds[0].Rounds[0].Stages = []MCPStage{{Name: "a.b", Runs: 1, Mean: 1}, {Name: "a.b", Runs: 1, Mean: 1}}
 		},
@@ -166,6 +170,10 @@ func TestReportMCPPathVariants(t *testing.T) {
 		{"no target, no notes", func(p *MCPPath) { p.TargetAddedP99, p.Notes = 0, nil },
 			nil, []string{"roadmap's target", "fsync"}},
 		{"no stages", func(p *MCPPath) {}, nil, []string{"Where the added time goes"}},
+		{"no env", func(p *MCPPath) {}, []string{"in front of the same MCP fake. The gateway is pinned"}, []string{"runs with"}},
+		{"after with a setting", func(p *MCPPath) {
+			p.Builds[1].Env = []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "AUTHZ_MCP_X=1"}
+		}, []string{"in front of the same MCP fake, except that after runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer` and `AUTHZ_MCP_X=1`. The gateway is pinned"}, nil},
 		{"stages", withStages, []string{
 			"### Where the added time goes",
 			"| Stage | runs per round | before mean | before p50 | before p99 | after mean | after p50 | after p99 |",

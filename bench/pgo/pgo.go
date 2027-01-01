@@ -385,8 +385,8 @@ func (s Settings) startFake(ctx context.Context, bin string) (*proc, string, err
 // fresh state in dir; a non-empty profile has the gateway record its CPU
 // profile there. The fake comes from the build without a profile whatever
 // the gateway's build, so both builds are measured against the same
-// upstream.
-func (s Settings) startStack(ctx context.Context, gwBin, fakeBin, dir, profile string) (_ *stack, err error) {
+// upstream. extra is added to the gateway's environment last.
+func (s Settings) startStack(ctx context.Context, gwBin, fakeBin, dir, profile string, extra []string) (_ *stack, err error) {
 	if err := os.MkdirAll(filepath.Join(dir, "state"), 0o755); err != nil {
 		return nil, err
 	}
@@ -424,6 +424,7 @@ func (s Settings) startStack(ctx context.Context, gwBin, fakeBin, dir, profile s
 	if profile != "" {
 		env = append(env, "AUTHZ_CPU_PROFILE="+profile)
 	}
+	env = append(env, extra...)
 	if st.gw, err = start(pinned(s.GatewayCPUs, gwBin, "mcp"), env); err != nil {
 		return nil, err
 	}
@@ -598,14 +599,14 @@ func (s Settings) ceiling(ctx context.Context, fakeBin, dir string) (int, error)
 // round measures one build once: a fixed-rate run for latency and CPU
 // per call, then the throughput search, on a fresh stack.
 func (s Settings) round(ctx context.Context, gwBin, fakeBin, dir string) (report.PGORound, []string, error) {
-	return s.roundWith(ctx, gwBin, fakeBin, dir, nil, nil)
+	return s.roundWith(ctx, gwBin, fakeBin, dir, nil, nil, nil)
 }
 
-// roundWith is round, calling beforeFixed (when not nil) with the stack
+// roundWith is round with env added to the gateway's environment, calling beforeFixed (when not nil) with the stack
 // after the warmup and before the fixed-rate run, and afterFixed (when not
 // nil) once the fixed-rate run is over and before the search.
-func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, beforeFixed, afterFixed func(*stack) error) (report.PGORound, []string, error) {
-	st, err := s.startStack(ctx, gwBin, fakeBin, dir, "")
+func (s Settings) roundWith(ctx context.Context, gwBin, fakeBin, dir string, env []string, beforeFixed, afterFixed func(*stack) error) (report.PGORound, []string, error) {
+	st, err := s.startStack(ctx, gwBin, fakeBin, dir, "", env)
 	if err != nil {
 		return report.PGORound{}, nil, err
 	}
@@ -687,7 +688,7 @@ func Record(ctx context.Context, s Settings, out, commit string, rate int, durat
 		return nil, err
 	}
 	prof := filepath.Join(dir, "cpu.pprof")
-	st, err := s.startStack(ctx, bin, bin, filepath.Join(dir, "run"), prof)
+	st, err := s.startStack(ctx, bin, bin, filepath.Join(dir, "run"), prof, nil)
 	if err != nil {
 		return nil, err
 	}

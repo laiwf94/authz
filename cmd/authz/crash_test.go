@@ -40,7 +40,20 @@ import (
 //     stops the gateway from starting.
 //
 // The upstream runs in the test process, so what it saw outlives the kill.
+//
+// It runs once with each audit_result_sync: with after_answer the record
+// that ends a call is fsynced after the answer, but it is written first,
+// and a killed process leaves what it wrote to the kernel, so every promise
+// above holds for it too. (What after_answer gives up is only a power loss
+// or kernel crash's worth of result records, which a process kill cannot
+// show.)
 func TestMCPSurvivesSIGKILL(t *testing.T) {
+	for _, mode := range []string{"before_answer", "after_answer"} {
+		t.Run(mode, func(t *testing.T) { survivesSIGKILL(t, mode) })
+	}
+}
+
+func survivesSIGKILL(t *testing.T, resultSync string) {
 	const (
 		rounds   = 8
 		tornAt   = 4 // after this round's kill, a torn write is left behind
@@ -104,6 +117,7 @@ func TestMCPSurvivesSIGKILL(t *testing.T) {
 		"AUTHZ_MCP_CONFIG=" + filepath.Join(dir, "config.json"), "AUTHZ_MCP_POLICY=" + filepath.Join(dir, "policy.json"),
 		"AUTHZ_MCP_AUDIT_LOG=" + logPath, "AUTHZ_MCP_AUDIT_KEY=" + strings.Repeat("cd", 32),
 		"AUTHZ_MCP_STATE_DIR=" + state, "AUTHZ_MCP_POLICY_POLL=0",
+		"AUTHZ_MCP_AUDIT_RESULT_SYNC=" + resultSync,
 		"UP_TOKEN=" + upToken,
 	}
 	for _, k := range []string{"ADDR", "ADMIN_ADDR", "ADMIN_TOKEN", "CONFIG", "POLICY", "AUDIT_LOG", "AUDIT_KEY", "STATE_DIR", "POLICY_POLL", "LOG_LEVEL"} {

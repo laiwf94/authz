@@ -387,6 +387,7 @@ type config struct {
 	auditPath       string
 	auditRot        audit.Rotation // AUTHZ_MCP_AUDIT_ROTATE_BYTES and _AGE
 	auditShip       part.AuditShip // AUTHZ_MCP_AUDIT_SHIP_*
+	deferResult     bool           // AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer
 	auditKey        []byte
 	auditKeyID      string       // TOOLGATE_AUDIT_KEY_ID
 	auditPrevious   []argmac.Key // TOOLGATE_AUDIT_PREVIOUS_KEYS
@@ -545,6 +546,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.auditShip, err = part.ShipFromEnv(getenv, newPrefix, c.auditPath); err != nil {
 		return c, err
+	}
+	if c.deferResult, err = parseResultSync(getenv(newPrefix + "AUDIT_RESULT_SYNC")); err != nil {
+		return c, fmt.Errorf("%sAUDIT_RESULT_SYNC %v", newPrefix, err)
 	}
 	ak, err := required(getenv, "TOOLGATE_AUDIT_KEY")
 	if err != nil {
@@ -746,8 +750,13 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	if err != nil {
 		return err
 	}
+	// A failed fsync of a deferred result record (audit_result_sync
+	// after_answer) breaks the log like any failed fsync; later calls are
+	// refused with 503, and this says why.
 	auditLog, err := audit.OpenWith(cfg.auditPath, signing.Options(audit.Options{Schemas: audit.Default(),
-		Rotation: cfg.auditRot, SameRotation: true}, log))
+		Rotation: cfg.auditRot, SameRotation: true, OnSyncError: func(err error) {
+			log.Error("audit log fsync failed after calls were answered; calls are refused until a restart", "error", err.Error())
+		}}, log))
 	if err != nil {
 		return err
 	}
@@ -836,7 +845,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	}
 	gw, err := gateway.New(gateway.Options{Config: gc, Auth: auth, Policy: pol, Audit: auditLog, Pins: pinStore,
 		ApprovalLog: approvalPath, Approvals: approvals, StaticKeys: staticKeys, AuditKey: cfg.auditKey, AuditKeyID: cfg.auditKeyID, AllowedOrigins: cfg.origins, Log: log, Metrics: reg,
-		Engine: h.Engine, Counters: counters})
+		Engine: h.Engine, Counters: counters, DeferResultSync: cfg.deferResult})
 	if err != nil {
 		return err
 	}
@@ -1183,4 +1192,25 @@ func mintRing(getenv func(string) string) (*keys.Ring, error) {
 		return nil, errors.New("TOOLGATE_SIGNING_KEYS or TOOLGATE_KEYS_FILE is required to mint tokens")
 	}
 	return configuredRing(config{keys: ks, activeKey: active}, time.Now())
+}
+
+// Values of AUTHZ_MCP_AUDIT_RESULT_SYNC ($.mcp.audit_result_sync): when
+// the record that ends a tool call is fsynced, relative to the answer.
+const (
+	ResultSyncBeforeAnswer = "before_answer" // the default
+	ResultSyncAfterAnswer  = "after_answer"
+)
+
+// parseResultSync reads audit_result_sync: empty or before_answer keeps
+// every record durable before the agent is answered; after_answer leaves
+// the result record's fsync to the audit log's flusher
+// (gateway.Options.DeferResultSync).
+func parseResultSync(v string) (deferred bool, err error) {
+	switch strings.TrimSpace(v) {
+	case "", ResultSyncBeforeAnswer:
+		return false, nil
+	case ResultSyncAfterAnswer:
+		return true, nil
+	}
+	return false, fmt.Errorf("must be %s or %s, not %q", ResultSyncBeforeAnswer, ResultSyncAfterAnswer, v)
 }

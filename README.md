@@ -796,6 +796,16 @@ the retention limits are platform-wide variables, read by all three
 subcommands; `authz check` reports a malformed or missing one before
 anything starts.
 
+Every record is fsynced before the request it describes is answered. A
+tool call has two, so `authz mcp` can be told to answer before the second
+one's fsync: with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer` (or
+`audit_result_sync` in the mcp section; the default is `before_answer`),
+the record that ends a call is written before the answer and fsynced just
+after it. The `started` record is still on disk before the tool's server
+is contacted, and a crash of the process loses nothing; a power loss can
+lose the result records of the last moment's calls. docs/DESIGN.md ("When
+the result record is fsynced") has the full table.
+
 ### Checking it
 
 `authz audit verify` checks every segment as one chain and every record

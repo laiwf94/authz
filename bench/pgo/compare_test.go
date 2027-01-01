@@ -41,7 +41,9 @@ func TestCompareSameTree(t *testing.T) {
 	var log strings.Builder
 	s.Log = &log
 	before := Tree{Name: "before", Commit: "aaa", Dir: s.Tree}
-	after := Tree{Name: "after", Commit: "bbb", Dir: s.Tree}
+	// The after build runs with a setting, which its gateway must accept
+	// (a value it refused would stop it from starting).
+	after := Tree{Name: "after", Commit: "bbb", Dir: s.Tree, Env: []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer"}}
 	res, err := Compare(context.Background(), s, before, after, 2)
 	if err != nil {
 		t.Fatalf("compare: %v\n%s", err, log.String())
@@ -52,7 +54,7 @@ func TestCompareSameTree(t *testing.T) {
 		t.Fatalf("%v: %+v", err, res)
 	}
 	if res.LoadCeiling < 40 || len(res.Upstream) != 2 || res.Builds[0].Commit != "aaa" || res.Builds[1].Name != "after" ||
-		res.Builds[0].BinaryBytes != res.Builds[1].BinaryBytes {
+		res.Builds[0].BinaryBytes != res.Builds[1].BinaryBytes || res.Builds[0].Env != nil || len(res.Builds[1].Env) != 1 {
 		t.Fatalf("result %+v", res)
 	}
 	for _, bd := range res.Builds {
@@ -104,6 +106,13 @@ func TestCompareRefuses(t *testing.T) {
 	for _, bad := range []Tree{{Commit: "a", Dir: s.Tree}, {Name: "before", Dir: s.Tree}, {Name: "before", Commit: "a"}} {
 		if _, err := Compare(ctx, s, bad, ok, 1); err == nil || !strings.Contains(err.Error(), "each tree needs") {
 			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+	for _, env := range [][]string{{"PATH=/tmp"}, {"AUTHZ_MCP_X"}} {
+		bad := ok
+		bad.Env = env
+		if _, err := Compare(ctx, s, Tree{Name: "before", Commit: "a", Dir: s.Tree}, bad, 1); err == nil || !strings.Contains(err.Error(), "want AUTHZ_MCP_NAME=VALUE") {
+			t.Fatalf("env %q: %v", env, err)
 		}
 	}
 	noTree := s

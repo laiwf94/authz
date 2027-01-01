@@ -8,9 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/laiwf94/authz/internal/platform/audit"
 
 	"github.com/laiwf94/authz/internal/agents/mcp"
 	"github.com/laiwf94/authz/internal/authz/engine"
@@ -154,5 +157,56 @@ func TestToolCallStagesAuditFailure(t *testing.T) {
 	want = "list_tools 0/0 call_tool 1/0 policy 0/0 approval 0/0 upstream 0/0 authenticate 1/0 audit_started 0/0 audit_result 0/1"
 	if got := stageDiff(stageCounts(e.gw), before); got != want {
 		t.Fatalf("unknown tool: stages %s, want %s", got, want)
+	}
+}
+
+// With DeferResultSync the record that ends a call is written, not yet
+// fsynced, when the agent is answered: a completed call's two records and a
+// refusal's one are in the file by then, the stages are timed as before,
+// and closing the log leaves them all durable and verified.
+func TestDeferResultSync(t *testing.T) {
+	e := newEnv(t)
+	e.gw.opt.DeferResultSync = true
+	e.rpc(aliceKey, "tools/list", nil, nil)
+	stagesIn := func() map[string]int {
+		t.Helper()
+		n := map[string]int{}
+		for _, r := range e.auditRecords() {
+			var d struct{ Stage string }
+			if json.Unmarshal(r.Data, &d) == nil && d.Stage != "" {
+				n[d.Stage]++
+			}
+		}
+		return n
+	}
+	before := stageCounts(e.gw)
+	if r := e.call(aliceKey, "fake.echo", map[string]any{"text": "deferred"}); r.text() != "deferred" {
+		t.Fatalf("call: %s", r.raw)
+	}
+	want := "list_tools 0/0 call_tool 1/0 policy 1/0 approval 0/0 upstream 1/0 authenticate 1/0 audit_started 1/0 audit_result 1/0"
+	if got := stageDiff(stageCounts(e.gw), before); got != want {
+		t.Errorf("stages %s, want %s", got, want)
+	}
+	if n := stagesIn(); n["started"] != 1 || n["completed"] != 1 {
+		t.Fatalf("records when the answer arrived: %v", n)
+	}
+	e.call(aliceKey, "nope.tool", map[string]any{})
+	e.call(aliceKey, "fake.read_file", map[string]any{"path": "../secret.txt"})
+	if n := stagesIn(); n["refused"] != 2 {
+		t.Fatalf("refusals' records when the answers arrived: %v", n)
+	}
+	if err := e.auditLog.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.auditLog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(e.auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if res, err := audit.Verify(f); err != nil || res.TornBytes != 0 {
+		t.Fatalf("verify: %+v %v", res, err)
 	}
 }
