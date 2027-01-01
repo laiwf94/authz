@@ -468,3 +468,49 @@ func TestChangeErrors(t *testing.T) {
 		t.Errorf("cancelled while hashing: %v", err)
 	}
 }
+
+// ChangeWith runs its function in the commit that stores the password:
+// an error from it stores nothing, and a refused password never calls it.
+func TestChangeWith(t *testing.T) {
+	e := newEnv(t, nil, password.Options{Policy: password.Policy{History: 2}})
+	e.set(t, "acme", "alice", "first passphrase")
+	calls := 0
+	marker := func(tx *tenant.Tx) error {
+		calls++
+		return tx.Put(storage.SpaceDirectory, []byte("done"), "test-marker", "alice")
+	}
+	if _, err := e.s.ChangeWith(ctx, "acme", "alice", "short", marker); reason(err) != password.ReasonTooShort || calls != 0 {
+		t.Fatalf("refused password: %v, %d calls", err, calls)
+	}
+	if _, err := e.s.ChangeWith(ctx, "acme", "alice", "first passphrase", marker); reason(err) != password.ReasonReused || calls != 0 {
+		t.Fatalf("reused password: %v, %d calls", err, calls)
+	}
+	boom := errors.New("link used up elsewhere")
+	if _, err := e.s.ChangeWith(ctx, "acme", "alice", "second passphrase", func(*tenant.Tx) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("failing function: %v", err)
+	}
+	if _, err := e.s.Verify(ctx, "acme", "alice", "first passphrase"); err != nil {
+		t.Fatalf("the old password after a failed commit: %v", err)
+	}
+	if _, err := e.s.ChangeWith(ctx, "acme", "alice", "second passphrase", marker); err != nil || calls == 0 {
+		t.Fatalf("change: %v, %d calls", err, calls)
+	}
+	if _, err := e.s.Verify(ctx, "acme", "alice", "second passphrase"); err != nil {
+		t.Fatalf("the new password: %v", err)
+	}
+	var v []byte
+	if err := e.ts.View(tenant.In("acme"), func(tx *tenant.Tx) error {
+		var err error
+		v, _, err = tx.Get(storage.SpaceDirectory, "test-marker", "alice")
+		return err
+	}); err != nil || string(v) != "done" {
+		t.Fatalf("marker %q %v", v, err)
+	}
+	// The old password went to the history with it.
+	if _, err := e.s.Change(ctx, "acme", "alice", "first passphrase"); reason(err) != password.ReasonReused {
+		t.Fatalf("history: %v", err)
+	}
+	if _, err := e.s.ChangeWith(ctx, "acme", "nobody", "third passphrase", marker); !errors.Is(err, password.ErrNotFound) {
+		t.Fatalf("no user: %v", err)
+	}
+}

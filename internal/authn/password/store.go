@@ -241,7 +241,7 @@ func (s *Store) Set(ctx context.Context, tenantID, id, password string) error {
 	if err != nil {
 		return err
 	}
-	return s.put(sc, id, Credential{Hash: encoded})
+	return s.put(sc, id, Credential{Hash: encoded}, nil)
 }
 
 // Import stores encoded, a hash from another system in one of the
@@ -259,10 +259,12 @@ func (s *Store) Import(tenantID, id, encoded string) error {
 	if _, err := Parse(encoded, s.limits); err != nil {
 		return err
 	}
-	return s.put(sc, id, Credential{Hash: encoded, Imported: true})
+	return s.put(sc, id, Credential{Hash: encoded, Imported: true}, nil)
 }
 
-func (s *Store) put(sc tenant.Scope, id string, c Credential) error {
+// put stores c as user id's credential, retiring the last into the
+// history; also, when set, runs in the same commit and fails it.
+func (s *Store) put(sc tenant.Scope, id string, c Credential, also func(*tenant.Tx) error) error {
 	c.Updated = s.clk.Now().UTC()
 	b, err := json.Marshal(c)
 	if err != nil {
@@ -282,6 +284,11 @@ func (s *Store) put(sc tenant.Scope, id string, c Credential) error {
 		}
 		if had {
 			if err := s.retire(tx, id, old.Hash); err != nil {
+				return err
+			}
+		}
+		if also != nil {
+			if err := also(tx); err != nil {
 				return err
 			}
 		}

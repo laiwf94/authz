@@ -83,6 +83,8 @@ func mixedEvents() []struct {
 			EmailConfirmed{Purpose: "change", Email: "new@example.com", Previous: "old@example.com", ClientIP: "203.0.113.7"}},
 		{Envelope{Tenant: "acme", Action: "email.verify", Decision: Deny},
 			EmailRequestRejected{Kind: "verify", Reason: "invalid_link", ClientIP: "203.0.113.7"}},
+		{Envelope{Tenant: "acme", Actor: "u2", Subject: "user:u2", Action: "password.reset", Decision: Allow},
+			PasswordReset{Provider: "local", Sessions: 2, ClientIP: "203.0.113.7"}},
 		{Envelope{}, PolicyApplied{Previous: "a", Current: "b"}},
 	}
 }

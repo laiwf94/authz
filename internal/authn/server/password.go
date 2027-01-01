@@ -89,6 +89,7 @@ func (s *Server) passwordForm(w http.ResponseWriter, r *http.Request, here *site
 	if p.reg != nil {
 		data["Register"] = registerURL(here.public, p.id, st.App, st.Return)
 	}
+	s.recoveryLinks(data, here, p, st)
 	renderPage(w, status, "password", data)
 }
 

@@ -161,6 +161,9 @@ type Provider struct {
 	// Registration, on a password provider, lets people make their own
 	// account from its sign-in form.
 	Registration *Registration `json:"registration"`
+	// Recovery, on a password provider, offers password reset and, if
+	// asked, magic-link sign-in by email from its sign-in form.
+	Recovery *Recovery `json:"recovery"`
 
 	// Filled in by Load.
 	ClientSecret string `json:"-"`
@@ -660,6 +663,9 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 		if p.Registration != nil && p.Type != ProviderPassword {
 			pc.Errorf(path+".registration", "only a password provider registers users")
 		}
+		if p.Recovery != nil && p.Type != ProviderPassword {
+			pc.Errorf(path+".recovery", "only a password provider recovers accounts")
+		}
 		switch p.Type {
 		case ProviderOIDC:
 			p.validateOIDC(path, getenv, pc)
@@ -671,6 +677,9 @@ func (c *Config) validateProviders(getenv func(string) string, pc *Result) map[s
 			p.validatePassword(path, pc)
 			if p.Registration != nil {
 				p.Registration.validate(path+".registration", getenv, pc)
+			}
+			if p.Recovery != nil {
+				p.Recovery.validate(path+".recovery", pc)
 			}
 		default:
 			pc.Errorf(path+".type", "must be %q or %q, or %q for the directory's users", ProviderOIDC, ProviderSAML, ProviderPassword)

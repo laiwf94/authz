@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/authz/internal/authn/config"
+	"github.com/laiwf94/authz/internal/authn/emailtoken"
 	"github.com/laiwf94/authz/internal/authn/oidc"
 	"github.com/laiwf94/authz/internal/authn/saml"
 	"github.com/laiwf94/authz/internal/authn/session"
@@ -33,6 +34,7 @@ import (
 	"github.com/laiwf94/authz/internal/platform/keys"
 	"github.com/laiwf94/authz/internal/platform/logging"
 	"github.com/laiwf94/authz/internal/platform/metrics"
+	"github.com/laiwf94/authz/internal/platform/ratelimit"
 	"github.com/laiwf94/authz/internal/platform/seal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -125,6 +127,11 @@ type Server struct {
 	jtis     *saml.ReplayCache // back-channel logout token IDs, per provider
 	dpopSeen *dpopReplay       // DPoP proofs accepted, across apps and reloads
 	limiter  *rateLimiter
+	// recovery limits account recovery requests per site, provider and
+	// client address (recovery.go); mailWG counts the requests still
+	// making and mailing their link, which Close waits for.
+	recovery *ratelimit.Limiter
+	mailWG   sync.WaitGroup
 	admin    [sha256.Size]byte
 	reloadMu sync.Mutex
 	revalMu  sync.Mutex // one revalidation pass at a time
@@ -182,7 +189,8 @@ func New(opts Options) (*Server, error) {
 	s := &Server{opts: opts, sessions: opts.Sessions, keys: opts.Keys, log: opts.Logger,
 		m: opts.Metrics, now: opts.Now, replay: saml.NewReplayCache(0, opts.Now), used: saml.NewReplayCache(0, opts.Now),
 		jtis: saml.NewReplayCache(0, opts.Now), dpopSeen: newDPoPReplay(DefaultDPoPReplayEntries),
-		limiter: newRateLimiter(opts.LoginRate, opts.Now), tokens: map[string]cachedToken{}}
+		limiter: newRateLimiter(opts.LoginRate, opts.Now), tokens: map[string]cachedToken{},
+		recovery: ratelimit.New(ratelimit.Options{Now: opts.Now, MaxKeys: maxBuckets})}
 	s.stages = authnStages{forwardAuth: s.m.Stage("authn.forward_auth"), session: s.m.Stage("authn.session"),
 		decide: s.m.Stage("authn.decide")}
 	s.auditLog.Store(opts.Audit)
@@ -260,6 +268,14 @@ func (s *Server) routes() {
 	s.route(s.public, "POST /register/{provider}", s.limited(s.handleRegister))
 	s.route(s.public, "GET /verify-email", s.limited(s.handleVerifyEmailPage))
 	s.route(s.public, "POST /verify-email", s.limited(s.handleVerifyEmail))
+	s.route(s.public, "GET /reset/{provider}", s.limited(s.handleRecoverPage(emailtoken.Reset)))
+	s.route(s.public, "POST /reset/{provider}", s.limited(s.handleRecover(emailtoken.Reset)))
+	s.route(s.public, "GET /magic/{provider}", s.limited(s.handleRecoverPage(emailtoken.Magic)))
+	s.route(s.public, "POST /magic/{provider}", s.limited(s.handleRecover(emailtoken.Magic)))
+	s.route(s.public, "GET /reset-password", s.limited(s.handleResetPage))
+	s.route(s.public, "POST /reset-password", s.limited(s.handleReset))
+	s.route(s.public, "GET /magic-link", s.limited(s.handleMagicPage))
+	s.route(s.public, "POST /magic-link", s.limited(s.handleMagic))
 	s.route(s.public, "GET /account/email", s.handleAccountEmailPage)
 	s.route(s.public, "POST /account/email", s.limited(s.handleAccountEmail))
 	s.route(s.public, "GET /callback/{provider}", s.limited(s.handleCallback))
@@ -351,6 +367,7 @@ func (s *Server) Sweep() {
 	}
 	s.tokenMu.Unlock()
 	s.limiter.sweep()
+	s.recovery.Sweep()
 }
 
 type ctxKey int

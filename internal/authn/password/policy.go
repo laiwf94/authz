@@ -183,15 +183,23 @@ type Changed struct {
 
 // Change holds password to tenantID's password policy and, when it
 // passes, stores it as user id's password as Set does. It is what every
-// flow that changes a user's password calls: the admin API now, reset
-// later (registration, whose user does not exist yet, calls CheckNew). A
-// refusal is a *PolicyError (ErrPolicy)
-// saying why, checked in order of cost: length, the user's username and
-// email address, the breached-password check, then the user's last
-// History passwords, each a hash. A breached-password source that cannot
+// flow that changes a user's password calls: the admin API, and a reset
+// through ChangeWith (registration, whose user does not exist yet, calls
+// CheckNew). A refusal is a *PolicyError (ErrPolicy) saying why,
+// checked in order of cost: length, the user's username and email
+// address, the breached-password check, then the user's last History
+// passwords, each a hash. A breached-password source that cannot
 // be read refuses with breach.ErrUnavailable when the check fails closed.
 // A user that does not exist is ErrNotFound.
 func (s *Store) Change(ctx context.Context, tenantID, id, password string) (Changed, error) {
+	return s.ChangeWith(ctx, tenantID, id, password, nil)
+}
+
+// ChangeWith is Change that also runs also, when set, in the commit that
+// stores the password: an error from it stores nothing and is returned.
+// A password reset uses up its link there, so a link works once and a
+// password refused by the policy leaves the link working.
+func (s *Store) ChangeWith(ctx context.Context, tenantID, id, password string, also func(*tenant.Tx) error) (Changed, error) {
 	sc, err := scopeOf(tenantID)
 	if err != nil {
 		return Changed{}, err
@@ -244,7 +252,7 @@ func (s *Store) Change(ctx context.Context, tenantID, id, password string) (Chan
 	if err != nil {
 		return out, err
 	}
-	return out, s.put(sc, id, Credential{Hash: encoded})
+	return out, s.put(sc, id, Credential{Hash: encoded}, also)
 }
 
 // CheckNew holds password to tenantID's policy for u, a user about to be

@@ -230,15 +230,27 @@ type EmailConfirmed struct {
 }
 
 // EmailRequestRejected is an email link refused when followed, or a
-// request for one refused: a verification link resent too soon, or a
-// change of address asked with a wrong password. Envelope: tenant, actor
-// the user's ID when known, subject "user:<id>" when known, action
-// "email.verify", "email.change" or "email.resend", decision deny.
+// request for one refused: a verification link resent too soon, a
+// change of address asked with a wrong password, or a reset or magic
+// link asked too often from one address. Envelope: tenant, actor the
+// user's ID when known, subject "user:<id>" when known, action
+// "email.verify", "email.change", "email.resend", "email.reset" or
+// "email.magic", decision deny.
 type EmailRequestRejected struct {
-	Kind     string `json:"kind"`   // verify, change, resend
+	Kind     string `json:"kind"`   // verify, change, resend, reset, magic
 	Reason   string `json:"reason"` // invalid_link, link_expired, email_stale, email_taken, too_soon, bad_credentials, ...
 	ClientIP string `json:"client_ip,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// PasswordReset is a password a directory user chose with a reset link
+// mailed to its address. Envelope: tenant, actor the user's ID, subject
+// "user:<id>", action "password.reset", decision allow.
+type PasswordReset struct {
+	Provider string `json:"provider"`
+	// Sessions is how many of the user's sessions the reset ended.
+	Sessions int    `json:"sessions"`
+	ClientIP string `json:"client_ip,omitempty"`
 }
 
 // OrgMemberWritten is a change to an organization's members through the
@@ -529,6 +541,7 @@ const (
 	EventRegistrationRejected  = "authn.registration_rejected"
 	EventEmailConfirmed        = "authn.email_confirmed"
 	EventEmailRejected         = "authn.email_request_rejected"
+	EventPasswordReset         = "authn.password_reset"
 
 	EventToolCall          = "tool_call"
 	EventResourceRead      = "resource_read"
@@ -571,6 +584,7 @@ func (UserRegistered) AuditEvent() string           { return EventUserRegistered
 func (RegistrationRejected) AuditEvent() string     { return EventRegistrationRejected }
 func (EmailConfirmed) AuditEvent() string           { return EventEmailConfirmed }
 func (EmailRequestRejected) AuditEvent() string     { return EventEmailRejected }
+func (PasswordReset) AuditEvent() string            { return EventPasswordReset }
 func (ToolCall) AuditEvent() string                 { return EventToolCall }
 func (ResourceRead) AuditEvent() string             { return EventResourceRead }
 func (ApprovalRequested) AuditEvent() string        { return EventApprovalRequested }
@@ -615,6 +629,7 @@ func Defs() []Def {
 		{TrackAuthn, RegistrationRejected{}, NeedAction | NeedDecision},
 		{TrackAuthn, EmailConfirmed{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
 		{TrackAuthn, EmailRequestRejected{}, NeedAction | NeedDecision},
+		{TrackAuthn, PasswordReset{}, NeedActor | NeedSubject | NeedAction | NeedDecision},
 
 		// toolgate's records carry no envelope.
 		{TrackAgents, ToolCall{}, 0},

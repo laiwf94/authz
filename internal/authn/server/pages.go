@@ -101,7 +101,42 @@ var pages = template.Must(template.New("layout").Parse(`{{define "top"}}<!doctyp
 <label>Username or email<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="320" required{{if not .Username}} autofocus{{end}}></label>
 <label>Password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required{{if .Username}} autofocus{{end}}></label>
 <button class="primary" type="submit">Sign in</button></form>
-{{if .Register}}<p class="alt">New here? <a href="{{.Register}}">Create an account</a></p>{{end}}
+{{if .Register}}<p class="alt">New here? <a href="{{.Register}}">Create an account</a></p>{{end}}{{if .Forgot}}<p class="alt"><a href="{{.Forgot}}">Forgot your password?</a>{{if .Magic}} · <a href="{{.Magic}}">Email me a sign-in link</a>{{end}}</p>{{end}}
+{{template "bottom" .}}{{end}}
+
+{{define "recover"}}{{template "topform" .}}
+<h1>{{.Heading}}</h1><p>{{.Text}}</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form class="login" method="post" action="{{.Action}}"><input type="hidden" name="state" value="{{.State}}">
+<label>Username or email<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="320" required autofocus></label>
+<button class="primary" type="submit">{{.Button}}</button></form>
+<p class="alt"><a href="{{.SignIn}}">Back to sign in</a></p>
+{{template "bottom" .}}{{end}}
+
+{{define "recoversent"}}{{template "top" .}}
+<h1>Check your email</h1><p role="status">{{.Message}}</p>
+<div class="list"><a class="btn" href="{{.SignIn}}">Back to sign in</a></div>
+{{template "bottom" .}}{{end}}
+
+{{define "resetpassword"}}{{template "topform" .}}
+<h1>Choose a new password</h1><p>For the account of <span class="who">{{.Email}}</span>. Choosing it signs the account out everywhere.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form class="login" method="post" action="{{.Action}}"><input type="hidden" name="token" value="{{.Token}}">
+<label>New password<input type="password" name="password" autocomplete="new-password" maxlength="1024" required autofocus></label>
+<label>New password again<input type="password" name="confirm" autocomplete="new-password" maxlength="1024" required></label>
+<button class="primary" type="submit">Change password</button></form>
+<p class="code">The link works until {{.Expires}}</p>
+{{template "bottom" .}}{{end}}
+
+{{define "passwordreset"}}{{template "top" .}}
+<h1>Your password is changed</h1><p>{{if .Ended}}Every session of your account was signed out. {{end}}Sign in with your new password.</p>
+{{if .SignIn}}<div class="list"><a class="btn" href="{{.SignIn}}">Sign in</a></div>{{end}}
+{{template "bottom" .}}{{end}}
+
+{{define "confirmmagic"}}{{template "top" .}}
+<h1>Sign in</h1><p>Sign in to the account of <span class="who">{{.Email}}</span>.</p>
+<form method="post" action="{{.Action}}"><input type="hidden" name="token" value="{{.Token}}"><button class="primary" type="submit">Sign in</button></form>
+<p class="code">The link works until {{.Expires}}</p>
 {{template "bottom" .}}{{end}}
 
 {{define "register"}}<!doctype html>

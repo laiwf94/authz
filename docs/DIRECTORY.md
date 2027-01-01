@@ -385,6 +385,85 @@ requests refused. A registration whose verification link cannot be sent
 still stands; the failure is logged and counted, and the user can ask for
 another link.
 
+## Password reset and magic links
+
+A password provider with a `recovery` member lets its users get back into
+their account by email: a **reset link** to choose a new password and,
+with `magic_link`, a **magic link** that signs them in without one.
+
+```json
+{"id": "local", "type": "password", "display_name": "Example",
+ "recovery": {"magic_link": true, "requests_per_hour": 10}}
+```
+
+The links need the mail settings of the section above; without them the
+sign-in form offers neither and the pages answer 404. The sign-in form
+then links to "Forgot your password?" (`GET /reset/{provider}`) and, with
+`magic_link`, "Email me a sign-in link" (`GET /magic/{provider}`), each
+carrying the app and return address of the sign-in. Both ask for a
+username or an email address, on a form bound to the browser by a
+sealed, single-use cookie like the sign-in form's.
+
+**Asking for a link tells nobody which accounts exist.** Once the form is
+checked and the client address is within its limit, the answer is "If an
+account matches ..., we sent a link to its email address" whatever the
+name, and it is given before the user is even looked up: the link is made
+and mailed after the answer, so how long the answer takes says nothing
+either. A name that is no one's, a disabled user, a user without an
+address and a second request within a minute all get that page and no
+mail, and each is audited (`no_account`, `user_disabled`, `no_email`,
+`too_soon`). Requests are limited per client address and provider to
+`requests_per_hour` (10 by default, at most 1,000), in a burst or spread
+over the hour; beyond it the form says so (429 `rate_limited`, with
+Retry-After). One user gets at most one link of each kind a minute
+whatever the address, so the form cannot flood a mailbox.
+
+| | Reset link | Magic link |
+| --- | --- | --- |
+| Works for | 30 minutes | 15 minutes |
+| Opens | `GET /reset-password?token=`, a form for the new password | `GET /magic-link?token=`, a button to sign in |
+| Used by | `POST /reset-password` with `token`, `password` and `confirm` | `POST /magic-link` with `token` |
+| Then | the password is changed, every session of the user ends, its sign-in lockout is cleared and its address is told | the user is signed in with a new session and sent where the sign-in was going |
+
+Both are built like the email links above: sealed for their purpose with
+the cookie key ring (a reset link is never taken for a magic link or an
+email link, nor the other way round), carrying a 32-byte secret of which
+only the SHA-256 is stored, one row per user and purpose, at the tenant's
+configured public URL whatever Host the request named, and used only by
+the POST of the page the link opens, since mail scanners fetch links.
+Opening a link uses nothing up, so it can be opened on any device.
+Either link is refused once it is used, replaced by a newer one, past its
+time, when the user has been disabled since (`user_disabled`), or when the
+user's address changed since it was sent (`email_stale`), and a magic
+link also when the provider or the app no longer offers it. Using either
+verifies the address it was mailed to, since only its mailbox could
+follow it.
+
+A reset holds the new password to the tenant's password policy (length,
+names, breached passwords and history) and stores it **in the commit that
+uses the link up**: of two uses of one link exactly one succeeds, and a
+password the policy refuses, or two passwords that differ, leave the link
+working for another try. The reset also ends the user's magic link, then
+ends every session of the user made through a password provider, at the
+tenant's address and at each of its organizations' addresses open in this
+process, clears the lockout counter of its username so the new password
+works at once, and mails the address that the password was changed. It is
+audited as `authn.password_reset` with the number of sessions it ended.
+
+A magic link signs in the user it was mailed to, with a new session whose
+authentication time is the moment of use, through the same path as a
+password sign-in, so the app's access rules apply and the sign-in is
+audited as `authn.login_succeeded`. It is not bound to the browser that
+asked for it: it works from the phone that opened the mail.
+
+Refused links and requests are audited as `authn.email_request_rejected`
+with kind `reset`, `magic` (requests), `reset_link` or `magic_link`
+(links). `wicket_emails_total` counts the `password_reset`,
+`magic_link` and `password_changed` messages,
+`wicket_email_links_total{reason="reset"|"magic"}` the links used and
+`wicket_email_requests_total{kind="reset"|"magic"}` the requests that
+sent nothing.
+
 ## Cost of a sign-in
 
 New passwords are hashed with argon2id. A tenant that has not chosen its

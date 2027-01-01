@@ -228,11 +228,17 @@ func (s *Server) formPost(w http.ResponseWriter, r *http.Request, here *site) bo
 	return true
 }
 
-// emailRejected audits and counts a refused link or request of kind.
+// emailRejected audits and counts a refused link or request of kind:
+// "link" is an email verification or change link, "reset_link" and
+// "magic_link" recovery links, and any other kind a request for a link.
 func (s *Server) emailRejected(ctx context.Context, tn, user, kind, reason, ip string, err error) {
 	env := audit.Envelope{Tenant: tn, Actor: user, Action: "email." + kind, Decision: audit.Deny}
-	if kind == "link" {
+	link := kind == "link" || strings.HasSuffix(kind, "_link")
+	switch {
+	case kind == "link":
 		env.Action = "email.verify"
+	case link:
+		env.Action = "email." + strings.TrimSuffix(kind, "_link")
 	}
 	if user != "" {
 		env.Subject = "user:" + user
@@ -247,7 +253,7 @@ func (s *Server) emailRejected(ctx context.Context, tn, user, kind, reason, ip s
 		attrs = append(attrs, slog.String("error", err.Error()))
 	}
 	s.audit(ctx, env, rec, attrs...)
-	if kind == "link" {
+	if link {
 		s.m.Counter("wicket_email_links_total", `result="failure",reason="`+reason+`"`, "Email links followed, by result.").Inc()
 		return
 	}

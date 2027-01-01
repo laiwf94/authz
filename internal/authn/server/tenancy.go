@@ -484,9 +484,11 @@ func (ts *tenantStores) close() error {
 	return errors.Join(errs...)
 }
 
-// Close closes the session stores Tenancy.Sessions opened. It does not
-// close Options.Sessions.
+// Close waits for the recovery links still being mailed, then closes the
+// session stores Tenancy.Sessions opened. It does not close
+// Options.Sessions.
 func (s *Server) Close() error {
+	s.mailWG.Wait()
 	if s.tenants == nil {
 		return nil
 	}

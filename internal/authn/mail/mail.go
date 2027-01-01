@@ -44,6 +44,9 @@ const (
 	KindVerify        = "verify_email"
 	KindChange        = "change_email"
 	KindChangedNotice = "email_changed"
+	KindReset         = "password_reset"
+	KindMagic         = "magic_link"
+	KindResetNotice   = "password_changed"
 )
 
 // ErrInvalid is a message with a malformed address, subject or body.
