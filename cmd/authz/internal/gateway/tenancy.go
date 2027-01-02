@@ -65,6 +65,11 @@ type sessionStorage struct {
 	// closeBreach closes the breached-password data the directory's
 	// password store reads; nil without a directory.
 	closeBreach io.Closer
+	// mailQueue delivers the directory's emails through the submission
+	// server of the smtp settings; nil with a pickup directory or none.
+	// mailObserve, set before it runs, sees each delivery attempt.
+	mailQueue   *mail.Queue
+	mailObserve func(mail.Outcome)
 }
 
 // sessionsOf returns the store of scope sc: sessions for the zero scope
@@ -389,19 +394,39 @@ func (ss *sessionStorage) openDirectory(follower bool, now func() time.Time, pw 
 	return nil
 }
 
-// openEmails turns on the email verification and change-of-email links
-// of the directory's users, sealed with keys and written as files to the
-// pickup directory dir from the address from. Without a directory, or
-// without dir, there are none.
-func (ss *sessionStorage) openEmails(keys *seal.Keyring, now func() time.Time, dir, from string) error {
-	if ss.directory == nil || dir == "" {
+// openEmails turns on the email verification, change-of-email and
+// recovery links of the directory's users, sealed with keys and sent from
+// the address from: written as files to the pickup directory dir, or
+// queued in the store for the submission server of sm, signed with its
+// DKIM key. Without a directory, or without dir or a server, there are
+// none.
+func (ss *sessionStorage) openEmails(keys *seal.Keyring, now func() time.Time, dir, from string, sm smtpSettings, log *slog.Logger) error {
+	if ss.directory == nil || (dir == "" && sm.addr == "") {
 		return nil
 	}
-	es, err := emailtoken.New(ss.tenants, keys, ss.directory.Users, emailtoken.Options{Clock: nowClock{Clock: clock.Real(), now: now}})
+	clk := nowClock{Clock: clock.Real(), now: now}
+	es, err := emailtoken.New(ss.tenants, keys, ss.directory.Users, emailtoken.Options{Clock: clk})
 	if err != nil {
 		return fmt.Errorf("email links: %w", err)
 	}
-	ss.directory.Emails, ss.directory.Mail, ss.directory.MailFrom = es, &mail.Pickup{Dir: dir, Now: now}, from
+	var sender mail.Sender = &mail.Pickup{Dir: dir, Now: now}
+	if sm.addr != "" {
+		d, err := sm.dkim()
+		if err != nil {
+			return fmt.Errorf("dkim: %w", err)
+		}
+		q, err := mail.NewQueue(ss.tenants, sm.smtp(), mail.QueueOptions{Clock: clk, DKIM: d, Log: log,
+			Observe: func(o mail.Outcome) {
+				if ss.mailObserve != nil {
+					ss.mailObserve(o)
+				}
+			}})
+		if err != nil {
+			return fmt.Errorf("mail queue: %w", err)
+		}
+		ss.mailQueue, sender = q, q
+	}
+	ss.directory.Emails, ss.directory.Mail, ss.directory.MailFrom = es, sender, from
 	return nil
 }
 

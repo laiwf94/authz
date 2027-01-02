@@ -146,6 +146,11 @@ const EmailTokenRow = "v"
 // a username or of a client address.
 const LockoutRow = "l"
 
+// MailQueueRow starts the rows of storage.SpaceDirectory that
+// internal/authn/mail's Queue keeps: the tenant's messages waiting to be
+// delivered, keyed by when each is next tried and its ID.
+const MailQueueRow = "d"
+
 // HasUser reports whether user id exists, read in tx: a package that
 // keeps rows keyed by user ID checks the user in the same transaction
 // it writes them.

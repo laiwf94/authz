@@ -315,16 +315,16 @@ mailing it a link. It sends two kinds:
   moves the user to that address, verified, and the old address is told
   of the change.
 
-Links are on when the gateway has somewhere to send mail. Until the SMTP
-sender of [#97](https://github.com/laiwf94/authz/issues/97) lands, that
-is a pickup directory: `WICKET_MAIL_DIR` (`mail_dir` in the
-configuration file's gateway section) names a directory that each
-message is written to as an `.eml` file (RFC 5322, UTF-8, quoted-printable,
-readable only by the gateway's user), for a mail transfer agent or a
-mail catcher to pick up, and `WICKET_MAIL_FROM` (`mail_from`) is the From address, such
-as `Example <no-reply@example.com>`. Both or neither; without them no
-link is sent and the pages below answer 404. A change to either applies
-when the gateway restarts.
+Links are on when the gateway has somewhere to send mail and a From
+address, `WICKET_MAIL_FROM` (`mail_from` in the configuration file's
+gateway section), such as `Example <no-reply@example.com>`. Mail goes
+either to a submission server, through a queue kept in the store (see
+"Email delivery" below), or to a pickup directory: `WICKET_MAIL_DIR`
+(`mail_dir`) names a directory that each message is written to as an
+`.eml` file (RFC 5322, UTF-8, quoted-printable, readable only by the
+gateway's user), for a mail transfer agent or a mail catcher to pick up.
+Without either no link is sent and the pages below answer 404. A change
+to any mail setting applies when the gateway restarts.
 
 A link is `{public_url}/verify-email?token=...`, always at the tenant's
 configured public URL, never the Host or X-Forwarded-Host of the request
@@ -463,6 +463,64 @@ with kind `reset`, `magic` (requests), `reset_link` or `magic_link`
 `wicket_email_links_total{reason="reset"|"magic"}` the links used and
 `wicket_email_requests_total{kind="reset"|"magic"}` the requests that
 sent nothing.
+
+## Email delivery
+
+With `WICKET_SMTP_ADDR` (`smtp_addr`), `host:port`, the gateway delivers
+its mail to that submission server itself, with Go's `net/smtp`, instead
+of writing files for another program. It needs a store (`data_dir` or a
+tenancy section), since that is where the queue lives, and it cannot be
+set together with `mail_dir`.
+
+| Variable | Member | Meaning |
+| --- | --- | --- |
+| `WICKET_SMTP_ADDR` | `smtp_addr` | the server, such as `smtp.example.com:587` |
+| `WICKET_SMTP_SECURITY` | `smtp_security` | `starttls` (the default): connect, then upgrade with STARTTLS before anything is sent, and refuse a server that does not offer it; `tls`: TLS from the start (port 465); `none`: in the clear, only to a relay on a loopback address |
+| `WICKET_SMTP_USERNAME`, `WICKET_SMTP_PASSWORD` | `smtp_username`, `smtp_password` | sign in with AUTH PLAIN, which is only ever sent over TLS; the password can come from `WICKET_SMTP_PASSWORD_FILE`, or an `env` or `file` secret in the section |
+| `WICKET_DKIM_DOMAIN`, `WICKET_DKIM_SELECTOR`, `WICKET_DKIM_KEY_FILE` | `dkim_domain`, `dkim_selector`, `dkim_key_file` | sign every message with DKIM, all three or none |
+
+The server's certificate is verified against the system's roots for the
+host of `smtp_addr`, with TLS 1.2 at least. Nothing is sent, not even the
+envelope, before TLS is up unless `smtp_security` is `none`.
+
+**The queue.** A message is encoded, signed and written to the store in
+the rows of its tenant (`"d"` rows of the directory space, keyed by when
+it is next tried) before the request that sent it answers, so a
+registration or a reset request never waits for the mail server, and a
+message queued is not lost when the gateway stops: the next start
+delivers it. A worker delivers each message at once, and after a failure
+tries again after 1, 2, 4... minutes, at most an hour apart. A message
+the server refuses for good (a 5xx reply, such as an unknown recipient)
+is dropped at once; one still failing after 24 hours is dropped then.
+Each failed try keeps its error with the message and is logged
+(`mail not delivered`, with the tenant, kind, message ID, attempts and
+result); `wicket_email_deliveries_total{kind,result}` counts every try
+by result: `delivered`, `retry`, `rejected` or `expired`. Delivery is at
+least once: a gateway that stops after the server took a message but
+before it recorded that sends it again on its next start. A follower,
+whose copy of the store cannot be written, queues and delivers nothing;
+deleting a tenant deletes its waiting mail.
+
+**DKIM.** The key file holds a PEM private key: RSA of at least 1,024
+bits (2,048 recommended; PKCS #1 or #8), or Ed25519 (PKCS #8). It is
+read at start, and a key that is missing or unusable stops the start.
+Each message is signed as it is queued with `rsa-sha256` (RFC 8301) or
+`ed25519-sha256` (RFC 8463), relaxed canonicalization for the header and
+the body, over From, To, Subject, Date, Message-ID, MIME-Version,
+Content-Type, Content-Transfer-Encoding and Auto-Submitted. Each of
+those is listed once more than the message has it, so a relay cannot
+add a second From or Subject that a reader would see instead. Publish
+the public key as a TXT record at `{selector}._domainkey.{domain}`:
+
+```
+s2027._domainkey.example.com. IN TXT "v=DKIM1; k=ed25519; p=<base64 public key>"
+```
+
+For an RSA key, `p=` is the base64 of the DER public key
+(`openssl rsa -in dkim.pem -pubout -outform der | base64 -w0`); for an
+Ed25519 key it is the 32 raw bytes of the public key. The
+canonicalization and hashing are tested against the example signatures
+of RFC 8463, appendix A, for both algorithms.
 
 ## Cost of a sign-in
 

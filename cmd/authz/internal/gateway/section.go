@@ -128,10 +128,27 @@ type Settings struct {
 	// MailDir is WICKET_MAIL_DIR: a directory each email to a directory
 	// user (verification and change-of-email links) is written to as an
 	// .eml file, for a mail transfer agent to pick up. With mail_from it
-	// turns those links on.
+	// turns those links on; smtp_addr is the other way to send them.
 	MailDir string `json:"mail_dir"`
 	// MailFrom is WICKET_MAIL_FROM: the From address of those emails.
 	MailFrom string `json:"mail_from"`
+	// SMTPAddr is WICKET_SMTP_ADDR: host:port of a submission server that
+	// delivers those emails instead of mail_dir, from a queue kept in the
+	// store. SMTPSecurity is WICKET_SMTP_SECURITY: starttls (the default),
+	// tls or none (a relay on a loopback address only). SMTPUsername and
+	// SMTPPassword (WICKET_SMTP_USERNAME, WICKET_SMTP_PASSWORD) sign in
+	// with AUTH PLAIN, over TLS only.
+	SMTPAddr     string      `json:"smtp_addr"`
+	SMTPSecurity string      `json:"smtp_security"`
+	SMTPUsername string      `json:"smtp_username"`
+	SMTPPassword pcfg.Secret `json:"smtp_password"`
+	// DKIMDomain, DKIMSelector and DKIMKeyFile (WICKET_DKIM_DOMAIN,
+	// WICKET_DKIM_SELECTOR, WICKET_DKIM_KEY_FILE) sign each queued email
+	// with DKIM, with the PEM RSA or Ed25519 key published at
+	// selector._domainkey.domain.
+	DKIMDomain   string `json:"dkim_domain"`
+	DKIMSelector string `json:"dkim_selector"`
+	DKIMKeyFile  string `json:"dkim_key_file"`
 
 	// The members of wicket's file (WICKET_CONFIG), checked by wicket's
 	// own rules.
@@ -298,7 +315,7 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 		c.Errorf(c.Field("log_level"), "%q is not debug, info, warn or error", s.LogLevel)
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
-	if field, msg := mailProblem(s.MailDir, strings.TrimSpace(s.MailFrom)); field != "" {
+	if field, msg := mailProblem(s.MailDir, strings.TrimSpace(s.MailFrom), s.smtpSettings()); field != "" {
 		c.Errorf(c.Field(field), "%s", msg)
 	}
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)

@@ -67,7 +67,12 @@ The main image (the root `Dockerfile`) contains the same binary, so
   group). `WICKET_MAIL_DIR` and `WICKET_MAIL_FROM`, also new and
   optional, turn on the email verification and change-of-email links of
   directory users, written as files to a pickup directory (see "Email
-  verification and change of address" in docs/DIRECTORY.md). Another is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
+  verification and change of address" in docs/DIRECTORY.md).
+  `WICKET_SMTP_ADDR`, with `WICKET_SMTP_SECURITY`, `WICKET_SMTP_USERNAME`
+  and `WICKET_SMTP_PASSWORD` (or `WICKET_SMTP_PASSWORD_FILE`), delivers
+  them to a submission server from a queue in the store instead, signed
+  with DKIM when `WICKET_DKIM_DOMAIN`, `WICKET_DKIM_SELECTOR` and
+  `WICKET_DKIM_KEY_FILE` are set ("Email delivery" in docs/DIRECTORY.md). Another is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
   hash-chained audit log, which then also receives every audit event as a
   typed record (see "One audit log" in docs/DESIGN.md), and with it
   `WICKET_AUDIT_ROTATE_BYTES` and `WICKET_AUDIT_ROTATE_AGE` cut that log

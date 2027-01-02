@@ -74,6 +74,7 @@ func registerTracks(r *Registry) {
 	r.Counter("wicket_registrations_total", `result="failure",reason="challenge_honeypot"`, "Registrations by result.").Inc()
 	r.Counter("wicket_registrations_total", `result="success",reason="ok"`, "Registrations by result.").Add(2)
 	r.Counter("wicket_emails_total", `kind="verify_email",result="success"`, "Emails handed to the sender, by kind.").Add(2)
+	r.Counter("wicket_email_deliveries_total", `kind="verify_email",result="delivered"`, "Delivery attempts of queued emails, by kind and result.").Inc()
 	r.Counter("wicket_email_links_total", `result="failure",reason="invalid_link"`, "Email links followed, by result.").Inc()
 	r.Counter("wicket_email_links_total", `result="success",reason="verify"`, "Email links followed, by result.").Inc()
 	r.Counter("wicket_email_requests_total", `kind="resend",reason="too_soon"`, "Requests for email links refused, by kind and reason.").Inc()

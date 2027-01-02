@@ -144,6 +144,9 @@ wicket_bearer_introspections_total{source="provider"} 1
 # TYPE wicket_bearer_tokens_total counter
 wicket_bearer_tokens_total{result="access_token_wrong_audience"} 1
 wicket_bearer_tokens_total{result="valid"} 1
+# HELP wicket_email_deliveries_total Delivery attempts of queued emails, by kind and result.
+# TYPE wicket_email_deliveries_total counter
+wicket_email_deliveries_total{kind="verify_email",result="delivered"} 1
 # HELP wicket_email_links_total Email links followed, by result.
 # TYPE wicket_email_links_total counter
 wicket_email_links_total{result="failure",reason="invalid_link"} 1

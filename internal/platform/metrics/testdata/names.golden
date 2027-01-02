@@ -89,6 +89,7 @@ wicket_auth_decisions_total counter decision
 wicket_backchannel_logouts_total counter provider result
 wicket_bearer_introspections_total counter source
 wicket_bearer_tokens_total counter result
+wicket_email_deliveries_total counter kind result
 wicket_email_links_total counter reason result
 wicket_email_requests_total counter kind reason
 wicket_emails_total counter kind result

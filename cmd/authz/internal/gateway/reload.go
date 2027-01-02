@@ -73,7 +73,7 @@ func sectionSettings(s *Settings) (settings, error) {
 	st.http = httpserver.Options{TLS: s.tlsFiles(), DrainDelay: time.Duration(s.DrainDelay), DrainTimeout: time.Duration(s.DrainTimeout)}
 	st.follow, st.replKeys = strings.TrimSpace(s.Follow), splitList(s.ReplicationKeys.Value())
 	st.maxLag = time.Duration(s.FollowMaxLag)
-	st.mailDir, st.mailFrom = s.MailDir, strings.TrimSpace(s.MailFrom)
+	st.mailDir, st.mailFrom, st.smtp = s.MailDir, strings.TrimSpace(s.MailFrom), s.smtpSettings()
 	return st, nil
 }
 
@@ -142,7 +142,9 @@ func wicketVars(getenv func(string) string) []string {
 		"WICKET_SESSION_FILE", "WICKET_DATA_DIR", "WICKET_SIGNING_KEYS", "WICKET_TRUSTED_PROXIES", "WICKET_LOGIN_RATE", "WICKET_LOG_LEVEL",
 		"WICKET_AUDIT_LOG", "WICKET_AUDIT_ROTATE_BYTES", "WICKET_AUDIT_ROTATE_AGE", "WICKET_TLS_CERT", "WICKET_TLS_KEY", "WICKET_TLS_CLIENT_CA", "WICKET_DRAIN_DELAY", "WICKET_DRAIN_TIMEOUT",
 		"WICKET_KEYS_FILE", "WICKET_COOKIE_ROTATE_EVERY", "WICKET_COOKIE_OVERLAP", "WICKET_SIGNING_ROTATE_EVERY", "WICKET_SIGNING_OVERLAP",
-		"WICKET_FOLLOW", "WICKET_FOLLOW_MAX_LAG", "WICKET_REPLICATION_KEYS", "WICKET_MAIL_DIR", "WICKET_MAIL_FROM"}, part.ShipEnvNames("WICKET_")...) {
+		"WICKET_FOLLOW", "WICKET_FOLLOW_MAX_LAG", "WICKET_REPLICATION_KEYS", "WICKET_MAIL_DIR", "WICKET_MAIL_FROM",
+		"WICKET_SMTP_ADDR", "WICKET_SMTP_SECURITY", "WICKET_SMTP_USERNAME", "WICKET_SMTP_PASSWORD",
+		"WICKET_DKIM_DOMAIN", "WICKET_DKIM_SELECTOR", "WICKET_DKIM_KEY_FILE"}, part.ShipEnvNames("WICKET_")...) {
 		if getenv(k) != "" && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
@@ -367,7 +369,7 @@ func restartOnly(a, b settings) []string {
 	if a.maxLag != b.maxLag {
 		out = append(out, "follow_max_lag")
 	}
-	if a.mailDir != b.mailDir || a.mailFrom != b.mailFrom {
+	if a.mailDir != b.mailDir || a.mailFrom != b.mailFrom || a.smtp != b.smtp {
 		out = append(out, "mail")
 	}
 	return out

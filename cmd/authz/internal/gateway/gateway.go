@@ -44,6 +44,12 @@
 //	                        and change-of-email links) is written to as an .eml file, for
 //	                        a mail transfer agent to pick up; with WICKET_MAIL_FROM, the
 //	                        From address, it turns those links on
+//	WICKET_SMTP_ADDR        host:port of a submission server that delivers those emails
+//	                        instead, from a queue in the store (docs/DIRECTORY.md, "Email
+//	                        delivery"); WICKET_SMTP_SECURITY starttls (default), tls or
+//	                        none (loopback only), WICKET_SMTP_USERNAME and
+//	                        WICKET_SMTP_PASSWORD sign in; WICKET_DKIM_DOMAIN,
+//	                        WICKET_DKIM_SELECTOR and WICKET_DKIM_KEY_FILE sign each message
 //	WICKET_AUDIT_LOG        the platform's hash-chained audit log; empty writes audit
 //	                        events to the JSON log only
 //	WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
@@ -76,9 +82,10 @@
 //	WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
 //	                        /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 //
-// WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can
-// instead be read from the file named by WICKET_ADMIN_TOKEN_FILE,
-// WICKET_COOKIE_KEYS_FILE or WICKET_REPLICATION_KEYS_FILE, which must pass
+// WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS, WICKET_REPLICATION_KEYS and
+// WICKET_SMTP_PASSWORD can instead be read from the file named by
+// WICKET_ADMIN_TOKEN_FILE, WICKET_COOKIE_KEYS_FILE,
+// WICKET_REPLICATION_KEYS_FILE or WICKET_SMTP_PASSWORD_FILE, which must pass
 // pcfg.CheckSecretMode; setting a secret and its _FILE variable both is an
 // error.
 //
@@ -108,7 +115,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	netmail "net/mail"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -199,6 +205,14 @@ else comes from the environment:
                           transfer agent to pick up; needs WICKET_MAIL_FROM
   WICKET_MAIL_FROM        the From address of those emails, such as
                           "Example <no-reply@example.com>"
+  WICKET_SMTP_ADDR        host:port of a submission server that delivers those emails
+                          instead of WICKET_MAIL_DIR, from a queue kept in the store;
+                          needs WICKET_MAIL_FROM and a store (data_dir or tenancy)
+  WICKET_SMTP_SECURITY    starttls (default: upgrade before anything is sent), tls (from
+                          the start, port 465) or none (a relay on loopback only)
+  WICKET_SMTP_USERNAME    with WICKET_SMTP_PASSWORD, signs in with AUTH PLAIN over TLS
+  WICKET_DKIM_DOMAIN      with WICKET_DKIM_SELECTOR and WICKET_DKIM_KEY_FILE (a PEM RSA
+                          or Ed25519 key), signs each queued email with DKIM
   WICKET_AUDIT_LOG        hash-chained audit log file; empty writes audit events to the log only
   WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
                           many bytes (at least 4096; default 0, no limit)
@@ -240,9 +254,10 @@ else comes from the environment:
   WICKET_FOLLOW_MAX_LAG   on a follower, how far behind its leader it may be before the admin
                           /readyz answers 503 (default 0s: no limit; otherwise at least 2s)
 
-WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS and WICKET_REPLICATION_KEYS can be read
-from the file named by WICKET_ADMIN_TOKEN_FILE, WICKET_COOKIE_KEYS_FILE or
-WICKET_REPLICATION_KEYS_FILE instead; setting both is an error. Each must be a
+WICKET_ADMIN_TOKEN, WICKET_COOKIE_KEYS, WICKET_REPLICATION_KEYS and
+WICKET_SMTP_PASSWORD can be read from the file named by WICKET_ADMIN_TOKEN_FILE,
+WICKET_COOKIE_KEYS_FILE, WICKET_REPLICATION_KEYS_FILE or WICKET_SMTP_PASSWORD_FILE
+instead; setting both is an error. Each must be a
 regular file other users can neither change nor read (mode 0600, or 0640 for
 the service's group); a looser mode stops the start.
 
@@ -372,6 +387,7 @@ type settings struct {
 	maxLag      time.Duration      // WICKET_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
 	mailDir     string             // WICKET_MAIL_DIR: the pickup directory of emails to directory users
 	mailFrom    string             // WICKET_MAIL_FROM: their From address
+	smtp        smtpSettings       // WICKET_SMTP_* and WICKET_DKIM_*: the submission server that delivers them instead
 }
 
 // replicationError is the first replication problem, named by its
@@ -387,7 +403,7 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	s := settings{addr: ":4180", adminAddr: "127.0.0.1:4181", cookiePol: DefaultCookiePolicy, signingPol: DefaultSigningPolicy,
 		clientPol: DefaultClientPolicy}
 	// Each secret may be read from the file its _FILE variable names.
-	getenv, err := pcfg.SecretFileEnv(getenv, "WICKET_ADMIN_TOKEN", "WICKET_COOKIE_KEYS", "WICKET_REPLICATION_KEYS")
+	getenv, err := pcfg.SecretFileEnv(getenv, "WICKET_ADMIN_TOKEN", "WICKET_COOKIE_KEYS", "WICKET_REPLICATION_KEYS", "WICKET_SMTP_PASSWORD")
 	if err != nil {
 		return s, err
 	}
@@ -487,7 +503,7 @@ func loadSettings(getenv func(string) string) (settings, error) {
 	if s.http, err = httpserver.FromEnv(getenv, "WICKET_"); err != nil {
 		return s, err
 	}
-	if s.mailDir, s.mailFrom, err = mailFromEnv(getenv); err != nil {
+	if s.mailDir, s.mailFrom, s.smtp, err = mailFromEnv(getenv); err != nil {
 		return s, err
 	}
 	s.follow = strings.TrimSpace(getenv("WICKET_FOLLOW"))
@@ -503,36 +519,6 @@ func loadSettings(getenv func(string) string) (settings, error) {
 		return s, err
 	}
 	return s, nil
-}
-
-// mailFromEnv reads WICKET_MAIL_DIR and WICKET_MAIL_FROM (mailProblem).
-func mailFromEnv(getenv func(string) string) (dir, from string, err error) {
-	dir, from = getenv("WICKET_MAIL_DIR"), strings.TrimSpace(getenv("WICKET_MAIL_FROM"))
-	if field, msg := mailProblem(dir, from); field != "" {
-		return "", "", fmt.Errorf("WICKET_%s: %s", strings.ToUpper(field), msg)
-	}
-	return dir, from, nil
-}
-
-// mailProblem is what is wrong with a pickup directory and From address,
-// as the member at fault and why, or "" when nothing is: they are set
-// both or neither, the directory exists and the address is one address.
-func mailProblem(dir, from string) (field, msg string) {
-	switch {
-	case dir == "" && from == "":
-		return "", ""
-	case dir == "":
-		return "mail_dir", "is required with mail_from"
-	case from == "":
-		return "mail_from", "is required with mail_dir"
-	}
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return "mail_dir", fmt.Sprintf("%q is not a directory", dir)
-	}
-	if a, err := netmail.ParseAddress(from); err != nil || !strings.Contains(a.Address, "@") {
-		return "mail_from", fmt.Sprintf("%q is not one email address", from)
-	}
-	return "", ""
 }
 
 // splitList splits a comma-separated list, dropping empty entries.
@@ -748,7 +734,7 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	if err := stored.openDirectory(follower != nil, clk, cfg.Passwords); err != nil {
 		return err
 	}
-	if err := stored.openEmails(cookies, clk, st.mailDir, st.mailFrom); err != nil {
+	if err := stored.openEmails(cookies, clk, st.mailDir, st.mailFrom, st.smtp, log); err != nil {
 		return err
 	}
 	sessions := stored.sessions
@@ -806,6 +792,8 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 	// The stores of the tenants served are closed before the gateway's
 	// own and the MVCC under them.
 	defer srv.Close()
+	// The mail queue stops before the server closes, and the store after.
+	defer stored.runMail(ctx, reg)()
 	if stored.tenancy != nil {
 		stored.objects.OnChange(srv.TenantChanged)
 		if follower != nil && follower.tenants != nil {

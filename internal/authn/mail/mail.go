@@ -7,10 +7,14 @@
 // a subject with no line breaks, so nothing a user typed can add a
 // header or a recipient.
 //
-// Pickup, the first Sender, writes each message as a file in a directory
-// that a mail transfer agent or a test's mail catcher picks up. Each file
-// is written under a temporary name, synced and renamed into place, so a
-// reader never sees half a message.
+// There are three Senders. Pickup writes each message as a file in a
+// directory that a mail transfer agent or a test's mail catcher picks up.
+// Each file is written under a temporary name, synced and renamed into
+// place, so a reader never sees half a message. SMTP delivers to a
+// submission server with net/smtp, over STARTTLS or TLS. Queue keeps each
+// message in the store, signed with DKIM (RFC 6376) when it has a key,
+// until its worker delivers it through a Transport such as SMTP, with
+// retries and backoff.
 package mail
 
 import (

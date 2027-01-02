@@ -1,10 +1,18 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"net"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +20,7 @@ import (
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/authn/emailtoken"
 	"github.com/laiwf94/authz/internal/authn/mail"
+	"github.com/laiwf94/authz/internal/platform/metrics"
 	"github.com/laiwf94/authz/internal/platform/seal"
 	"github.com/laiwf94/authz/internal/platform/tenant"
 )
@@ -69,7 +78,7 @@ func TestOpenEmails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ss.openEmails(keys, time.Now, dir, "a@example.com"); err != nil {
+	if err := ss.openEmails(keys, time.Now, dir, "a@example.com", smtpSettings{}, quiet); err != nil {
 		t.Fatalf("no directory: %v", err)
 	}
 	ss.close()
@@ -82,14 +91,14 @@ func TestOpenEmails(t *testing.T) {
 	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ss.openEmails(keys, time.Now, "", ""); err != nil || ss.directory.Emails != nil || ss.directory.Mail != nil {
+	if err := ss.openEmails(keys, time.Now, "", "", smtpSettings{}, quiet); err != nil || ss.directory.Emails != nil || ss.directory.Mail != nil {
 		t.Fatalf("no pickup directory: %+v %v", ss.directory, err)
 	}
 	pickup := filepath.Join(dir, "mail")
 	if err := os.Mkdir(pickup, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ss.openEmails(keys, time.Now, pickup, "Example <no-reply@example.com>"); err != nil {
+	if err := ss.openEmails(keys, time.Now, pickup, "Example <no-reply@example.com>", smtpSettings{}, quiet); err != nil {
 		t.Fatal(err)
 	}
 	d := ss.directory
@@ -127,7 +136,7 @@ func TestMailSection(t *testing.T) {
 		{filepath.Join(dir, "missing"), "no-reply@example.com", "mail_dir"},
 		{dir, "two@example.com, addresses@example.com", "mail_from"},
 	} {
-		if field, _ := mailProblem(c.dir, c.from); field != c.field {
+		if field, _ := mailProblem(c.dir, c.from, smtpSettings{}); field != c.field {
 			t.Errorf("%q %q: %q, want %q", c.dir, c.from, field, c.field)
 		}
 	}
@@ -137,5 +146,223 @@ func TestMailSection(t *testing.T) {
 	}
 	if got := restartOnly(settings{}, settings{mailDir: dir, mailFrom: "a@example.com"}); len(got) != 1 || got[0] != "mail" {
 		t.Fatalf("restartOnly: %v", got)
+	}
+}
+
+// dkimKeyFile writes an Ed25519 DKIM key as PKCS #8 PEM and returns its
+// path and public key.
+func dkimKeyFile(t *testing.T, dir string) (string, ed25519.PublicKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "dkim.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, pub
+}
+
+func TestSMTPSettings(t *testing.T) {
+	dir := t.TempDir()
+	keyFile, _ := dkimKeyFile(t, dir)
+	junk := filepath.Join(dir, "junk.pem")
+	if err := os.WriteFile(junk, []byte("not a key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{"WICKET_CONFIG": "/c.json", "WICKET_COOKIE_KEYS": strings.Repeat("ab", 32),
+		"WICKET_MAIL_FROM": "no-reply@example.com"}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	s, err := loadSettings(env(with("WICKET_SMTP_ADDR", " smtp.example.com:587 ", "WICKET_SMTP_USERNAME", "relay",
+		"WICKET_SMTP_PASSWORD", "pw", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_SELECTOR", "s2027",
+		"WICKET_DKIM_KEY_FILE", keyFile)))
+	want := smtpSettings{addr: "smtp.example.com:587", username: "relay", password: "pw", dkimDomain: "example.com",
+		dkimSelector: "s2027", dkimKeyFile: keyFile}
+	if err != nil || s.smtp != want || s.mailDir != "" {
+		t.Fatalf("set: %+v %v", s.smtp, err)
+	}
+	for _, c := range []struct {
+		kv   []string
+		name string // in the error
+	}{
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_MAIL_DIR", dir}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_SMTP_USERNAME", "relay"}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_DKIM_DOMAIN", "example.com"}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com"}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:25", "WICKET_SMTP_SECURITY", "none"}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_SMTP_SECURITY", "ssl"}, "WICKET_SMTP_SECURITY"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_SMTP_PASSWORD", "pw"}, "WICKET_SMTP_USERNAME"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_SMTP_USERNAME", "relay"}, "WICKET_SMTP_PASSWORD"},
+		{[]string{"WICKET_SMTP_ADDR", "127.0.0.1:25", "WICKET_SMTP_SECURITY", "none", "WICKET_SMTP_USERNAME", "u", "WICKET_SMTP_PASSWORD", "p"}, "WICKET_SMTP_ADDR"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_SELECTOR", "s", "WICKET_DKIM_KEY_FILE", keyFile}, "WICKET_DKIM_DOMAIN"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_KEY_FILE", keyFile}, "WICKET_DKIM_SELECTOR"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_SELECTOR", "s"}, "WICKET_DKIM_KEY_FILE"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_SELECTOR", "s", "WICKET_DKIM_KEY_FILE", junk}, "WICKET_DKIM_KEY_FILE"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_SELECTOR", "s", "WICKET_DKIM_KEY_FILE", filepath.Join(dir, "missing")}, "WICKET_DKIM_KEY_FILE"},
+		{[]string{"WICKET_SMTP_ADDR", "smtp.example.com:587", "WICKET_DKIM_DOMAIN", "example.com", "WICKET_DKIM_SELECTOR", "a.b", "WICKET_DKIM_KEY_FILE", keyFile}, "WICKET_DKIM_KEY_FILE"},
+	} {
+		_, err := loadSettings(env(with(c.kv...)))
+		if err == nil || !strings.HasPrefix(err.Error(), c.name+":") {
+			t.Errorf("%v: %v, want %s", c.kv, err, c.name)
+		}
+	}
+	// smtp_addr needs mail_from.
+	noFrom := with("WICKET_SMTP_ADDR", "smtp.example.com:587")
+	delete(noFrom, "WICKET_MAIL_FROM")
+	if _, err := loadSettings(env(noFrom)); err == nil || !strings.HasPrefix(err.Error(), "WICKET_MAIL_FROM:") {
+		t.Fatalf("no from: %v", err)
+	}
+	// The section's members read the same way, and a change applies on
+	// restart.
+	st, err := sectionSettings(&Settings{MailFrom: "no-reply@example.com", SMTPAddr: "smtp.example.com:465", SMTPSecurity: "tls",
+		LogLevel: "info", KeysFile: filepath.Join(dir, "keys.json")})
+	if err != nil || st.smtp != (smtpSettings{addr: "smtp.example.com:465", security: "tls"}) {
+		t.Fatalf("section: %+v %v", st.smtp, err)
+	}
+	if got := restartOnly(settings{}, settings{smtp: smtpSettings{addr: "smtp.example.com:587"}}); len(got) != 1 || got[0] != "mail" {
+		t.Fatalf("restartOnly: %v", got)
+	}
+}
+
+// relay is a plain SMTP server on loopback that keeps the messages it is
+// given.
+type relay struct {
+	addr string
+	mu   sync.Mutex
+	msgs [][]byte
+}
+
+func startRelay(t *testing.T) *relay {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	r := &relay{addr: ln.Addr().String()}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				tp := textproto.NewConn(c)
+				_ = tp.PrintfLine("220 relay")
+				for {
+					line, err := tp.ReadLine()
+					if err != nil {
+						return
+					}
+					switch strings.ToUpper(strings.Fields(line + " x")[0]) {
+					case "DATA":
+						_ = tp.PrintfLine("354 go on")
+						b, err := tp.ReadDotBytes()
+						if err != nil {
+							return
+						}
+						r.mu.Lock()
+						r.msgs = append(r.msgs, b)
+						r.mu.Unlock()
+						_ = tp.PrintfLine("250 queued")
+					case "QUIT":
+						_ = tp.PrintfLine("221 bye")
+						return
+					default:
+						_ = tp.PrintfLine("250 ok")
+					}
+				}
+			}()
+		}
+	}()
+	return r
+}
+
+func (r *relay) got() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.msgs...)
+}
+
+// TestOpenEmailsSMTP: with a submission server, the directory's emails
+// are queued in the store, signed with the DKIM key, and delivered by
+// runMail, which counts each attempt.
+func TestOpenEmailsSMTP(t *testing.T) {
+	dir := t.TempDir()
+	keyFile, pub := dkimKeyFile(t, dir)
+	keys, err := seal.New([][]byte{seal.RandomKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := openSessionStorage(settings{dataDir: filepath.Join(dir, "d")}, tenancyConfig(t, nil), nil, nil, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.close()
+	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil {
+		t.Fatal(err)
+	}
+	r := startRelay(t)
+	sm := smtpSettings{addr: r.addr, security: mail.SecurityNone, dkimDomain: "example.com", dkimSelector: "s1", dkimKeyFile: keyFile}
+	if err := ss.openEmails(keys, time.Now, "", "no-reply@example.com", sm, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if ss.mailQueue == nil || ss.directory.Mail != ss.mailQueue || ss.directory.Emails == nil {
+		t.Fatalf("not queued: %+v", ss.directory)
+	}
+	if err := ss.directory.Mail.Send(context.Background(), mail.Message{From: "no-reply@example.com", To: "alice@example.com",
+		Subject: "Confirm", Text: "hello", Kind: mail.KindVerify, Tenant: tenant.Default}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ss.mailQueue.Pending(tenant.Default); err != nil || n != 1 {
+		t.Fatalf("pending %d %v", n, err)
+	}
+	reg := metrics.New()
+	stop := ss.runMail(context.Background(), reg)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(r.got()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := r.got()
+	if len(got) != 1 {
+		t.Fatalf("relayed %d", len(got))
+	}
+	if err := mail.VerifyDKIM(bytes.ReplaceAll(got[0], []byte("\n"), []byte("\r\n")), pub); err != nil {
+		t.Fatalf("dkim: %v", err)
+	}
+	for ; time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if n, _ := ss.mailQueue.Pending(tenant.Default); n == 0 {
+			break
+		}
+	}
+	stop()
+	if n, _ := ss.mailQueue.Pending(tenant.Default); n != 0 {
+		t.Fatalf("still pending %d", n)
+	}
+	if v := reg.Counter("wicket_email_deliveries_total", metrics.Labels("kind", mail.KindVerify, "result", mail.ResultDelivered),
+		"Delivery attempts of queued emails, by kind and result.").Value(); v != 1 {
+		t.Fatalf("counted %d", v)
+	}
+	// Without a queue, runMail does nothing; a bad key stops openEmails.
+	(&sessionStorage{}).runMail(context.Background(), reg)()
+	bad := sm
+	bad.dkimKeyFile = filepath.Join(dir, "missing")
+	if err := ss.openEmails(keys, time.Now, "", "no-reply@example.com", bad, quiet); err == nil {
+		t.Fatal("missing key")
 	}
 }
