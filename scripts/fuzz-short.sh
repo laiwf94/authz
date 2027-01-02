@@ -17,6 +17,8 @@ set -euo pipefail
 TARGETS=(
   "./internal/authz/schema FuzzParse 30s"
   "./internal/authz/store FuzzParseRelationship 30s"
+  "./internal/authz/schematest FuzzParseYAML 20s"
+  "./internal/authz/schematest FuzzParseFile 20s"
   "./internal/authz/api FuzzAuthzTenantIsolation 20s"
   "./internal/platform/storage/wal FuzzScan 20s"
   "./internal/platform/storage FuzzTuple 10s"

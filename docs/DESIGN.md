@@ -1056,6 +1056,90 @@ subtracts a recursive permission, and requires equal results for every
 query at every revision: answers, pages and cursors, expand trees with
 their node limits, revisions and tokens.
 
+## Schema test files (internal/authz/schematest)
+
+`authz ctl test [-v] FILE...` runs schema test files in process, with no
+server (week 9, #98). One YAML file tests a schema and the tool policies
+that depend on it side by side:
+
+```yaml
+schemaFile: ../../../../examples/docs.schema   # or schema: |- and the text
+relationships: |-
+  doc:plan#owner@user:alice
+  doc:plan#viewer@user:carol[on_vpn]            # a caveat, no stored context
+  doc:plan#viewer@user:dan[on_vpn:{"vpn": true}]
+  doc:plan#viewer@user:erin[expiration:2030-01-01T00:00:00Z]
+assertions:
+  assertTrue:
+    - doc:plan#edit@user:alice
+    - 'doc:plan#view@user:carol with {"vpn": true}'
+  assertFalse:
+    - doc:plan#edit@user:carol
+  assertCaveated:
+    - doc:plan#view@user:carol
+validation:
+  doc:plan#edit:
+    - "[user:alice] is <doc:plan#owner>"
+toolPolicies:
+  - name: toolgate demo
+    policy: ../../../../toolgate/examples/policy.json
+    cases: ../../../../toolgate/examples/policy_cases.json
+```
+
+The relationships are written into an in-memory store as one revision
+(in writes of 1,000 when there are more), and every assertion and
+validation is answered at that revision by the engine `authz serve` uses.
+A schema or relationship the store refuses fails the file as a setup
+result naming its line, and nothing that depends on it runs. Each entry of
+`toolPolicies` names a policy and a case file, relative to the test file,
+or writes either in place as YAML or JSON; both are read by
+`policy.Parse` and `policy.ParseCases`, the functions behind
+`authz mcp policy test`, so toolgate's case files run unchanged and a case
+fails here exactly when it fails there. Every result has the file and
+line (tool cases, whose JSON files have no lines, have the policy's name
+and the case's), and the exit code is 0 when all pass, 1 when any fails
+and 2 when a file cannot be read or parsed.
+
+**Validation is exact.** `validation` lists every subject that holds a
+permission, of every type the schema defines, as LookupSubjects finds
+them, paged to the end: `[type:id]`, `[type:id[...]]` for a subject that
+holds it only conditionally, and `[type:* - {type:a, type:b}]` for every
+object of a type but some. A subject found but not listed fails, and so
+does one listed but not found. LookupSubjects folds a subject into a
+wildcard when its answer is the wildcard's, so a subject that holds a
+permission both directly and through `user:*` is listed as the wildcard
+alone; listing it separately fails with a message that says so. An entry
+may end with `is <resource#relation>/<...>`: each named relation must
+find the subject too (the wildcard, for a wildcard entry).
+
+**Differences from SpiceDB's validation files.** The top-level keys are
+SpiceDB's (`schema`, `schemaFile`, `relationships`, `assertions` with
+`assertTrue`, `assertFalse` and `assertCaveated`, and `validation`), so
+most such files run unchanged. Differences: expected subjects are objects
+only (SpiceDB also lists usersets such as `[group:eng#member]`); the
+`is <...>` relations are checked to grant the subject, not to be the
+complete list of relations that do; conditional subjects are written
+`[...]` without naming parameters (on a caveated cycle a lookup can name
+more parameters than a check, #257); a caveat may be written
+`[name {context}]` as `authz ctl watch` prints it, as well as
+`[name:{context}]`; and `toolPolicies` is new.
+
+**The YAML subset.** Test files are read by a parser in the package
+(yaml.go), not a YAML module: authz adds no requirement to `go.mod` for
+it (docs/DEPENDENCIES.md), and the parser keeps every node's line for the
+failure output. It accepts block mappings and lists (with `- key: value`
+items), plain, single- and double-quoted scalars, literal block scalars
+(`|`, `|-`, `|+`), flow mappings and lists over any number of lines (so a
+JSON document is a valid file), comments and one leading `---`. It refuses
+anchors and aliases (so no alias expansion can grow a small file), tags,
+directives, folded scalars, more than one document, multi-line plain or
+quoted scalars, complex keys, tabs in indentation and duplicate keys, each
+with its line. Nothing is converted on reading: `no` and `on` stay
+strings, and only a document handed to a JSON format (an inline policy or
+case file) gives plain `true`, `false`, `null` and JSON numbers their JSON
+meaning. Files are limited to 16 MiB and 64 levels of nesting.
+`FuzzParseYAML` and `FuzzParseFile` run in the CI fuzz jobs.
+
 ## API security
 
 - API keys are compared as SHA-256 digests with `subtle.ConstantTimeCompare`

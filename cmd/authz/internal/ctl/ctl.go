@@ -72,6 +72,9 @@ Commands:
   token save [t]                       keep t (default: the newest revision) in the token file
   token show                           print the token kept in the token file
   token clear                          remove the token file
+  test [-v] <file.yaml...>             run schema test files in process, with no server:
+                                       assertions, expected subjects and tool policy
+                                       cases; exit 1 when any fails
 
 A relationship is type:id#relation@type:id[#relation]. A filter is
 type[:id][#relation][@type[:id][#relation]], for example doc#viewer@user:alice.
@@ -89,7 +92,8 @@ Environment:
                        -full reads at least as fresh as it, so a script reads
                        its own writes without passing tokens around.
 
-Exit codes: 0 done (check: allowed), 1 request failed, 2 usage error,
+Exit codes: 0 done (check: allowed; test: every result passed), 1 request
+failed (test: a result failed), 2 usage error or unreadable test file,
 3 check denied.
 `
 
@@ -140,6 +144,10 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		stderr:    stderr,
 	}
 	cmd, rest := fs.Arg(0), fs.Args()[1:]
+	if cmd == "test" {
+		// Runs in process: no server, no key.
+		return runTests(ctx, rest, stdout, stderr)
+	}
 	var run func(context.Context, []string) int
 	switch cmd {
 	case "schema":

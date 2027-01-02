@@ -110,6 +110,16 @@ packages imports them and none is compiled into a binary; testify,
 go-spew, go-difflib and yaml.v3 are recorded in `go.sum` only so the
 module graph can be verified.
 
+### Not a requirement: YAML
+
+Schema test files (`authz ctl test`, #98) are YAML, read by the subset
+parser in internal/authz/schematest/yaml.go rather than gopkg.in/yaml.v3
+(which stays a test-only module of testify, above). The files need a small
+part of YAML, the parser keeps each node's line for failure messages, and
+it refuses anchors, aliases, tags and implicit typing, which a general
+YAML library accepts. Its limits and tests are in docs/DESIGN.md, "Schema
+test files".
+
 ## Checking
 
 `go mod tidy` must leave `go.mod` and `go.sum` unchanged, `go list -deps

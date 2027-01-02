@@ -348,6 +348,23 @@ $ authz ctl expand -recursive doc:design edit   # who holds it, as a userset tre
 $ authz ctl watch                          # changes as they commit, until ^C
 ```
 
+`authz ctl test` needs no server: it runs schema test files in process. One
+YAML file holds a schema (or `schemaFile`), relationships, `assertTrue`,
+`assertFalse` and `assertCaveated` checks, the exact subjects expected to
+hold a permission (`validation`), and tool policies with their cases in
+toolgate's case format, read by the same code as `authz mcp policy test`,
+so a schema change and a tool policy change are tested in the same pull
+request. It exits 1 when any result fails, naming the line:
+
+```console
+$ authz ctl test internal/authz/schematest/testdata/docs.yaml
+internal/authz/schematest/testdata/docs.yaml: 35 passed, 0 failed
+```
+
+The keys follow SpiceDB's validation files; the format and the
+differences are in
+[docs/DESIGN.md](docs/DESIGN.md#schema-test-files-internalauthzschematest).
+
 `write -` takes one relationship per line on stdin, each optionally led by
 `touch`, `create` or `delete`, and applies them all as one revision. With
 `AUTHZ_TOKEN_FILE` (or `-token-file`) set, every write keeps its
@@ -1062,7 +1079,7 @@ the trade-offs taken and what would change to run this across many machines.
 ```text
 cmd/authz                   the one binary: subcommand dispatcher and version
 cmd/authz/internal/serve    authz serve (formerly grantd): configuration and startup
-cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, checks, lookups, expand, watch and tokens
+cmd/authz/internal/ctl      authz ctl: HTTP client for schema, relationships, checks, lookups, expand, watch and tokens; test runs schema test files
 cmd/authz/internal/checkcmd authz check: validate the config file, environment, agents config, tool policy, schema and relationship files
 cmd/authz/internal/runcmd   authz run: serve, gateway and mcp in one process, one listener group and one registry
 cmd/authz/internal/part     what a serving subcommand takes from its process: listeners, registry, log name, the engine
@@ -1077,6 +1094,7 @@ internal/authz/check        check engine, result cache, lookups
 internal/authz/token        signed consistency tokens
 internal/authz/api          HTTP API, auth, errors, logging, metrics wiring
 internal/authz/golden       end-to-end transcript of the API, recorded from grantd
+internal/authz/schematest   schema test files: YAML subset parser, assertions, expected subjects, tool policy cases
 cmd/authz/internal/gateway  authz gateway (formerly wicket): environment, startup, check
 cmd/authz/internal/fakeidp  authz fakeidp: test OIDC and SAML identity provider
 cmd/authz/internal/login    authz login: developer sign-in, tokens for CLI use, keychain storage

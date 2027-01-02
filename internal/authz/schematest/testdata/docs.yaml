@@ -1,0 +1,32 @@
+# The README's document-sharing schema, with toolgate's demo policy beside it.
+schemaFile: ../../../../examples/docs.schema
+relationships: |-
+  // Alice owns the plan; eng can edit it; the plan sits in a public folder.
+  doc:plan#owner@user:alice
+  doc:plan#editor@group:eng#member
+  group:eng#member@user:bob
+  doc:plan#parent@folder:public
+  folder:public#viewer@user:*
+  doc:plan#banned@user:mallory
+assertions:
+  assertTrue:
+    - doc:plan#edit@user:alice
+    - doc:plan#edit@user:bob
+    - doc:plan#view@user:carol   # anyone, through the public folder
+  assertFalse:
+    - doc:plan#edit@user:carol
+    - doc:plan#view@user:mallory
+validation:
+  doc:plan#edit:
+    - "[user:alice] is <doc:plan#owner>"
+    - "[user:bob] is <doc:plan#editor>/<group:eng#member>"
+  doc:plan#view:
+    # Alice and Bob hold it through the wildcard as well, so the
+    # wildcard answers for them.
+    - "[user:* - {user:mallory}] is <folder:public#viewer>"
+toolPolicies:
+  - name: toolgate demo
+    policy: ../../../../toolgate/examples/policy.json
+    cases: ../../../../toolgate/examples/policy_cases.json
+  - policy: ../../../../toolgate/examples/rules.json
+    cases: ../../../../toolgate/examples/rules_cases.json
