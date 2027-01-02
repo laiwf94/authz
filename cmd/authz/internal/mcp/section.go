@@ -61,6 +61,12 @@ type Settings struct {
 	// just after, so a power loss can lose it (docs/DESIGN.md, "When the
 	// result record is fsynced").
 	AuditResultSync string `json:"audit_result_sync"`
+	// AuditPreallocate is AUTHZ_MCP_AUDIT_PREALLOCATE: off (the default),
+	// on, or a step in bytes by which the audit log grows its active
+	// segment ahead of its records (audit.Options.Preallocate), so a
+	// record's fsync commits its data alone (docs/DESIGN.md, "Preallocating
+	// the active segment").
+	AuditPreallocate string `json:"audit_preallocate"`
 	// AuditShip is the AUTHZ_MCP_AUDIT_SHIP_ variables: the sink the audit
 	// log is shipped to (part.ShipSettings).
 	AuditShip part.ShipSettings `json:"audit_ship"`
@@ -205,6 +211,9 @@ func checkSettings(getenv func(string) string, s *Settings, c *pcfg.Checker) {
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)
 	if _, err := parseResultSync(s.AuditResultSync); err != nil {
 		c.Errorf(c.Field("audit_result_sync"), "%v", err)
+	}
+	if _, err := parsePreallocate(s.AuditPreallocate); err != nil {
+		c.Errorf(c.Field("audit_preallocate"), "%v", err)
 	}
 	if !s.AuditKey.IsSet() {
 		c.Errorf(c.Field("audit_key"), "is required")

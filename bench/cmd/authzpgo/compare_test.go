@@ -131,6 +131,26 @@ func TestCompare(t *testing.T) {
 		res.Commands[0] != "go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -after-env=AUTHZ_MCP_LOG_LEVEL=error -before=v2 -rounds=1" {
 		t.Fatalf("after-env: %+v", res)
 	}
+	// -before-env reaches the before build only, beside -after-env, so a
+	// step is measured on top of an earlier step's setting.
+	*trees = nil
+	if code := run(context.Background(), []string{"compare", "-tree", tree, "-work", work, "-before", "v2", "-rounds", "1",
+		"-before-env", "AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer",
+		"-after-env", "AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "-after-env", "AUTHZ_MCP_AUDIT_PREALLOCATE=on"},
+		&bytes.Buffer{}, &stderr, &fakeExec{}); code != 0 {
+		t.Fatalf("before-env: exit %d: %s", code, stderr.String())
+	}
+	wantBefore := []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer"}
+	wantAfter := []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "AUTHZ_MCP_AUDIT_PREALLOCATE=on"}
+	if got := *trees; len(got) != 2 || !slices.Equal(got[0].Env, wantBefore) || !slices.Equal(got[1].Env, wantAfter) {
+		t.Fatalf("before-env: trees %+v", got)
+	}
+	res = read()
+	if !slices.Equal(res.Builds[0].Env, wantBefore) || !slices.Equal(res.Builds[1].Env, wantAfter) ||
+		res.Commands[0] != "go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_PREALLOCATE=on -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer "+
+			"-before-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -before=v2 -rounds=1" {
+		t.Fatalf("before-env: %+v", res)
+	}
 }
 
 func TestCompareRefuses(t *testing.T) {
@@ -141,14 +161,16 @@ func TestCompareRefuses(t *testing.T) {
 		code int
 		msg  string
 	}{
-		{[]string{"compare", "-tree", tree}, 2, "-before, -title and -after-env are for compare"},
-		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before, -title and -after-env are for compare"},
+		{[]string{"compare", "-tree", tree}, 2, "-before, -title, -before-env and -after-env are for compare"},
+		{[]string{"run", "-tree", tree, "-before", "HEAD~1"}, 2, "-before, -title, -before-env and -after-env are for compare"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-target-added-p99", "-1"}, 2, "cannot be negative"},
 		{[]string{"measure", "-tree", tree, "-title", "x"}, 2, "-after-env are for compare"},
 		{[]string{"run", "-tree", tree, "-after-env", "AUTHZ_MCP_X=1"}, 2, "-after-env are for compare"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "PATH=/tmp"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "AUTHZ_MCP_X"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
 		{[]string{"compare", "-tree", tree, "-before", "x", "-after-env", "AUTHZ_MCP_=1"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
+		{[]string{"measure", "-tree", tree, "-before-env", "AUTHZ_MCP_X=1"}, 2, "-after-env are for compare"},
+		{[]string{"compare", "-tree", tree, "-before", "x", "-before-env", "HOME=/"}, 2, "want AUTHZ_MCP_NAME=VALUE"},
 	} {
 		var stderr bytes.Buffer
 		if code := run(context.Background(), tc.args, &bytes.Buffer{}, &stderr, &fakeExec{}); code != tc.code || !strings.Contains(stderr.String(), tc.msg) {

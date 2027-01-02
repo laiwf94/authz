@@ -824,6 +824,18 @@ is contacted, and a crash of the process loses nothing; a power loss can
 lose the result records of the last moment's calls. docs/DESIGN.md ("When
 the result record is fsynced") has the full table.
 
+`AUTHZ_MCP_AUDIT_PREALLOCATE` (or `audit_preallocate` in the mcp section)
+makes each of those fsyncs cheaper: with `on`, or a step in bytes from
+65536 to 67108864 (`on` is 1048576), the audit log grows its active
+segment a step ahead of its records, so a record's fsync commits its data
+alone and not the file's new size too. The default is `off`. While the
+gateway runs, the file ends in zeros after the last record, which tools
+such as `tail` show; a clean stop cuts them off, and after a crash the next
+start takes them up again. Every reader of the log, `authz audit verify`
+included, ends the records at the first NUL byte. A change needs a
+restart. docs/DESIGN.md ("Preallocating the active segment") says how it
+works.
+
 ### Checking it
 
 `authz audit verify` checks every segment as one chain and every record

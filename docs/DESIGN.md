@@ -3107,8 +3107,17 @@ alone (`stat_linux.go`). `BenchmarkAppendPreallocated` on the 4-vCPU test
 machine: 101 to 116 µs a durable append without preallocation, 58 to 68 µs
 with a 1 MiB step; with full stats the preallocated figure was the same as
 without. While a log is open with preallocation its file ends in zeros,
-which line tools such as `tail` show; `authz mcp` enabling it, and the end
-to end figures, are the next step.
+which line tools such as `tail` show.
+
+`authz mcp` turns it on with `audit_preallocate` (`AUTHZ_MCP_AUDIT_PREALLOCATE`):
+`off` (the default), `on` for `DefaultPreallocate`, or a step in bytes within
+the limits; `authz check` refuses anything else and a change needs a
+restart, since the log is opened once. `authz serve` and `authz gateway`
+may write the same file without it, as above. `TestMCPSurvivesSIGKILL`
+runs a third time with it on top of `after_answer`: each kill leaves the
+file ending in zeros, the round's torn write lands on them where the next
+record would have gone, every restart takes them up again and cuts the
+tear, and after the clean stop the file ends with its last record.
 
 ### Segments
 

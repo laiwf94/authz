@@ -174,6 +174,11 @@ func TestReportMCPPathVariants(t *testing.T) {
 		{"after with a setting", func(p *MCPPath) {
 			p.Builds[1].Env = []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "AUTHZ_MCP_X=1"}
 		}, []string{"in front of the same MCP fake, except that after runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer` and `AUTHZ_MCP_X=1`. The gateway is pinned"}, nil},
+		{"both with a setting", func(p *MCPPath) {
+			p.Builds[0].Env = []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer"}
+			p.Builds[1].Env = []string{"AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer", "AUTHZ_MCP_AUDIT_PREALLOCATE=on"}
+		}, []string{"in front of the same MCP fake, except that before runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer`, " +
+			"and after runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer` and `AUTHZ_MCP_AUDIT_PREALLOCATE=on`. The gateway is pinned"}, nil},
 		{"stages", withStages, []string{
 			"### Where the added time goes",
 			"| Stage | runs per round | before mean | before p50 | before p99 | after mean | after p50 | after p99 |",

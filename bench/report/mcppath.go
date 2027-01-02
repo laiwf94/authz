@@ -223,10 +223,14 @@ func (r *renderer) mcpPathSection(p *MCPPath) {
 		before.Name, before.Commit, after.Name, after.Commit, nonEmpty(hw.Machine, "one machine"), hw.VCPUs, hw.CPU,
 		nonEmpty(hw.Go, "?"), p.Date, p.About)
 	r.p("Both serve the same configuration in front of the same MCP fake")
+	var with []string
 	for _, bd := range p.Builds {
 		if len(bd.Env) > 0 {
-			r.p(", except that %s runs with `%s`", bd.Name, strings.Join(bd.Env, "` and `"))
+			with = append(with, fmt.Sprintf("%s runs with `%s`", bd.Name, strings.Join(bd.Env, "` and `")))
 		}
+	}
+	if len(with) > 0 {
+		r.p(", except that %s", strings.Join(with, ", and "))
 	}
 	r.p(". The gateway is pinned to %d vCPUs, the fake and the load generator to the others.\n\n", p.GatewayCPUs)
 	r.p("Latency, CPU per call and peak memory come from %d calls per second for %s after a %s warmup; the added latency is the gateway's minus "+

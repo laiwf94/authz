@@ -90,6 +90,9 @@ func sectionConfig(s *Settings) (config, error) {
 	if c.deferResult, err = parseResultSync(s.AuditResultSync); err != nil {
 		return c, fmt.Errorf("$.mcp.audit_result_sync %v", err)
 	}
+	if c.preallocate, err = parsePreallocate(s.AuditPreallocate); err != nil {
+		return c, fmt.Errorf("$.mcp.audit_preallocate %v", err)
+	}
 	c.auditKeyID = s.AuditKeyID
 	if c.auditPrevious, err = auditKeys(c.auditKey, c.auditKeyID, s.AuditPreviousKeys.Value()); err != nil {
 		member, msg := auditKeyMember(err)
@@ -357,6 +360,7 @@ func restartOnly(a, b config, ga, gb *gateway.Config) []string {
 	add(string(a.auditKey) != string(b.auditKey), "audit_key")
 	add(a.auditKeyID != b.auditKeyID, "audit_key_id")
 	add(a.deferResult != b.deferResult, "audit_result_sync")
+	add(a.preallocate != b.preallocate, "audit_preallocate")
 	add(a.stateDir != b.stateDir, "state_dir")
 	add(a.dataDir != b.dataDir, "data_dir")
 	add(!slices.Equal(a.replKeys, b.replKeys), "replication_keys")

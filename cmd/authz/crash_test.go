@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,13 +48,22 @@ import (
 // above holds for it too. (What after_answer gives up is only a power loss
 // or kernel crash's worth of result records, which a process kill cannot
 // show.)
+//
+// The third run adds audit_preallocate: the kills then leave the log's file
+// ending in the zeros grown ahead of its records, a torn write sits on top
+// of those zeros, and every restart must take them up again; after the
+// clean stop the file must end with its last record.
 func TestMCPSurvivesSIGKILL(t *testing.T) {
-	for _, mode := range []string{"before_answer", "after_answer"} {
-		t.Run(mode, func(t *testing.T) { survivesSIGKILL(t, mode) })
+	for _, mode := range []struct{ name, resultSync, preallocate string }{
+		{"before_answer", "before_answer", "off"},
+		{"after_answer", "after_answer", "off"},
+		{"after_answer_preallocated", "after_answer", "on"},
+	} {
+		t.Run(mode.name, func(t *testing.T) { survivesSIGKILL(t, mode.resultSync, mode.preallocate) })
 	}
 }
 
-func survivesSIGKILL(t *testing.T, resultSync string) {
+func survivesSIGKILL(t *testing.T, resultSync, preallocate string) {
 	const (
 		rounds   = 8
 		tornAt   = 4 // after this round's kill, a torn write is left behind
@@ -117,7 +127,7 @@ func survivesSIGKILL(t *testing.T, resultSync string) {
 		"AUTHZ_MCP_CONFIG=" + filepath.Join(dir, "config.json"), "AUTHZ_MCP_POLICY=" + filepath.Join(dir, "policy.json"),
 		"AUTHZ_MCP_AUDIT_LOG=" + logPath, "AUTHZ_MCP_AUDIT_KEY=" + strings.Repeat("cd", 32),
 		"AUTHZ_MCP_STATE_DIR=" + state, "AUTHZ_MCP_POLICY_POLL=0",
-		"AUTHZ_MCP_AUDIT_RESULT_SYNC=" + resultSync,
+		"AUTHZ_MCP_AUDIT_RESULT_SYNC=" + resultSync, "AUTHZ_MCP_AUDIT_PREALLOCATE=" + preallocate,
 		"UP_TOKEN=" + upToken,
 	}
 	for _, k := range []string{"ADDR", "ADMIN_ADDR", "ADMIN_TOKEN", "CONFIG", "POLICY", "AUDIT_LOG", "AUDIT_KEY", "STATE_DIR", "POLICY_POLL", "LOG_LEVEL"} {
@@ -226,6 +236,11 @@ func survivesSIGKILL(t *testing.T, resultSync string) {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
 			t.Fatalf("round %d: gateway ended with %v, want death by SIGKILL", round, err)
 		}
+		if raw, err := os.ReadFile(logPath); err != nil {
+			t.Fatal(err)
+		} else if end := recordsEnd(t, raw); (preallocate == "on") != (end < len(raw)) {
+			t.Fatalf("round %d: with audit_preallocate %s the killed gateway's log has %d bytes after its records", round, preallocate, len(raw)-end)
+		}
 		t.Logf("round %d: killed after %v, %d answers so far", round, delay, len(answers))
 		if round == tornAt {
 			leaveTornWrite(t, logPath)
@@ -245,6 +260,11 @@ func survivesSIGKILL(t *testing.T, resultSync string) {
 		t.Fatalf("mcp exited with %v after SIGTERM, want 0", err)
 	}
 
+	if raw, err := os.ReadFile(logPath); err != nil {
+		t.Fatal(err)
+	} else if i := bytes.IndexByte(raw, 0); i >= 0 || !bytes.HasSuffix(raw, []byte("\n")) {
+		t.Fatalf("after the clean stop the log holds more than its records (first NUL at %d of %d bytes)", i, len(raw))
+	}
 	if code, out := runMain(t, "mcp audit verify "+logPath, env...); code != 0 {
 		t.Fatalf("authz mcp audit verify exited %d after the crashes: %s", code, out)
 	}
@@ -343,9 +363,12 @@ func survivesSIGKILL(t *testing.T, resultSync string) {
 	}
 }
 
-// leaveTornWrite appends the first half of a well-formed next record without
-// its newline, as a write cut short by power loss leaves it. The gateway must
-// cut it on start: it was never acknowledged.
+// leaveTornWrite writes the first half of a well-formed next record without
+// its newline just after the log's records, as a write cut short by power
+// loss leaves it. The gateway must cut it on start: it was never
+// acknowledged. A preallocated log's file goes on in zeros after its
+// records, and the torn write lands on them, where the next append would
+// have gone, not at the end of the file.
 //
 // The kill may already have left one: Linux copies a write to a regular file
 // a page at a time and stops between pages once SIGKILL is pending, so an
@@ -357,50 +380,66 @@ func leaveTornWrite(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if end := bytes.LastIndexByte(raw, '\n') + 1; end < len(raw) {
-		if _, err := audit.Verify(bytes.NewReader(raw[:end])); err != nil {
+	end := recordsEnd(t, raw)
+	if last := bytes.LastIndexByte(raw[:end], '\n') + 1; last < end {
+		if _, err := audit.Verify(bytes.NewReader(raw[:last])); err != nil {
 			t.Fatalf("%s before the kill's torn write: %v", path, err)
 		}
-		t.Logf("the kill tore the last append: %d bytes after the last newline", len(raw)-end)
+		t.Logf("the kill tore the last append: %d bytes after the last newline", end-last)
 		return
 	}
 	recs := readRecords(t, path)
 	last := recs[len(recs)-1]
 	line := fmt.Sprintf(`{"seq":%d,"time":"2026-11-03T00:00:00Z","prev":"%s","event":"tool_call","data":{"stage":"started"}}`,
 		last.Seq+1, strings.Repeat("0", 64))
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(line[:len(line)/2]); err != nil {
+	if _, err := f.WriteAt([]byte(line[:len(line)/2]), int64(end)); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := audit.Verify(mustOpen(t, path)); err == nil {
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := audit.Verify(bytes.NewReader(raw[:recordsEnd(t, raw)])); err == nil {
 		t.Fatal("the torn write must make strict verification fail")
 	}
 }
 
-func mustOpen(t *testing.T, path string) *os.File {
+// recordsEnd returns where a log file's records end: at its first NUL byte
+// if it was preallocated (audit.Options.Preallocate), else at its end. It
+// fails the test if anything but zeros follows.
+func recordsEnd(t *testing.T, raw []byte) int {
 	t.Helper()
-	f, err := os.Open(path)
+	end := bytes.IndexByte(raw, 0)
+	if end < 0 {
+		return len(raw)
+	}
+	if tail := raw[end:]; bytes.Count(tail, []byte{0}) != len(tail) {
+		t.Fatalf("data after the zeros that follow the records at byte %d", end)
+	}
+	return end
+}
+
+// readRecords verifies the log's records strictly and returns them. The
+// zeros a preallocated log's file goes on in after them are not records.
+func readRecords(t *testing.T, path string) []audit.Record {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.Close() })
-	return f
-}
-
-// readRecords verifies the log strictly and returns its records.
-func readRecords(t *testing.T, path string) []audit.Record {
-	t.Helper()
-	if _, err := audit.Verify(mustOpen(t, path)); err != nil {
+	raw = raw[:recordsEnd(t, raw)]
+	if _, err := audit.Verify(bytes.NewReader(raw)); err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
 	var recs []audit.Record
-	sc := bufio.NewScanner(mustOpen(t, path))
+	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64<<10), audit.MaxLineBytes)
 	for sc.Scan() {
 		var r audit.Record
@@ -455,5 +494,36 @@ func TestLeaveTornWrite(t *testing.T) {
 	leaveTornWrite(t, path)
 	if again, _ := os.ReadFile(path); !bytes.Equal(again, torn) {
 		t.Fatalf("torn log changed:\n%s", again)
+	}
+
+	// A preallocated log killed mid-run: the tear goes on the zeros after
+	// the records, the file keeps its size, and the log opens again with
+	// the tear cut off.
+	zeros := make([]byte, audit.MinPreallocate)
+	if err := os.WriteFile(path, append(slices.Clone(clean), zeros...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leaveTornWrite(t, path)
+	torn, _ = os.ReadFile(path)
+	half := torn[len(clean):recordsEnd(t, torn)]
+	if len(torn) != len(clean)+len(zeros) || !bytes.HasPrefix(torn, clean) || len(half) == 0 || bytes.IndexByte(half, '\n') >= 0 {
+		t.Fatalf("preallocated log: torn write %q in a file of %d bytes", half, len(torn))
+	}
+	leaveTornWrite(t, path)
+	if again, _ := os.ReadFile(path); !bytes.Equal(again, torn) {
+		t.Fatal("torn preallocated log changed")
+	}
+	l, err = audit.OpenWith(path, audit.Options{Preallocate: audit.MinPreallocate})
+	if err != nil {
+		t.Fatalf("open after the torn write: %v", err)
+	}
+	if err := l.Append("tool_call", map[string]any{"n": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if recs := readRecords(t, path); len(recs) != 3 {
+		t.Fatalf("after the reopen: %d records, want 3", len(recs))
 	}
 }

@@ -39,6 +39,12 @@
 //	                          AUTHZ_MCP_AUDIT_ROTATE_AGE    start a new segment once its first record is this old
 //	                                                     (at least 1m; default 0, no limit). Every process
 //	                                                     writing one audit file must set the same limits
+//	                          AUTHZ_MCP_AUDIT_RESULT_SYNC  before_answer (default) fsyncs the record that ends a
+//	                                                     tool call before the agent is answered; after_answer
+//	                                                     fsyncs it just after
+//	                          AUTHZ_MCP_AUDIT_PREALLOCATE  on, off (default) or a step in bytes (65536 to 67108864;
+//	                                                     on is 1048576): grow the audit log's active segment ahead
+//	                                                     of its records, so a record's fsync commits its data alone
 //	                          AUTHZ_MCP_AUDIT_SHIP_URL   ship the audit log, in order and in batches, to the
 //	                                                     append-only sink at this http or https URL, through the
 //	                                                     egress guard; with AUTHZ_MCP_AUDIT_SHIP_LOG,
@@ -116,6 +122,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -184,6 +191,13 @@ different values is an error:
                                                        this old, such as 24h (at least 1m; default 0).
                                                        Every process writing one audit file must set
                                                        the same limits
+                            AUTHZ_MCP_AUDIT_RESULT_SYNC  before_answer (default) fsyncs the record that
+                                                       ends a tool call before the agent is answered;
+                                                       after_answer fsyncs it just after
+                            AUTHZ_MCP_AUDIT_PREALLOCATE  on, off (default) or a step in bytes (65536 to
+                                                       67108864; on is 1048576): grow the audit log's
+                                                       active segment ahead of its records, so each
+                                                       record's fsync commits its data alone
                             AUTHZ_MCP_AUDIT_SHIP_URL   ship the audit log in order, in batches, to the
                                                        append-only sink at this http or https URL
                                                        (authz-sink, a SIEM collector), through the
@@ -388,6 +402,7 @@ type config struct {
 	auditRot        audit.Rotation // AUTHZ_MCP_AUDIT_ROTATE_BYTES and _AGE
 	auditShip       part.AuditShip // AUTHZ_MCP_AUDIT_SHIP_*
 	deferResult     bool           // AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer
+	preallocate     int64          // AUTHZ_MCP_AUDIT_PREALLOCATE: audit.Options.Preallocate
 	auditKey        []byte
 	auditKeyID      string       // TOOLGATE_AUDIT_KEY_ID
 	auditPrevious   []argmac.Key // TOOLGATE_AUDIT_PREVIOUS_KEYS
@@ -549,6 +564,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.deferResult, err = parseResultSync(getenv(newPrefix + "AUDIT_RESULT_SYNC")); err != nil {
 		return c, fmt.Errorf("%sAUDIT_RESULT_SYNC %v", newPrefix, err)
+	}
+	if c.preallocate, err = parsePreallocate(getenv(newPrefix + "AUDIT_PREALLOCATE")); err != nil {
+		return c, fmt.Errorf("%sAUDIT_PREALLOCATE %v", newPrefix, err)
 	}
 	ak, err := required(getenv, "TOOLGATE_AUDIT_KEY")
 	if err != nil {
@@ -754,7 +772,7 @@ func serveGateway(ctx context.Context, h part.Host, getenv func(string) string, 
 	// after_answer) breaks the log like any failed fsync; later calls are
 	// refused with 503, and this says why.
 	auditLog, err := audit.OpenWith(cfg.auditPath, signing.Options(audit.Options{Schemas: audit.Default(),
-		Rotation: cfg.auditRot, SameRotation: true, OnSyncError: func(err error) {
+		Rotation: cfg.auditRot, SameRotation: true, Preallocate: cfg.preallocate, OnSyncError: func(err error) {
 			log.Error("audit log fsync failed after calls were answered; calls are refused until a restart", "error", err.Error())
 		}}, log))
 	if err != nil {
@@ -1213,4 +1231,32 @@ func parseResultSync(v string) (deferred bool, err error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("must be %s or %s, not %q", ResultSyncBeforeAnswer, ResultSyncAfterAnswer, v)
+}
+
+// Values of AUTHZ_MCP_AUDIT_PREALLOCATE ($.mcp.audit_preallocate), besides
+// a step in bytes: whether the audit log grows its active segment ahead of
+// its records (audit.Options.Preallocate), so an append's fsync commits the
+// record alone and not the file's new size as well.
+const (
+	PreallocateOff = "off" // the default
+	PreallocateOn  = "on"  // audit.DefaultPreallocate
+)
+
+// parsePreallocate reads audit_preallocate: empty, off or 0 leaves the
+// file to grow with each record; on preallocates in steps of
+// audit.DefaultPreallocate; a number of bytes from audit.MinPreallocate to
+// audit.MaxPreallocate chooses the step.
+func parsePreallocate(v string) (int64, error) {
+	switch v = strings.TrimSpace(v); v {
+	case "", PreallocateOff, "0":
+		return 0, nil
+	case PreallocateOn:
+		return audit.DefaultPreallocate, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < audit.MinPreallocate || n > audit.MaxPreallocate {
+		return 0, fmt.Errorf("must be %s, %s or a step of %d to %d bytes, not %q",
+			PreallocateOff, PreallocateOn, audit.MinPreallocate, audit.MaxPreallocate, v)
+	}
+	return n, nil
 }
