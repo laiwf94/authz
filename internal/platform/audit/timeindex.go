@@ -481,7 +481,7 @@ func querySegment(fh *os.File, p string, i int, isActive bool, activeBase string
 			return Result{}, false, &SegmentError{p, err}
 		}
 		out.Skipped += from.Seq - ix.First
-		res, err := verifyRecords(fh, false, o.Schemas, res, int(from.Seq-ix.First), visit)
+		res, err := verifyRecords(fh, readTail, o.Schemas, res, int(from.Seq-ix.First), visit)
 		if err == errStop {
 			return res, true, nil
 		}
@@ -524,7 +524,11 @@ func querySegment(fh *os.File, p string, i int, isActive bool, activeBase string
 		}
 		return visit(rec, line, sum)
 	}
-	res, err := verifyRecords(bufio.NewReader(fh), isActive, o.Schemas, Result{Head: Genesis}, 0, each)
+	mode := readTail
+	if isActive {
+		mode |= readTorn
+	}
+	res, err := verifyRecords(bufio.NewReader(fh), mode, o.Schemas, Result{Head: Genesis}, 0, each)
 	stopped := err == errStop
 	if err != nil && !stopped {
 		if _, ok := err.(*LineError); ok {

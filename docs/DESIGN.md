@@ -3034,6 +3034,48 @@ in `authn.login_succeeded` and the user in the later records tie them.
 `TestSharedWriterProcesses` has four processes append 600 records at once
 and requires one chain with each record once.
 
+### Preallocating the active segment
+
+An append that grows the file makes its fsync commit more than the record:
+the file's new size and, when the record reaches a new block, that block's
+allocation, which on ext4 is a journal commit. With `audit.Options.Preallocate`
+the log grows the active segment's file ahead of its records, a step at a
+time (`fallocate`, or zeros written where the file system lacks it), so most
+appends write into space the file already has and their fsync commits the
+data alone (#105, step 3 of the added-latency work).
+
+The space after the last record is zeros, and every reader of a log's files
+(`VerifyFile`, `VerifyChain`, `Query`, shipping, proofs, the time indexes)
+takes the first NUL byte as the end of the records: JSON escapes a NUL, so
+no record holds one, and a NUL after part of a line makes that part a torn
+line, as the end of the file did before. `Verify` and `VerifyWith` read
+streams and keep their exact rules, so `authz audit verify` reads a
+never-rotated log with `VerifyFile`. `Open` checks under the lock that
+everything after the records (and after a torn line, which it cuts off) is
+zeros, and refuses a file with data behind them, since that is records
+hidden behind NUL bytes or damage; readers of a live log cannot make that
+check without racing the writer, so it is `Open`'s and the checkpoints'.
+A rotation cuts the old segment to its records before it gets its segment
+name, and `Close` cuts the active file to its records after reading what the
+other writers of a shared file appended, so a closed log ends with its last
+record as before; after a crash the zeros stay and the next `Open` takes
+them up. Writers of one file need not agree on the setting: each grows the
+file only when its next record would not fit, and a writer without it
+writes into another's space all the same. A failed `fallocate` only ends
+the saving: that `Log` appends past the end as before.
+
+Preallocation is only half of it on current kernels. Since Linux 6.13, a
+stat that asks for a file's times makes the next write take a fine-grained
+change time, which dirties the inode, so the fsync commits it after all.
+Every append to a shared file checks the file's size and whether the path
+still names it, so those checks use `statx` for the size and inode number
+alone (`stat_linux.go`). `BenchmarkAppendPreallocated` on the 4-vCPU test
+machine: 101 to 116 µs a durable append without preallocation, 58 to 68 µs
+with a 1 MiB step; with full stats the preallocated figure was the same as
+without. While a log is open with preallocation its file ends in zeros,
+which line tools such as `tail` show; `authz mcp` enabling it, and the end
+to end figures, are the next step.
+
 ### Segments
 
 A log that only grows is hard to ship, keep or prune, so `Options.Rotation`

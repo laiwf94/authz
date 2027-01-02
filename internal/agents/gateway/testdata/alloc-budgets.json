@@ -1,9 +1,9 @@
 {
   "server_discover": 80,
-  "tool_call_allowed": 183,
-  "tool_call_denied": 115,
-  "tool_call_hidden": 103,
-  "tool_call_pending_approval": 119,
+  "tool_call_allowed": 181,
+  "tool_call_denied": 114,
+  "tool_call_hidden": 102,
+  "tool_call_pending_approval": 118,
   "tool_call_unauthenticated": 65,
   "tools_list": 84
 }

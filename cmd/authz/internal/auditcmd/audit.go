@@ -314,19 +314,15 @@ func check(prog, path, head string, s *audit.Schemas, stdout, stderr io.Writer) 
 	var in string
 	if len(segs) == 0 && errors.Is(baseErr, os.ErrNotExist) {
 		// A log that was never rotated is the one file, checked and
-		// printed as toolgate did.
+		// printed as toolgate did. A running writer may have preallocated
+		// space after its records, which VerifyFile takes as the end.
 		f, err := os.Open(path)
 		if err != nil {
 			fmt.Fprintln(stderr, prog+":", err)
 			return cr, Usage
 		}
-		var res audit.Result
-		if s != nil {
-			res, err = audit.VerifyWith(f, s)
-		} else {
-			res, err = audit.Verify(f)
-		}
 		f.Close()
+		res, err := audit.VerifyFile(path, s)
 		if err != nil {
 			fmt.Fprintf(stdout, "FAIL %s: %v\n", path, err)
 			return cr, Failed

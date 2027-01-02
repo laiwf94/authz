@@ -154,6 +154,14 @@ type Log struct {
 	flushStop   chan struct{}
 	flushDone   chan struct{}
 	onSyncError func(error)
+
+	// Preallocation (prealloc.go): the step, the size this Log last
+	// knew the active file to have, how it grows a file, and why it
+	// stopped, if it did. Guarded by mu.
+	prealloc    int64
+	alloc       int64
+	allocate    func(f file, off, n int64) error
+	preallocErr error
 }
 
 // Options configures OpenWith.
@@ -202,6 +210,13 @@ type Options struct {
 	// records AppendDeferred wrote. The log is then unusable, as after
 	// any failed fsync: every later append fails with ErrBroken.
 	OnSyncError func(error)
+	// Preallocate, if set, grows the active segment's file ahead of its
+	// records in steps of this many bytes (MinPreallocate to
+	// MaxPreallocate; DefaultPreallocate is a good one), so an append's
+	// fsync commits its data without a new file size and new blocks (see
+	// prealloc.go). While the log is open its file ends in zeros after
+	// the last record; Close cuts them off.
+	Preallocate int64
 }
 
 // Open opens or creates the log at path. An existing log is verified first; a
@@ -236,6 +251,9 @@ func OpenWith(path string, o Options) (*Log, error) {
 	if o.Retention.Enabled() && o.Signer == nil {
 		return nil, errors.New("audit: retention needs a signing key: only segments an exported checkpoint covers are removed")
 	}
+	if err := checkPreallocate(o.Preallocate); err != nil {
+		return nil, err
+	}
 	f, err := openActive(path)
 	if err != nil {
 		return nil, err
@@ -256,7 +274,7 @@ func OpenWith(path string, o Options) (*Log, error) {
 			}
 		}
 	}
-	res, err := verifyFrom(f, true, nil, Result{Head: Genesis}, 0, each)
+	res, err := verifyFrom(f, readTorn|readTail, nil, Result{Head: Genesis}, 0, each)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("audit: %s failed verification: %w", path, err)
@@ -267,11 +285,33 @@ func OpenWith(path string, o Options) (*Log, error) {
 			return nil, err
 		}
 	}
-	if res.TornBytes > 0 {
+	// After the records and any torn line, only space a log preallocated:
+	// zeros to the end of the file.
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("audit: %w", err)
+	}
+	phys := fi.Size()
+	lines := 0
+	if res.First != 0 {
+		lines = int(res.Records - res.First + 1)
+	}
+	if err := checkTail(f, res.Size+res.TornBytes, phys, lines+1); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("audit: %s failed verification: %w", path, err)
+	}
+	// A torn line is cut off, and with it the space after it; so is
+	// unused space this writer will not use.
+	if res.TornBytes > 0 || (phys > res.Size && o.Preallocate == 0) {
 		if err := f.Truncate(res.Size); err != nil {
 			f.Close()
+			if res.TornBytes == 0 {
+				return nil, fmt.Errorf("audit: cutting unused space: %w", err)
+			}
 			return nil, fmt.Errorf("audit: cutting a torn final line: %w", err)
 		}
+		phys = res.Size
 	}
 	if _, err := f.Seek(res.Size, io.SeekStart); err != nil {
 		f.Close()
@@ -283,7 +323,7 @@ func OpenWith(path string, o Options) (*Log, error) {
 	}
 	l := &Log{f: f, seq: res.Records, head: res.Head, size: res.Size, synced: res.Size, now: now, sch: o.Schemas,
 		path: path, rot: o.Rotation, first: res.First, started: parseTime(res.FirstTime, now),
-		onSyncError: o.OnSyncError}
+		onSyncError: o.OnSyncError, prealloc: o.Preallocate, alloc: phys, allocate: allocateFile}
 	if canLock {
 		l.osf = f
 		// Under the lock no rotation of this file can be under way, so
@@ -448,14 +488,19 @@ func (l *Log) write(event string, env Envelope, data any) (int64, error) {
 	if len(line)+1 > MaxLineBytes {
 		return 0, fmt.Errorf("audit: record is larger than %d bytes", MaxLineBytes)
 	}
+	if l.prealloc > 0 {
+		l.grow(int64(len(line)) + 1)
+	}
 	if _, err := l.f.Write(append(line, '\n')); err != nil {
 		// Cut off whatever part was written so the chain stays valid; if that
 		// fails too, the end of the file is unknown and appends must stop.
+		// The cut takes any preallocated space with it.
 		if terr := l.f.Truncate(l.size); terr != nil {
 			l.broken = true
 		} else if _, serr := l.f.Seek(l.size, io.SeekStart); serr != nil {
 			l.broken = true
 		}
+		l.alloc = l.size
 		return 0, fmt.Errorf("audit: write: %w", err)
 	}
 	sum := sha256.Sum256(line)
@@ -480,18 +525,28 @@ func (l *Log) write(event string, env Envelope, data any) (int64, error) {
 // does. Records that do not continue the chain make the log unusable, like
 // a failed write.
 func (l *Log) catchUp() error {
-	fi, err := l.osf.Stat()
+	size, err := statSize(l.osf)
 	if err != nil {
 		l.broken = true
 		return fmt.Errorf("audit: %v: %w", err, ErrBroken)
 	}
-	size := fi.Size()
 	if size == l.size {
 		return nil
 	}
 	if size < l.size {
 		l.broken = true
 		return fmt.Errorf("audit: the file shrank from %d to %d bytes under this writer: %w", l.size, size, ErrBroken)
+	}
+	// The file is longer than this writer's records: either someone
+	// appended, or it is preallocated space (prealloc.go), which starts
+	// with a NUL byte where the next record would.
+	var next [1]byte
+	if _, err := l.osf.ReadAt(next[:], l.size); err != nil {
+		l.broken = true
+		return fmt.Errorf("audit: %v: %w", err, ErrBroken)
+	}
+	if next[0] == 0 {
+		return nil
 	}
 	start := Result{Records: l.seq, Head: l.head, Size: l.size, First: l.first}
 	// A failure breaks the log, so the tree may take in records of a
@@ -500,7 +555,7 @@ func (l *Log) catchUp() error {
 	if l.tree != nil {
 		each = func(_ uint64, line []byte, _ [sha256.Size]byte) { l.tree.AppendData(line) }
 	}
-	res, err := verifyFrom(io.NewSectionReader(l.osf, l.size, size-l.size), true, nil, start, l.lines(), each)
+	res, err := verifyFrom(io.NewSectionReader(l.osf, l.size, size-l.size), readTorn|readTail, nil, start, l.lines(), each)
 	if err != nil {
 		l.broken = true
 		return fmt.Errorf("audit: records another writer appended do not verify: %v: %w", err, ErrBroken)
@@ -510,6 +565,7 @@ func (l *Log) catchUp() error {
 			l.broken = true
 			return fmt.Errorf("audit: cutting a torn final line: %v: %w", err, ErrBroken)
 		}
+		l.alloc = res.Size
 	}
 	if _, err := l.f.Seek(res.Size, io.SeekStart); err != nil {
 		l.broken = true
@@ -614,6 +670,9 @@ func (l *Log) Close() error {
 	})
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.prealloc > 0 || l.alloc > l.size {
+		l.trimTail()
+	}
 	for _, o := range l.retired {
 		o.Close()
 	}
@@ -652,7 +711,11 @@ type LineError struct {
 func (e *LineError) Error() string { return fmt.Sprintf("line %d: %s", e.Line, e.Msg) }
 
 // Verify reads a whole log and checks every link of the chain.
-func Verify(r io.Reader) (Result, error) { return verify(r, false, nil) }
+//
+// Verify reads a stream of records, so a file that ends in space the log
+// preallocated (Options.Preallocate) fails here on its first NUL byte; use
+// VerifyFile or VerifyChain for a log's files.
+func Verify(r io.Reader) (Result, error) { return verify(r, 0, nil) }
 
 // VerifyWith is Verify that also checks every record's envelope and payload
 // against s: an unregistered event type or a payload that does not match its
@@ -661,11 +724,33 @@ func VerifyWith(r io.Reader, s *Schemas) (Result, error) {
 	if s == nil {
 		return Result{}, errors.New("audit: VerifyWith needs schemas")
 	}
-	return verify(r, false, s)
+	return verify(r, 0, s)
 }
 
-func verify(r io.Reader, allowTorn bool, s *Schemas) (Result, error) {
-	return verifyFrom(r, allowTorn, s, Result{Head: Genesis}, 0, nil)
+// VerifyFile is VerifyWith (Verify when s is nil) for one file a log
+// wrote: the space it preallocated after the last record ends the file
+// (see Options.Preallocate). It checks the file alone, so a later segment
+// verifies from its segment start record; VerifyChain checks the links.
+func VerifyFile(path string, s *Schemas) (Result, error) {
+	return verifyPath(path, s, nil)
+}
+
+// readMode says what a read of records accepts at the end of its input.
+type readMode uint8
+
+const (
+	// readTorn accepts an incomplete final line, one a writer has not
+	// finished or never will: Result.TornBytes counts it.
+	readTorn readMode = 1 << iota
+	// readTail ends the records at the first NUL byte: the space a log
+	// preallocates after its last record is zeros (Options.Preallocate).
+	// No record holds a NUL byte, because JSON escapes it. A NUL byte
+	// after part of a line makes that part an incomplete line.
+	readTail
+)
+
+func verify(r io.Reader, mode readMode, s *Schemas) (Result, error) {
+	return verifyFrom(r, mode, s, Result{Head: Genesis}, 0, nil)
 }
 
 // verifyFrom verifies records that continue the chain res describes: r
@@ -681,7 +766,7 @@ func verify(r io.Reader, allowTorn bool, s *Schemas) (Result, error) {
 // each, if set, is given every verified record in order: its sequence
 // number, its line without the newline (the caller may keep it) and the
 // line's hash.
-func verifyFrom(r io.Reader, allowTorn bool, s *Schemas, res Result, lines int, each func(uint64, []byte, [sha256.Size]byte)) (Result, error) {
+func verifyFrom(r io.Reader, mode readMode, s *Schemas, res Result, lines int, each func(uint64, []byte, [sha256.Size]byte)) (Result, error) {
 	var v visitor
 	if each != nil {
 		v = func(rec *Record, line []byte, sum [sha256.Size]byte) error {
@@ -689,7 +774,7 @@ func verifyFrom(r io.Reader, allowTorn bool, s *Schemas, res Result, lines int, 
 			return nil
 		}
 	}
-	return verifyRecords(r, allowTorn, s, res, lines, v)
+	return verifyRecords(r, mode, s, res, lines, v)
 }
 
 // visitor is given each verified record: the record, its line without the
@@ -699,15 +784,15 @@ type visitor func(rec *Record, line []byte, sum [sha256.Size]byte) error
 
 // verifyRecords is verifyFrom with a visitor that is given the decoded
 // record and may stop the read.
-func verifyRecords(r io.Reader, allowTorn bool, s *Schemas, res Result, lines int, each visitor) (Result, error) {
+func verifyRecords(r io.Reader, mode readMode, s *Schemas, res Result, lines int, each visitor) (Result, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	for n := lines + 1; ; n++ {
-		line, err := readLine(br)
+		line, err := readLineMode(br, mode&readTail != 0)
 		if err == io.EOF {
 			return res, nil
 		}
 		if err == errTorn {
-			if allowTorn {
+			if mode&readTorn != 0 {
 				res.TornBytes = int64(len(line))
 				return res, nil
 			}
@@ -769,12 +854,33 @@ func verifyRecords(r io.Reader, allowTorn bool, s *Schemas, res Result, lines in
 
 var errTorn = errors.New("torn line")
 
-// readLine returns one line without its newline, errTorn (with the partial
-// bytes) when the input ends mid-line, or an error for over-long lines.
-func readLine(br *bufio.Reader) ([]byte, error) {
+// readLine reads one line of a log's file: readLineMode with the
+// preallocated tail ending the records.
+func readLine(br *bufio.Reader) ([]byte, error) { return readLineMode(br, true) }
+
+// readLineMode returns one line without its newline, errTorn (with the
+// partial bytes) when the input ends mid-line, or an error for over-long
+// lines. With tail, a NUL byte ends the input where it stands: at the start
+// of a line it is the end (io.EOF), after part of one that part is torn.
+// Nothing after it is read, so a reader racing a writer that fills the
+// preallocated space sees what a reader racing an append always saw: the
+// records so far and perhaps part of the next.
+func readLineMode(br *bufio.Reader, tail bool) ([]byte, error) {
 	var buf []byte
 	for {
 		chunk, err := br.ReadSlice('\n')
+		if tail {
+			if i := bytes.IndexByte(chunk, 0); i >= 0 {
+				buf = append(buf, chunk[:i]...)
+				switch {
+				case len(buf) > MaxLineBytes:
+					return nil, fmt.Errorf("line longer than %d bytes", MaxLineBytes)
+				case len(buf) == 0:
+					return nil, io.EOF
+				}
+				return buf, errTorn
+			}
+		}
 		buf = append(buf, chunk...)
 		if len(buf) > MaxLineBytes {
 			return nil, fmt.Errorf("line longer than %d bytes", MaxLineBytes)

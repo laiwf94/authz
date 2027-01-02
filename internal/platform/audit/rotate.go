@@ -316,13 +316,11 @@ func openActive(path string) (*os.File, error) {
 	}
 }
 
-// movedAway reports whether path no longer names the file f.
+// movedAway reports whether path no longer names the file f. Every append
+// to a shared file asks, so it does not ask for the files' times
+// (stat_linux.go).
 func movedAway(f *os.File, path string) (bool, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		return false, fmt.Errorf("audit: %w", err)
-	}
-	pi, err := os.Stat(path)
+	same, err := samePath(f, path)
 	if errors.Is(err, os.ErrNotExist) {
 		// Between a crashed rotation's link and rename the path always
 		// exists, so nothing of ours removes it.
@@ -331,7 +329,7 @@ func movedAway(f *os.File, path string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("audit: %w", err)
 	}
-	return !os.SameFile(fi, pi), nil
+	return !same, nil
 }
 
 // nextPath is where a rotation writes the new active file before renaming it
@@ -545,11 +543,13 @@ func firstSeq(f *os.File) (uint64, error) {
 }
 
 // retire makes nf, holding size bytes, the active segment's file. The old
-// one is closed by the next syncTo, which may still be fsyncing it.
+// one is closed by the next syncTo, which may still be fsyncing it. The
+// new file's preallocated space, if another writer gave it some, is found
+// by the next grow.
 func (l *Log) retire(nf *os.File, size int64) {
 	l.retired = append(l.retired, l.f)
 	l.base += l.size
-	l.f, l.osf, l.size = nf, nf, size
+	l.f, l.osf, l.size, l.alloc = nf, nf, size, size
 }
 
 // rotate ends the active segment and starts the next with a segment start
@@ -559,6 +559,12 @@ func (l *Log) retire(nf *os.File, size int64) {
 func (l *Log) rotate(reason string) error {
 	if l.first == 0 {
 		return nil
+	}
+	// A segment name never holds preallocated space (prealloc.go). A
+	// failed cut leaves the segment as it was, like the other failures
+	// before the rename.
+	if err := l.cutToRecords(); err != nil {
+		return fmt.Errorf("audit: rotation: %w", err)
 	}
 	if err := l.f.Sync(); err != nil {
 		l.broken = true
@@ -764,5 +770,5 @@ func verifyPath(p string, s *Schemas, each func(uint64, []byte, [sha256.Size]byt
 		return Result{}, err
 	}
 	defer f.Close()
-	return verifyFrom(f, false, s, Result{Head: Genesis}, 0, each)
+	return verifyFrom(f, readTail, s, Result{Head: Genesis}, 0, each)
 }
