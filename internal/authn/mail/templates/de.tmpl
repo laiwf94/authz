@@ -1,0 +1,66 @@
+{{/* German. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Bestätigen Sie Ihre E-Mail-Adresse{{end}}
+{{define "verify_email.text"}}Hallo {{.Name}},
+
+um zu bestätigen, dass {{.Email}} die E-Mail-Adresse Ihres Kontos {{.Username}} ist, öffnen Sie diesen Link:
+
+{{.Link}}
+
+Der Link funktioniert einmal, bis {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Wenn Sie dieses Konto nicht erstellt haben, können Sie diese Nachricht ignorieren.
+{{end}}
+
+{{define "change_email.subject"}}Bestätigen Sie Ihre neue E-Mail-Adresse{{end}}
+{{define "change_email.text"}}Hallo {{.Name}},
+
+Sie haben darum gebeten, die E-Mail-Adresse Ihres Kontos {{.Username}} in {{.Email}} zu ändern. Öffnen Sie zur Bestätigung diesen Link:
+
+{{.Link}}
+
+Der Link funktioniert einmal, bis {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Wenn Sie das nicht angefordert haben, ignorieren Sie diese Nachricht; die Adresse bleibt dann unverändert.
+{{end}}
+
+{{define "email_changed.subject"}}Ihre E-Mail-Adresse wurde geändert{{end}}
+{{define "email_changed.text"}}Hallo,
+
+die E-Mail-Adresse Ihres Kontos {{.Username}} wurde am {{.At.Format "2006-01-02 15:04 UTC"}} von {{.Previous}} in {{.Email}} geändert.
+
+Wenn Sie diese Änderung nicht vorgenommen haben, wenden Sie sich sofort an Ihre Administration.
+{{end}}
+
+{{define "password_reset.subject"}}Setzen Sie Ihr Passwort zurück{{end}}
+{{define "password_reset.text"}}Hallo {{.Name}},
+
+jemand hat angefordert, das Passwort Ihres Kontos {{.Username}} zurückzusetzen. Um ein neues Passwort zu wählen, öffnen Sie diesen Link:
+
+{{.Link}}
+
+Der Link funktioniert einmal, bis {{.Expires.Format "2006-01-02 15:04 UTC"}}. Wenn Sie ein neues Passwort wählen, werden Sie überall abgemeldet.
+
+Wenn Sie das nicht angefordert haben, ignorieren Sie diese Nachricht; Ihr Passwort wurde nicht geändert.
+{{end}}
+
+{{define "magic_link.subject"}}Ihr Anmeldelink{{end}}
+{{define "magic_link.text"}}Hallo {{.Name}},
+
+um sich bei Ihrem Konto {{.Username}} anzumelden, öffnen Sie diesen Link:
+
+{{.Link}}
+
+Der Link funktioniert einmal, bis {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Wenn Sie keine Anmeldung angefordert haben, ignorieren Sie diese Nachricht. Nur wer Zugriff auf dieses Postfach hat, kann sich damit anmelden.
+{{end}}
+
+{{define "password_changed.subject"}}Ihr Passwort wurde geändert{{end}}
+{{define "password_changed.text"}}Hallo,
+
+das Passwort Ihres Kontos {{.Username}} wurde am {{.At.Format "2006-01-02 15:04 UTC"}} über einen Link zum Zurücksetzen geändert, und alle Sitzungen des Kontos wurden abgemeldet.
+
+Wenn Sie diese Änderung nicht vorgenommen haben, wenden Sie sich sofort an Ihre Administration.
+{{end}}

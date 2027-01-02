@@ -1,0 +1,66 @@
+{{/* Chinese (Simplified). Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}确认您的电子邮件地址{{end}}
+{{define "verify_email.text"}}{{.Name}}，您好：
+
+要确认 {{.Email}} 是您的账户 {{.Username}} 的电子邮件地址，请打开以下链接：
+
+{{.Link}}
+
+该链接只能使用一次，有效期至 {{.Expires.Format "2006-01-02 15:04 UTC"}}。
+
+如果您没有创建此账户，可以忽略此邮件。
+{{end}}
+
+{{define "change_email.subject"}}确认您的新电子邮件地址{{end}}
+{{define "change_email.text"}}{{.Name}}，您好：
+
+您请求将账户 {{.Username}} 的电子邮件地址更改为 {{.Email}}。要确认，请打开以下链接：
+
+{{.Link}}
+
+该链接只能使用一次，有效期至 {{.Expires.Format "2006-01-02 15:04 UTC"}}。
+
+如果这不是您的请求，请忽略此邮件，地址不会更改。
+{{end}}
+
+{{define "email_changed.subject"}}您的电子邮件地址已更改{{end}}
+{{define "email_changed.text"}}您好：
+
+您的账户 {{.Username}} 的电子邮件地址已于 {{.At.Format "2006-01-02 15:04 UTC"}} 从 {{.Previous}} 更改为 {{.Email}}。
+
+如果这不是您本人所为，请立即告知您的管理员。
+{{end}}
+
+{{define "password_reset.subject"}}重置您的密码{{end}}
+{{define "password_reset.text"}}{{.Name}}，您好：
+
+有人请求重置您的账户 {{.Username}} 的密码。要设置新密码，请打开以下链接：
+
+{{.Link}}
+
+该链接只能使用一次，有效期至 {{.Expires.Format "2006-01-02 15:04 UTC"}}。设置新密码后，您将在所有设备上退出登录。
+
+如果这不是您的请求，请忽略此邮件；您的密码没有更改。
+{{end}}
+
+{{define "magic_link.subject"}}您的登录链接{{end}}
+{{define "magic_link.text"}}{{.Name}}，您好：
+
+要登录您的账户 {{.Username}}，请打开以下链接：
+
+{{.Link}}
+
+该链接只能使用一次，有效期至 {{.Expires.Format "2006-01-02 15:04 UTC"}}。
+
+如果您没有请求登录，请忽略此邮件。只有此邮箱的持有人才能用它登录。
+{{end}}
+
+{{define "password_changed.subject"}}您的密码已更改{{end}}
+{{define "password_changed.text"}}您好：
+
+您的账户 {{.Username}} 的密码已于 {{.At.Format "2006-01-02 15:04 UTC"}} 通过重置链接更改，该账户的所有会话均已退出登录。
+
+如果这不是您本人所为，请立即告知您的管理员。
+{{end}}

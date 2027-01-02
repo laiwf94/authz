@@ -1,0 +1,66 @@
+{{/* Swedish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Bekräfta din e-postadress{{end}}
+{{define "verify_email.text"}}Hej {{.Name}},
+
+Öppna den här länken för att bekräfta att {{.Email}} är e-postadressen till ditt konto {{.Username}}:
+
+{{.Link}}
+
+Länken fungerar en gång, fram till {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Om du inte har skapat det här kontot kan du bortse från meddelandet.
+{{end}}
+
+{{define "change_email.subject"}}Bekräfta din nya e-postadress{{end}}
+{{define "change_email.text"}}Hej {{.Name}},
+
+Du har bett om att ändra e-postadressen till ditt konto {{.Username}} till {{.Email}}. Öppna den här länken för att bekräfta:
+
+{{.Link}}
+
+Länken fungerar en gång, fram till {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Om du inte har bett om detta kan du bortse från meddelandet, så ändras inte adressen.
+{{end}}
+
+{{define "email_changed.subject"}}Din e-postadress har ändrats{{end}}
+{{define "email_changed.text"}}Hej,
+
+E-postadressen till ditt konto {{.Username}} ändrades från {{.Previous}} till {{.Email}} den {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Om det inte var du som gjorde ändringen ska du genast kontakta din administratör.
+{{end}}
+
+{{define "password_reset.subject"}}Återställ ditt lösenord{{end}}
+{{define "password_reset.text"}}Hej {{.Name}},
+
+Någon har bett om att återställa lösenordet till ditt konto {{.Username}}. Öppna den här länken för att välja ett nytt lösenord:
+
+{{.Link}}
+
+Länken fungerar en gång, fram till {{.Expires.Format "2006-01-02 15:04 UTC"}}. När du väljer ett nytt lösenord loggas du ut överallt.
+
+Om du inte har bett om detta kan du bortse från meddelandet; ditt lösenord har inte ändrats.
+{{end}}
+
+{{define "magic_link.subject"}}Din inloggningslänk{{end}}
+{{define "magic_link.text"}}Hej {{.Name}},
+
+Öppna den här länken för att logga in på ditt konto {{.Username}}:
+
+{{.Link}}
+
+Länken fungerar en gång, fram till {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Om du inte har bett om att logga in kan du bortse från meddelandet. Bara den som har tillgång till den här brevlådan kan logga in med länken.
+{{end}}
+
+{{define "password_changed.subject"}}Ditt lösenord har ändrats{{end}}
+{{define "password_changed.text"}}Hej,
+
+Lösenordet till ditt konto {{.Username}} ändrades med en återställningslänk den {{.At.Format "2006-01-02 15:04 UTC"}}, och alla sessioner för kontot loggades ut.
+
+Om det inte var du som gjorde ändringen ska du genast kontakta din administratör.
+{{end}}

@@ -50,6 +50,9 @@
 //	                        none (loopback only), WICKET_SMTP_USERNAME and
 //	                        WICKET_SMTP_PASSWORD sign in; WICKET_DKIM_DOMAIN,
 //	                        WICKET_DKIM_SELECTOR and WICKET_DKIM_KEY_FILE sign each message
+//	WICKET_MAIL_TEMPLATES   a directory of overrides of those emails' templates, and
+//	WICKET_MAIL_LANGUAGE    their language when the reader asks for none of the 20 built
+//	                        in (docs/DIRECTORY.md, "Email templates and languages")
 //	WICKET_AUDIT_LOG        the platform's hash-chained audit log; empty writes audit
 //	                        events to the JSON log only
 //	WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
@@ -213,6 +216,10 @@ else comes from the environment:
   WICKET_SMTP_USERNAME    with WICKET_SMTP_PASSWORD, signs in with AUTH PLAIN over TLS
   WICKET_DKIM_DOMAIN      with WICKET_DKIM_SELECTOR and WICKET_DKIM_KEY_FILE (a PEM RSA
                           or Ed25519 key), signs each queued email with DKIM
+  WICKET_MAIL_TEMPLATES   directory of overrides of those emails' templates: <lang>.tmpl
+                          for every tenant, <tenant>/<lang>.tmpl for one
+  WICKET_MAIL_LANGUAGE    their language when neither the account's locale nor the
+                          request's Accept-Language is one of the 20 built in (default en)
   WICKET_AUDIT_LOG        hash-chained audit log file; empty writes audit events to the log only
   WICKET_AUDIT_ROTATE_BYTES  start a new segment of WICKET_AUDIT_LOG once it holds this
                           many bytes (at least 4096; default 0, no limit)
@@ -363,31 +370,33 @@ func subcommand(name string, out io.Writer) error {
 }
 
 type settings struct {
-	configPath  string
-	addr        string
-	adminAddr   string
-	adminToken  string
-	cookieKeys  [][]byte
-	sessionFile string
-	dataDir     string // WICKET_DATA_DIR: the tenant registry and sessions in a disk store
-	auditLog    string
-	auditRot    audit.Rotation // WICKET_AUDIT_ROTATE_BYTES and _AGE
-	auditShip   part.AuditShip // WICKET_AUDIT_SHIP_*
-	signingKeys []string
-	keysFile    string      // WICKET_KEYS_FILE: cookies and upstream tokens on its rings
-	cookiePol   keys.Policy // WICKET_COOKIE_ROTATE_EVERY and _OVERLAP
-	signingPol  keys.Policy // WICKET_SIGNING_ROTATE_EVERY and _OVERLAP
-	clientPol   keys.Policy // WICKET_CLIENT_ROTATE_EVERY and _OVERLAP
-	trusted     []netip.Prefix
-	loginRate   int
-	logLevel    slog.Level
-	http        httpserver.Options // WICKET_TLS_* and WICKET_DRAIN_*
-	follow      string             // WICKET_FOLLOW: the leader's public base URL; set on a follower
-	replKeys    []string           // WICKET_REPLICATION_KEYS: the keys followers present; a follower presents the first
-	maxLag      time.Duration      // WICKET_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
-	mailDir     string             // WICKET_MAIL_DIR: the pickup directory of emails to directory users
-	mailFrom    string             // WICKET_MAIL_FROM: their From address
-	smtp        smtpSettings       // WICKET_SMTP_* and WICKET_DKIM_*: the submission server that delivers them instead
+	configPath    string
+	addr          string
+	adminAddr     string
+	adminToken    string
+	cookieKeys    [][]byte
+	sessionFile   string
+	dataDir       string // WICKET_DATA_DIR: the tenant registry and sessions in a disk store
+	auditLog      string
+	auditRot      audit.Rotation // WICKET_AUDIT_ROTATE_BYTES and _AGE
+	auditShip     part.AuditShip // WICKET_AUDIT_SHIP_*
+	signingKeys   []string
+	keysFile      string      // WICKET_KEYS_FILE: cookies and upstream tokens on its rings
+	cookiePol     keys.Policy // WICKET_COOKIE_ROTATE_EVERY and _OVERLAP
+	signingPol    keys.Policy // WICKET_SIGNING_ROTATE_EVERY and _OVERLAP
+	clientPol     keys.Policy // WICKET_CLIENT_ROTATE_EVERY and _OVERLAP
+	trusted       []netip.Prefix
+	loginRate     int
+	logLevel      slog.Level
+	http          httpserver.Options // WICKET_TLS_* and WICKET_DRAIN_*
+	follow        string             // WICKET_FOLLOW: the leader's public base URL; set on a follower
+	replKeys      []string           // WICKET_REPLICATION_KEYS: the keys followers present; a follower presents the first
+	maxLag        time.Duration      // WICKET_FOLLOW_MAX_LAG: how far behind a follower may be before /readyz fails; 0 is no limit
+	mailDir       string             // WICKET_MAIL_DIR: the pickup directory of emails to directory users
+	mailFrom      string             // WICKET_MAIL_FROM: their From address
+	smtp          smtpSettings       // WICKET_SMTP_* and WICKET_DKIM_*: the submission server that delivers them instead
+	mailTemplates string             // WICKET_MAIL_TEMPLATES: a directory of overrides of the emails' templates
+	mailLanguage  string             // WICKET_MAIL_LANGUAGE: the emails' language when the reader asks for none they have
 }
 
 // replicationError is the first replication problem, named by its
@@ -504,6 +513,9 @@ func loadSettings(getenv func(string) string) (settings, error) {
 		return s, err
 	}
 	if s.mailDir, s.mailFrom, s.smtp, err = mailFromEnv(getenv); err != nil {
+		return s, err
+	}
+	if s.mailTemplates, s.mailLanguage, err = templatesFromEnv(getenv, s.mailDir != "" || s.smtp.addr != ""); err != nil {
 		return s, err
 	}
 	s.follow = strings.TrimSpace(getenv("WICKET_FOLLOW"))
@@ -735,6 +747,9 @@ func serveIn(ctx context.Context, h part.Host, getenv func(string) string, path 
 		return err
 	}
 	if err := stored.openEmails(cookies, clk, st.mailDir, st.mailFrom, st.smtp, log); err != nil {
+		return err
+	}
+	if err := stored.useTemplates(st.mailTemplates, st.mailLanguage); err != nil {
 		return err
 	}
 	sessions := stored.sessions

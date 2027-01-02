@@ -1,0 +1,66 @@
+{{/* French. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Confirmez votre adresse e-mail{{end}}
+{{define "verify_email.text"}}Bonjour {{.Name}},
+
+Pour confirmer que {{.Email}} est l'adresse e-mail de votre compte {{.Username}}, ouvrez ce lien :
+
+{{.Link}}
+
+Le lien ne fonctionne qu'une fois, jusqu'au {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si vous n'avez pas créé ce compte, vous pouvez ignorer ce message.
+{{end}}
+
+{{define "change_email.subject"}}Confirmez votre nouvelle adresse e-mail{{end}}
+{{define "change_email.text"}}Bonjour {{.Name}},
+
+Vous avez demandé à remplacer l'adresse e-mail de votre compte {{.Username}} par {{.Email}}. Pour confirmer, ouvrez ce lien :
+
+{{.Link}}
+
+Le lien ne fonctionne qu'une fois, jusqu'au {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si vous n'êtes pas à l'origine de cette demande, ignorez ce message : l'adresse ne changera pas.
+{{end}}
+
+{{define "email_changed.subject"}}Votre adresse e-mail a été modifiée{{end}}
+{{define "email_changed.text"}}Bonjour,
+
+L'adresse e-mail de votre compte {{.Username}} a été remplacée, de {{.Previous}} par {{.Email}}, le {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Si vous n'êtes pas à l'origine de ce changement, prévenez immédiatement votre administrateur.
+{{end}}
+
+{{define "password_reset.subject"}}Réinitialisez votre mot de passe{{end}}
+{{define "password_reset.text"}}Bonjour {{.Name}},
+
+Quelqu'un a demandé la réinitialisation du mot de passe de votre compte {{.Username}}. Pour choisir un nouveau mot de passe, ouvrez ce lien :
+
+{{.Link}}
+
+Le lien ne fonctionne qu'une fois, jusqu'au {{.Expires.Format "2006-01-02 15:04 UTC"}}. Choisir un nouveau mot de passe vous déconnecte partout.
+
+Si vous n'êtes pas à l'origine de cette demande, ignorez ce message ; votre mot de passe n'a pas changé.
+{{end}}
+
+{{define "magic_link.subject"}}Votre lien de connexion{{end}}
+{{define "magic_link.text"}}Bonjour {{.Name}},
+
+Pour vous connecter à votre compte {{.Username}}, ouvrez ce lien :
+
+{{.Link}}
+
+Le lien ne fonctionne qu'une fois, jusqu'au {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si vous n'avez pas demandé à vous connecter, ignorez ce message. Seul le titulaire de cette boîte aux lettres peut se connecter avec ce lien.
+{{end}}
+
+{{define "password_changed.subject"}}Votre mot de passe a été modifié{{end}}
+{{define "password_changed.text"}}Bonjour,
+
+Le mot de passe de votre compte {{.Username}} a été modifié avec un lien de réinitialisation le {{.At.Format "2006-01-02 15:04 UTC"}}, et toutes les sessions du compte ont été fermées.
+
+Si vous n'êtes pas à l'origine de ce changement, prévenez immédiatement votre administrateur.
+{{end}}

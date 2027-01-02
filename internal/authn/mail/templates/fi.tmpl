@@ -1,0 +1,66 @@
+{{/* Finnish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Vahvista sähköpostiosoitteesi{{end}}
+{{define "verify_email.text"}}Hei {{.Name}},
+
+Vahvista, että {{.Email}} on tilisi {{.Username}} sähköpostiosoite, avaamalla tämä linkki:
+
+{{.Link}}
+
+Linkki toimii kerran ja on voimassa {{.Expires.Format "2006-01-02 15:04 UTC"}} asti.
+
+Jos et luonut tätä tiliä, voit jättää tämän viestin huomiotta.
+{{end}}
+
+{{define "change_email.subject"}}Vahvista uusi sähköpostiosoitteesi{{end}}
+{{define "change_email.text"}}Hei {{.Name}},
+
+Pyysit vaihtamaan tilisi {{.Username}} sähköpostiosoitteeksi {{.Email}}. Vahvista vaihto avaamalla tämä linkki:
+
+{{.Link}}
+
+Linkki toimii kerran ja on voimassa {{.Expires.Format "2006-01-02 15:04 UTC"}} asti.
+
+Jos et pyytänyt tätä, jätä viesti huomiotta, niin osoite ei muutu.
+{{end}}
+
+{{define "email_changed.subject"}}Sähköpostiosoitteesi on vaihdettu{{end}}
+{{define "email_changed.text"}}Hei,
+
+Tilisi {{.Username}} sähköpostiosoite vaihdettiin osoitteesta {{.Previous}} osoitteeseen {{.Email}} ({{.At.Format "2006-01-02 15:04 UTC"}}).
+
+Jos et tehnyt tätä muutosta, ilmoita asiasta heti ylläpitäjällesi.
+{{end}}
+
+{{define "password_reset.subject"}}Vaihda salasanasi{{end}}
+{{define "password_reset.text"}}Hei {{.Name}},
+
+Joku pyysi tilisi {{.Username}} salasanan nollaamista. Valitse uusi salasana avaamalla tämä linkki:
+
+{{.Link}}
+
+Linkki toimii kerran ja on voimassa {{.Expires.Format "2006-01-02 15:04 UTC"}} asti. Kun valitset uuden salasanan, sinut kirjataan ulos kaikkialta.
+
+Jos et pyytänyt tätä, jätä viesti huomiotta; salasanaasi ei ole muutettu.
+{{end}}
+
+{{define "magic_link.subject"}}Kirjautumislinkkisi{{end}}
+{{define "magic_link.text"}}Hei {{.Name}},
+
+Kirjaudu tilillesi {{.Username}} avaamalla tämä linkki:
+
+{{.Link}}
+
+Linkki toimii kerran ja on voimassa {{.Expires.Format "2006-01-02 15:04 UTC"}} asti.
+
+Jos et pyytänyt kirjautumista, jätä viesti huomiotta. Linkillä voi kirjautua vain tämän postilaatikon haltija.
+{{end}}
+
+{{define "password_changed.subject"}}Salasanasi on vaihdettu{{end}}
+{{define "password_changed.text"}}Hei,
+
+Tilisi {{.Username}} salasana vaihdettiin nollauslinkillä ({{.At.Format "2006-01-02 15:04 UTC"}}), ja kaikki tilin istunnot kirjattiin ulos.
+
+Jos et tehnyt tätä muutosta, ilmoita asiasta heti ylläpitäjällesi.
+{{end}}

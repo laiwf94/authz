@@ -72,7 +72,11 @@ The main image (the root `Dockerfile`) contains the same binary, so
   and `WICKET_SMTP_PASSWORD` (or `WICKET_SMTP_PASSWORD_FILE`), delivers
   them to a submission server from a queue in the store instead, signed
   with DKIM when `WICKET_DKIM_DOMAIN`, `WICKET_DKIM_SELECTOR` and
-  `WICKET_DKIM_KEY_FILE` are set ("Email delivery" in docs/DIRECTORY.md). Another is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
+  `WICKET_DKIM_KEY_FILE` are set ("Email delivery" in docs/DIRECTORY.md). `WICKET_MAIL_TEMPLATES`
+  names a directory of overrides of those emails' templates, for every
+  tenant or for one, and `WICKET_MAIL_LANGUAGE` the language they are
+  written in when neither the account nor the request asks for one of the
+  20 built in ("Email templates and languages" in docs/DIRECTORY.md). Another is new and optional: `WICKET_AUDIT_LOG` names a file for the platform's
   hash-chained audit log, which then also receives every audit event as a
   typed record (see "One audit log" in docs/DESIGN.md), and with it
   `WICKET_AUDIT_ROTATE_BYTES` and `WICKET_AUDIT_ROTATE_AGE` cut that log

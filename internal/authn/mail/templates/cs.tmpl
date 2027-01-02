@@ -1,0 +1,66 @@
+{{/* Czech. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Potvrďte svou e-mailovou adresu{{end}}
+{{define "verify_email.text"}}Dobrý den, {{.Name}},
+
+pro potvrzení, že {{.Email}} je e-mailová adresa vašeho účtu {{.Username}}, otevřete tento odkaz:
+
+{{.Link}}
+
+Odkaz funguje jednou, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Pokud jste tento účet nevytvořili, můžete tuto zprávu ignorovat.
+{{end}}
+
+{{define "change_email.subject"}}Potvrďte svou novou e-mailovou adresu{{end}}
+{{define "change_email.text"}}Dobrý den, {{.Name}},
+
+požádali jste o změnu e-mailové adresy vašeho účtu {{.Username}} na {{.Email}}. Pro potvrzení otevřete tento odkaz:
+
+{{.Link}}
+
+Odkaz funguje jednou, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Pokud jste o to nežádali, tuto zprávu ignorujte a adresa se nezmění.
+{{end}}
+
+{{define "email_changed.subject"}}Vaše e-mailová adresa byla změněna{{end}}
+{{define "email_changed.text"}}Dobrý den,
+
+e-mailová adresa vašeho účtu {{.Username}} byla změněna z {{.Previous}} na {{.Email}} ({{.At.Format "2006-01-02 15:04 UTC"}}).
+
+Pokud jste tuto změnu neprovedli, ihned informujte svého správce.
+{{end}}
+
+{{define "password_reset.subject"}}Obnovte své heslo{{end}}
+{{define "password_reset.text"}}Dobrý den, {{.Name}},
+
+někdo požádal o obnovení hesla k vašemu účtu {{.Username}}. Nové heslo zvolíte po otevření tohoto odkazu:
+
+{{.Link}}
+
+Odkaz funguje jednou, do {{.Expires.Format "2006-01-02 15:04 UTC"}}. Zvolením nového hesla budete všude odhlášeni.
+
+Pokud jste o to nežádali, tuto zprávu ignorujte; vaše heslo se nezměnilo.
+{{end}}
+
+{{define "magic_link.subject"}}Váš odkaz pro přihlášení{{end}}
+{{define "magic_link.text"}}Dobrý den, {{.Name}},
+
+pro přihlášení k vašemu účtu {{.Username}} otevřete tento odkaz:
+
+{{.Link}}
+
+Odkaz funguje jednou, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Pokud jste o přihlášení nežádali, tuto zprávu ignorujte. Přihlásit se jím může jen ten, kdo má přístup k této schránce.
+{{end}}
+
+{{define "password_changed.subject"}}Vaše heslo bylo změněno{{end}}
+{{define "password_changed.text"}}Dobrý den,
+
+heslo k vašemu účtu {{.Username}} bylo změněno pomocí odkazu pro obnovení ({{.At.Format "2006-01-02 15:04 UTC"}}) a všechny relace účtu byly odhlášeny.
+
+Pokud jste tuto změnu neprovedli, ihned informujte svého správce.
+{{end}}

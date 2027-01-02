@@ -522,6 +522,67 @@ Ed25519 key it is the 32 raw bytes of the public key. The
 canonicalization and hashing are tested against the example signatures
 of RFC 8463, appendix A, for both algorithms.
 
+## Email templates and languages
+
+Every email to a directory user is written from a template in
+`internal/authn/mail/templates`, one file per language with a subject
+and a plain-text body for each kind of message: `verify_email`,
+`change_email`, `email_changed`, `password_reset`, `magic_link` and
+`password_changed`. There are 20 built-in languages: Arabic (`ar`), Czech
+(`cs`), Danish (`da`), German (`de`), English (`en`), Spanish (`es`),
+Finnish (`fi`), French (`fr`), Indonesian (`id`), Italian (`it`),
+Japanese (`ja`), Korean (`ko`), Norwegian Bokmål (`nb`), Dutch (`nl`),
+Polish (`pl`), Portuguese (`pt`), Russian (`ru`), Swedish (`sv`),
+Turkish (`tr`) and Simplified Chinese (`zh`). A test writes every kind
+in every language and checks that each names the account, the addresses,
+the link and when it expires, or for a notice the time of the change,
+and that it is not the English text.
+
+**Which language.** A message is written in the first language that
+fits of: the account's `locale` attribute (a language tag such as
+`pt-BR`, as OpenID Connect's claim of that name), then the languages the
+request that causes the message accepts (its `Accept-Language`, by
+quality), then `WICKET_MAIL_LANGUAGE` (`mail_language`), `en` by
+default, which must be a built-in language. A tag fits a language the
+templates have exactly or once subtags are cut from its end (`de-CH`
+takes `de`, `zh-Hans-CN` takes `zh`), as RFC 4647's lookup does. Dates
+are in UTC; English writes them as `9 Jul 2031 13:45 UTC`, the others as
+`2031-07-09 13:45 UTC`.
+
+**Overrides.** `WICKET_MAIL_TEMPLATES` (`mail_templates`) names a
+directory of templates that replace built-in ones, block by block:
+
+```
+templates/
+  en.tmpl          every tenant, in English
+  pt-BR.tmpl       every tenant, in a language not built in
+  acme/de.tmpl     tenant acme only, in German
+```
+
+A file defines any of the blocks `<kind>.subject` and `<kind>.text` with
+Go's `text/template` and nothing else; whatever it leaves out comes from
+the next layer: the file for every tenant, then the built-in template of
+its language, then that of `mail_language` (for a language that is not
+built in). For example, to put the product's name in the verification
+subject for every tenant:
+
+```
+{{define "verify_email.subject"}}Confirm your email address for Example{{end}}
+```
+
+A template sees `.Name` (the display name, or the username),
+`.Username`, `.Email` (the address the message goes to; for a change of
+address, the new one), `.Previous` (`email_changed`: the old address),
+`.Link`, `.Expires` and `.At` (times, written with `.Format`, such as
+`{{.Expires.Format "2006-01-02 15:04 UTC"}}`). The text is plain text:
+nothing is escaped, and the subject must be one line. Every template is
+written once with sample data when the gateway starts, so a file with an
+unknown block, a field that does not exist, text outside a block, a
+subject of more than one line, a name that is not a language tag or a
+directory that is not named for a tenant stops the start with the file
+and the reason, and never a message. The directory is read at start: a
+change applies on restart.
+
 ## Cost of a sign-in
 
 New passwords are hashed with argon2id. A tenant that has not chosen its

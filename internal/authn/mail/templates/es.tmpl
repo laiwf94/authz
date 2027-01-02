@@ -1,0 +1,66 @@
+{{/* Spanish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Confirma tu dirección de correo electrónico{{end}}
+{{define "verify_email.text"}}Hola, {{.Name}}:
+
+Para confirmar que {{.Email}} es la dirección de correo electrónico de tu cuenta {{.Username}}, abre este enlace:
+
+{{.Link}}
+
+El enlace funciona una sola vez, hasta el {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si no creaste esta cuenta, puedes ignorar este mensaje.
+{{end}}
+
+{{define "change_email.subject"}}Confirma tu nueva dirección de correo electrónico{{end}}
+{{define "change_email.text"}}Hola, {{.Name}}:
+
+Pediste cambiar la dirección de correo electrónico de tu cuenta {{.Username}} a {{.Email}}. Para confirmarlo, abre este enlace:
+
+{{.Link}}
+
+El enlace funciona una sola vez, hasta el {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si no lo pediste, ignora este mensaje y la dirección no cambiará.
+{{end}}
+
+{{define "email_changed.subject"}}Se cambió tu dirección de correo electrónico{{end}}
+{{define "email_changed.text"}}Hola:
+
+La dirección de correo electrónico de tu cuenta {{.Username}} se cambió de {{.Previous}} a {{.Email}} el {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Si no hiciste este cambio, avisa de inmediato a tu administrador.
+{{end}}
+
+{{define "password_reset.subject"}}Restablece tu contraseña{{end}}
+{{define "password_reset.text"}}Hola, {{.Name}}:
+
+Alguien pidió restablecer la contraseña de tu cuenta {{.Username}}. Para elegir una contraseña nueva, abre este enlace:
+
+{{.Link}}
+
+El enlace funciona una sola vez, hasta el {{.Expires.Format "2006-01-02 15:04 UTC"}}. Al elegir una contraseña nueva se cerrarán todas tus sesiones.
+
+Si no lo pediste, ignora este mensaje; tu contraseña no ha cambiado.
+{{end}}
+
+{{define "magic_link.subject"}}Tu enlace de inicio de sesión{{end}}
+{{define "magic_link.text"}}Hola, {{.Name}}:
+
+Para iniciar sesión en tu cuenta {{.Username}}, abre este enlace:
+
+{{.Link}}
+
+El enlace funciona una sola vez, hasta el {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Si no pediste iniciar sesión, ignora este mensaje. Solo quien tenga acceso a este buzón puede iniciar sesión con él.
+{{end}}
+
+{{define "password_changed.subject"}}Se cambió tu contraseña{{end}}
+{{define "password_changed.text"}}Hola:
+
+La contraseña de tu cuenta {{.Username}} se cambió con un enlace de restablecimiento el {{.At.Format "2006-01-02 15:04 UTC"}}, y se cerraron todas las sesiones de la cuenta.
+
+Si no hiciste este cambio, avisa de inmediato a tu administrador.
+{{end}}

@@ -39,6 +39,9 @@ type DirectoryLogin struct {
 	// Mail delivers the links, from the address MailFrom.
 	Mail     mail.Sender
 	MailFrom string
+	// Templates write the messages, in the language the account names or
+	// the request accepts; nil is mail.Builtin().
+	Templates *mail.Templates
 }
 
 func (d *DirectoryLogin) valid() bool {

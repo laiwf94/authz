@@ -1,0 +1,66 @@
+{{/* Dutch. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Bevestig je e-mailadres{{end}}
+{{define "verify_email.text"}}Hallo {{.Name}},
+
+Om te bevestigen dat {{.Email}} het e-mailadres van je account {{.Username}} is, open je deze link:
+
+{{.Link}}
+
+De link werkt één keer, tot {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Heb je dit account niet aangemaakt, dan kun je dit bericht negeren.
+{{end}}
+
+{{define "change_email.subject"}}Bevestig je nieuwe e-mailadres{{end}}
+{{define "change_email.text"}}Hallo {{.Name}},
+
+Je hebt gevraagd het e-mailadres van je account {{.Username}} te wijzigen in {{.Email}}. Open deze link om dat te bevestigen:
+
+{{.Link}}
+
+De link werkt één keer, tot {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Heb je dit niet gevraagd, negeer dan dit bericht; het adres verandert dan niet.
+{{end}}
+
+{{define "email_changed.subject"}}Je e-mailadres is gewijzigd{{end}}
+{{define "email_changed.text"}}Hallo,
+
+Het e-mailadres van je account {{.Username}} is op {{.At.Format "2006-01-02 15:04 UTC"}} gewijzigd van {{.Previous}} in {{.Email}}.
+
+Heb je deze wijziging niet zelf gedaan, laat het dan meteen je beheerder weten.
+{{end}}
+
+{{define "password_reset.subject"}}Stel je wachtwoord opnieuw in{{end}}
+{{define "password_reset.text"}}Hallo {{.Name}},
+
+Iemand heeft gevraagd het wachtwoord van je account {{.Username}} opnieuw in te stellen. Open deze link om een nieuw wachtwoord te kiezen:
+
+{{.Link}}
+
+De link werkt één keer, tot {{.Expires.Format "2006-01-02 15:04 UTC"}}. Als je een nieuw wachtwoord kiest, word je overal afgemeld.
+
+Heb je dit niet gevraagd, negeer dan dit bericht; je wachtwoord is niet gewijzigd.
+{{end}}
+
+{{define "magic_link.subject"}}Je aanmeldlink{{end}}
+{{define "magic_link.text"}}Hallo {{.Name}},
+
+Open deze link om je aan te melden bij je account {{.Username}}:
+
+{{.Link}}
+
+De link werkt één keer, tot {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Heb je niet gevraagd om je aan te melden, negeer dan dit bericht. Alleen wie toegang heeft tot deze mailbox kan zich ermee aanmelden.
+{{end}}
+
+{{define "password_changed.subject"}}Je wachtwoord is gewijzigd{{end}}
+{{define "password_changed.text"}}Hallo,
+
+Het wachtwoord van je account {{.Username}} is op {{.At.Format "2006-01-02 15:04 UTC"}} gewijzigd met een herstellink, en alle sessies van het account zijn afgemeld.
+
+Heb je deze wijziging niet zelf gedaan, laat het dan meteen je beheerder weten.
+{{end}}

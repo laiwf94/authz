@@ -1,0 +1,67 @@
+{{/* Korean. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}이메일 주소를 확인하세요{{end}}
+{{define "verify_email.text"}}{{.Name}} 님, 안녕하세요.
+
+계정 {{.Username}}의 이메일 주소가 {{.Email}}인지 확인하려면 다음 링크를 여세요.
+
+{{.Link}}
+
+이 링크는 {{.Expires.Format "2006-01-02 15:04 UTC"}}까지 한 번만 사용할 수 있습니다.
+
+이 계정을 만들지 않았다면 이 메시지를 무시하셔도 됩니다.
+{{end}}
+
+{{define "change_email.subject"}}새 이메일 주소를 확인하세요{{end}}
+{{define "change_email.text"}}{{.Name}} 님, 안녕하세요.
+
+계정 {{.Username}}의 이메일 주소를 다음 주소로 변경해 달라는 요청이 있었습니다: {{.Email}}
+확인하려면 다음 링크를 여세요.
+
+{{.Link}}
+
+이 링크는 {{.Expires.Format "2006-01-02 15:04 UTC"}}까지 한 번만 사용할 수 있습니다.
+
+요청하지 않았다면 이 메시지를 무시하세요. 주소는 변경되지 않습니다.
+{{end}}
+
+{{define "email_changed.subject"}}이메일 주소가 변경되었습니다{{end}}
+{{define "email_changed.text"}}안녕하세요.
+
+계정 {{.Username}}의 이메일 주소가 {{.At.Format "2006-01-02 15:04 UTC"}}에 변경되었습니다. 이전 주소: {{.Previous}}, 새 주소: {{.Email}}
+
+직접 변경하지 않았다면 즉시 관리자에게 알리세요.
+{{end}}
+
+{{define "password_reset.subject"}}비밀번호를 재설정하세요{{end}}
+{{define "password_reset.text"}}{{.Name}} 님, 안녕하세요.
+
+누군가 계정 {{.Username}}의 비밀번호 재설정을 요청했습니다. 새 비밀번호를 선택하려면 다음 링크를 여세요.
+
+{{.Link}}
+
+이 링크는 {{.Expires.Format "2006-01-02 15:04 UTC"}}까지 한 번만 사용할 수 있습니다. 새 비밀번호를 선택하면 모든 곳에서 로그아웃됩니다.
+
+요청하지 않았다면 이 메시지를 무시하세요. 비밀번호는 변경되지 않았습니다.
+{{end}}
+
+{{define "magic_link.subject"}}로그인 링크{{end}}
+{{define "magic_link.text"}}{{.Name}} 님, 안녕하세요.
+
+계정 {{.Username}}에 로그인하려면 다음 링크를 여세요.
+
+{{.Link}}
+
+이 링크는 {{.Expires.Format "2006-01-02 15:04 UTC"}}까지 한 번만 사용할 수 있습니다.
+
+로그인을 요청하지 않았다면 이 메시지를 무시하세요. 이 메일함의 소유자만 이 링크로 로그인할 수 있습니다.
+{{end}}
+
+{{define "password_changed.subject"}}비밀번호가 변경되었습니다{{end}}
+{{define "password_changed.text"}}안녕하세요.
+
+계정 {{.Username}}의 비밀번호가 {{.At.Format "2006-01-02 15:04 UTC"}}에 재설정 링크로 변경되었으며, 계정의 모든 세션이 로그아웃되었습니다.
+
+직접 변경하지 않았다면 즉시 관리자에게 알리세요.
+{{end}}

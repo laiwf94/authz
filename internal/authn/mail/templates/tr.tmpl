@@ -1,0 +1,66 @@
+{{/* Turkish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}E-posta adresinizi doğrulayın{{end}}
+{{define "verify_email.text"}}Merhaba {{.Name}},
+
+{{.Email}} adresinin {{.Username}} hesabınızın e-posta adresi olduğunu doğrulamak için bu bağlantıyı açın:
+
+{{.Link}}
+
+Bağlantı {{.Expires.Format "2006-01-02 15:04 UTC"}} tarihine kadar yalnızca bir kez çalışır.
+
+Bu hesabı siz oluşturmadıysanız bu iletiyi yok sayabilirsiniz.
+{{end}}
+
+{{define "change_email.subject"}}Yeni e-posta adresinizi doğrulayın{{end}}
+{{define "change_email.text"}}Merhaba {{.Name}},
+
+{{.Username}} hesabınızın e-posta adresini {{.Email}} olarak değiştirmek istediniz. Onaylamak için bu bağlantıyı açın:
+
+{{.Link}}
+
+Bağlantı {{.Expires.Format "2006-01-02 15:04 UTC"}} tarihine kadar yalnızca bir kez çalışır.
+
+Bunu siz istemediyseniz bu iletiyi yok sayın; adres değişmez.
+{{end}}
+
+{{define "email_changed.subject"}}E-posta adresiniz değiştirildi{{end}}
+{{define "email_changed.text"}}Merhaba,
+
+{{.Username}} hesabınızın e-posta adresi {{.At.Format "2006-01-02 15:04 UTC"}} tarihinde {{.Previous}} adresinden {{.Email}} adresine değiştirildi.
+
+Bu değişikliği siz yapmadıysanız hemen yöneticinize bildirin.
+{{end}}
+
+{{define "password_reset.subject"}}Parolanızı sıfırlayın{{end}}
+{{define "password_reset.text"}}Merhaba {{.Name}},
+
+Birisi {{.Username}} hesabınızın parolasını sıfırlamak istedi. Yeni bir parola seçmek için bu bağlantıyı açın:
+
+{{.Link}}
+
+Bağlantı {{.Expires.Format "2006-01-02 15:04 UTC"}} tarihine kadar yalnızca bir kez çalışır. Yeni bir parola seçtiğinizde her yerde oturumunuz kapatılır.
+
+Bunu siz istemediyseniz bu iletiyi yok sayın; parolanız değişmedi.
+{{end}}
+
+{{define "magic_link.subject"}}Oturum açma bağlantınız{{end}}
+{{define "magic_link.text"}}Merhaba {{.Name}},
+
+{{.Username}} hesabınızda oturum açmak için bu bağlantıyı açın:
+
+{{.Link}}
+
+Bağlantı {{.Expires.Format "2006-01-02 15:04 UTC"}} tarihine kadar yalnızca bir kez çalışır.
+
+Oturum açmak istemediyseniz bu iletiyi yok sayın. Bu bağlantıyla yalnızca bu posta kutusuna erişimi olan kişi oturum açabilir.
+{{end}}
+
+{{define "password_changed.subject"}}Parolanız değiştirildi{{end}}
+{{define "password_changed.text"}}Merhaba,
+
+{{.Username}} hesabınızın parolası {{.At.Format "2006-01-02 15:04 UTC"}} tarihinde bir sıfırlama bağlantısıyla değiştirildi ve hesabın tüm oturumları kapatıldı.
+
+Bu değişikliği siz yapmadıysanız hemen yöneticinize bildirin.
+{{end}}

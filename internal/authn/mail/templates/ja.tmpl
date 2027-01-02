@@ -1,0 +1,62 @@
+{{/* Japanese. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}メールアドレスの確認{{end}}
+{{define "verify_email.text"}}{{.Name}} 様
+
+{{.Email}} がアカウント {{.Username}} のメールアドレスであることを確認するには、次のリンクを開いてください。
+
+{{.Link}}
+
+このリンクは {{.Expires.Format "2006-01-02 15:04 UTC"}} まで、1 回だけ使用できます。
+
+このアカウントを作成した覚えがない場合は、このメールを無視してください。
+{{end}}
+
+{{define "change_email.subject"}}新しいメールアドレスの確認{{end}}
+{{define "change_email.text"}}{{.Name}} 様
+
+アカウント {{.Username}} のメールアドレスを {{.Email}} に変更するよう依頼がありました。確認するには、次のリンクを開いてください。
+
+{{.Link}}
+
+このリンクは {{.Expires.Format "2006-01-02 15:04 UTC"}} まで、1 回だけ使用できます。
+
+心当たりがない場合は、このメールを無視してください。アドレスは変更されません。
+{{end}}
+
+{{define "email_changed.subject"}}メールアドレスが変更されました{{end}}
+{{define "email_changed.text"}}アカウント {{.Username}} のメールアドレスが {{.At.Format "2006-01-02 15:04 UTC"}} に {{.Previous}} から {{.Email}} に変更されました。
+
+この変更に心当たりがない場合は、すぐに管理者に連絡してください。
+{{end}}
+
+{{define "password_reset.subject"}}パスワードの再設定{{end}}
+{{define "password_reset.text"}}{{.Name}} 様
+
+アカウント {{.Username}} のパスワードの再設定が依頼されました。新しいパスワードを設定するには、次のリンクを開いてください。
+
+{{.Link}}
+
+このリンクは {{.Expires.Format "2006-01-02 15:04 UTC"}} まで、1 回だけ使用できます。新しいパスワードを設定すると、すべての場所でサインアウトされます。
+
+心当たりがない場合は、このメールを無視してください。パスワードは変更されていません。
+{{end}}
+
+{{define "magic_link.subject"}}サインイン用リンク{{end}}
+{{define "magic_link.text"}}{{.Name}} 様
+
+アカウント {{.Username}} にサインインするには、次のリンクを開いてください。
+
+{{.Link}}
+
+このリンクは {{.Expires.Format "2006-01-02 15:04 UTC"}} まで、1 回だけ使用できます。
+
+サインインを依頼した覚えがない場合は、このメールを無視してください。このリンクでサインインできるのは、このメールボックスの所有者だけです。
+{{end}}
+
+{{define "password_changed.subject"}}パスワードが変更されました{{end}}
+{{define "password_changed.text"}}アカウント {{.Username}} のパスワードが {{.At.Format "2006-01-02 15:04 UTC"}} に再設定リンクで変更され、アカウントのすべてのセッションがサインアウトされました。
+
+この変更に心当たりがない場合は、すぐに管理者に連絡してください。
+{{end}}

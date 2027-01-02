@@ -128,6 +128,71 @@ func mailProblem(dir, from string, sm smtpSettings) (field, msg string) {
 	return "", ""
 }
 
+// templatesFromEnv reads WICKET_MAIL_TEMPLATES and WICKET_MAIL_LANGUAGE
+// (templatesProblem).
+func templatesFromEnv(getenv func(string) string, mailing bool) (dir, lang string, err error) {
+	dir, lang = getenv("WICKET_MAIL_TEMPLATES"), strings.TrimSpace(getenv("WICKET_MAIL_LANGUAGE"))
+	if field, msg := templatesProblem(dir, lang, mailing); field != "" {
+		return "", "", fmt.Errorf("WICKET_%s: %s", strings.ToUpper(field), msg)
+	}
+	return dir, lang, nil
+}
+
+// templatesProblem is what is wrong with the email template settings, as
+// the member at fault and why, or "" when nothing is: both only where
+// emails are sent (mailing), a language the built-in templates have, and
+// a directory of overrides that loads (mail.LoadTemplates).
+func templatesProblem(dir, lang string, mailing bool) (field, msg string) {
+	if dir == "" && lang == "" {
+		return "", ""
+	}
+	if !mailing {
+		if dir != "" {
+			return "mail_templates", "needs mail_dir or smtp_addr, which send the emails"
+		}
+		return "mail_language", "needs mail_dir or smtp_addr, which send the emails"
+	}
+	if _, err := loadTemplates("", lang); err != nil {
+		return "mail_language", fmt.Sprintf("%q is not one of the built-in languages %s", lang, strings.Join(mail.BuiltinLanguages(), ", "))
+	}
+	if dir != "" {
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			return "mail_templates", fmt.Sprintf("%q is not a directory", dir)
+		}
+		if _, err := loadTemplates(dir, lang); err != nil {
+			return "mail_templates", strings.TrimPrefix(err.Error(), mail.ErrTemplate.Error()+": ")
+		}
+	}
+	return "", ""
+}
+
+// loadTemplates is the built-in email templates with the overrides in
+// dir, if any, in lang when the reader asks for no language they have
+// ("" is mail.DefaultLanguage).
+func loadTemplates(dir, lang string) (*mail.Templates, error) {
+	if lang == "" {
+		lang = mail.DefaultLanguage
+	}
+	if dir == "" {
+		return mail.LoadTemplates(nil, lang)
+	}
+	return mail.LoadTemplates(os.DirFS(dir), lang)
+}
+
+// useTemplates writes the directory's emails from the templates of dir
+// and lang (loadTemplates), when it sends any.
+func (ss *sessionStorage) useTemplates(dir, lang string) error {
+	if ss.directory == nil || ss.directory.Mail == nil {
+		return nil
+	}
+	t, err := loadTemplates(dir, lang)
+	if err != nil {
+		return fmt.Errorf("email templates: %w", err)
+	}
+	ss.directory.Templates = t
+	return nil
+}
+
 // mailOutcomes counts the mail queue's delivery attempts in reg.
 func mailOutcomes(reg *metrics.Registry) func(mail.Outcome) {
 	return func(o mail.Outcome) {

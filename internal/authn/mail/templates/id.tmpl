@@ -1,0 +1,66 @@
+{{/* Indonesian. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Konfirmasi alamat email Anda{{end}}
+{{define "verify_email.text"}}Halo {{.Name}},
+
+Untuk mengonfirmasi bahwa {{.Email}} adalah alamat email akun Anda {{.Username}}, buka tautan ini:
+
+{{.Link}}
+
+Tautan ini hanya berlaku sekali, hingga {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jika Anda tidak membuat akun ini, abaikan pesan ini.
+{{end}}
+
+{{define "change_email.subject"}}Konfirmasi alamat email baru Anda{{end}}
+{{define "change_email.text"}}Halo {{.Name}},
+
+Anda meminta untuk mengubah alamat email akun Anda {{.Username}} menjadi {{.Email}}. Untuk mengonfirmasi, buka tautan ini:
+
+{{.Link}}
+
+Tautan ini hanya berlaku sekali, hingga {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jika Anda tidak memintanya, abaikan pesan ini dan alamat tidak akan berubah.
+{{end}}
+
+{{define "email_changed.subject"}}Alamat email Anda telah diubah{{end}}
+{{define "email_changed.text"}}Halo,
+
+Alamat email akun Anda {{.Username}} telah diubah dari {{.Previous}} menjadi {{.Email}} pada {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Jika Anda tidak melakukan perubahan ini, segera beri tahu administrator Anda.
+{{end}}
+
+{{define "password_reset.subject"}}Setel ulang kata sandi Anda{{end}}
+{{define "password_reset.text"}}Halo {{.Name}},
+
+Seseorang meminta untuk menyetel ulang kata sandi akun Anda {{.Username}}. Untuk memilih kata sandi baru, buka tautan ini:
+
+{{.Link}}
+
+Tautan ini hanya berlaku sekali, hingga {{.Expires.Format "2006-01-02 15:04 UTC"}}. Memilih kata sandi baru akan mengeluarkan Anda dari semua sesi.
+
+Jika Anda tidak memintanya, abaikan pesan ini; kata sandi Anda tidak berubah.
+{{end}}
+
+{{define "magic_link.subject"}}Tautan masuk Anda{{end}}
+{{define "magic_link.text"}}Halo {{.Name}},
+
+Untuk masuk ke akun Anda {{.Username}}, buka tautan ini:
+
+{{.Link}}
+
+Tautan ini hanya berlaku sekali, hingga {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jika Anda tidak meminta untuk masuk, abaikan pesan ini. Hanya pemilik kotak surat ini yang dapat masuk dengan tautan ini.
+{{end}}
+
+{{define "password_changed.subject"}}Kata sandi Anda telah diubah{{end}}
+{{define "password_changed.text"}}Halo,
+
+Kata sandi akun Anda {{.Username}} telah diubah dengan tautan setel ulang pada {{.At.Format "2006-01-02 15:04 UTC"}}, dan semua sesi akun telah dikeluarkan.
+
+Jika Anda tidak melakukan perubahan ini, segera beri tahu administrator Anda.
+{{end}}

@@ -1,0 +1,66 @@
+{{/* Norwegian Bokmål. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Bekreft e-postadressen din{{end}}
+{{define "verify_email.text"}}Hei {{.Name}},
+
+Åpne denne lenken for å bekrefte at {{.Email}} er e-postadressen til kontoen din {{.Username}}:
+
+{{.Link}}
+
+Lenken virker én gang, fram til {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har opprettet denne kontoen, kan du se bort fra meldingen.
+{{end}}
+
+{{define "change_email.subject"}}Bekreft den nye e-postadressen din{{end}}
+{{define "change_email.text"}}Hei {{.Name}},
+
+Du har bedt om å endre e-postadressen til kontoen din {{.Username}} til {{.Email}}. Åpne denne lenken for å bekrefte:
+
+{{.Link}}
+
+Lenken virker én gang, fram til {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har bedt om dette, kan du se bort fra meldingen, og adressen blir ikke endret.
+{{end}}
+
+{{define "email_changed.subject"}}E-postadressen din er endret{{end}}
+{{define "email_changed.text"}}Hei,
+
+E-postadressen til kontoen din {{.Username}} ble endret fra {{.Previous}} til {{.Email}} den {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis det ikke var du som gjorde endringen, må du straks kontakte administratoren din.
+{{end}}
+
+{{define "password_reset.subject"}}Tilbakestill passordet ditt{{end}}
+{{define "password_reset.text"}}Hei {{.Name}},
+
+Noen har bedt om å tilbakestille passordet til kontoen din {{.Username}}. Åpne denne lenken for å velge et nytt passord:
+
+{{.Link}}
+
+Lenken virker én gang, fram til {{.Expires.Format "2006-01-02 15:04 UTC"}}. Når du velger et nytt passord, blir du logget ut overalt.
+
+Hvis du ikke har bedt om dette, kan du se bort fra meldingen; passordet ditt er ikke endret.
+{{end}}
+
+{{define "magic_link.subject"}}Påloggingslenken din{{end}}
+{{define "magic_link.text"}}Hei {{.Name}},
+
+Åpne denne lenken for å logge på kontoen din {{.Username}}:
+
+{{.Link}}
+
+Lenken virker én gang, fram til {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har bedt om å logge på, kan du se bort fra meldingen. Bare den som har tilgang til denne postkassen, kan logge på med lenken.
+{{end}}
+
+{{define "password_changed.subject"}}Passordet ditt er endret{{end}}
+{{define "password_changed.text"}}Hei,
+
+Passordet til kontoen din {{.Username}} ble endret med en tilbakestillingslenke den {{.At.Format "2006-01-02 15:04 UTC"}}, og alle øktene for kontoen ble logget ut.
+
+Hvis det ikke var du som gjorde endringen, må du straks kontakte administratoren din.
+{{end}}

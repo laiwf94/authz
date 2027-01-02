@@ -132,6 +132,14 @@ type Settings struct {
 	MailDir string `json:"mail_dir"`
 	// MailFrom is WICKET_MAIL_FROM: the From address of those emails.
 	MailFrom string `json:"mail_from"`
+	// MailTemplates is WICKET_MAIL_TEMPLATES: a directory of overrides of
+	// those emails' built-in templates, <lang>.tmpl for every tenant and
+	// <tenant>/<lang>.tmpl for one. MailLanguage is WICKET_MAIL_LANGUAGE:
+	// the language, one of the built-in ones, an email is written in when
+	// neither the account's locale nor the request asks for one the
+	// templates have; en by default.
+	MailTemplates string `json:"mail_templates"`
+	MailLanguage  string `json:"mail_language"`
 	// SMTPAddr is WICKET_SMTP_ADDR: host:port of a submission server that
 	// delivers those emails instead of mail_dir, from a queue kept in the
 	// store. SMTPSecurity is WICKET_SMTP_SECURITY: starttls (the default),
@@ -316,6 +324,9 @@ func checkSettings(o SectionOptions, s *Settings, c *pcfg.Checker) {
 	}
 	part.CheckAuditRotation(c, s.AuditLog, s.AuditRotateBytes, s.AuditRotateAge)
 	if field, msg := mailProblem(s.MailDir, strings.TrimSpace(s.MailFrom), s.smtpSettings()); field != "" {
+		c.Errorf(c.Field(field), "%s", msg)
+	} else if field, msg := templatesProblem(s.MailTemplates, strings.TrimSpace(s.MailLanguage),
+		s.MailDir != "" || strings.TrimSpace(s.SMTPAddr) != ""); field != "" {
 		c.Errorf(c.Field(field), "%s", msg)
 	}
 	part.CheckAuditShip(c, s.AuditLog, s.AuditShip)

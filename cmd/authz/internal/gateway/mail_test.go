@@ -6,16 +6,19 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"net"
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/laiwf94/authz/internal/authn/check"
 	"github.com/laiwf94/authz/internal/authn/config"
 	"github.com/laiwf94/authz/internal/authn/directory"
 	"github.com/laiwf94/authz/internal/authn/emailtoken"
@@ -365,4 +368,134 @@ func TestOpenEmailsSMTP(t *testing.T) {
 	if err := ss.openEmails(keys, time.Now, "", "no-reply@example.com", bad, quiet); err == nil {
 		t.Fatal("missing key")
 	}
+}
+
+// TestMailTemplateSettings reads the email template settings from the
+// environment and the section, and refuses what would fail to write a
+// message before the gateway starts.
+func TestMailTemplateSettings(t *testing.T) {
+	dir := t.TempDir()
+	tmpl := filepath.Join(dir, "templates")
+	if err := os.MkdirAll(filepath.Join(tmpl, "acme"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, src string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(tmpl, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("en.tmpl", `{{define "verify_email.subject"}}Welcome to Example{{end}}`)
+	write("acme/de.tmpl", `{{define "verify_email.subject"}}Willkommen bei ACME{{end}}`)
+	base := map[string]string{"WICKET_CONFIG": "/c.json", "WICKET_COOKIE_KEYS": strings.Repeat("ab", 32),
+		"WICKET_MAIL_DIR": dir, "WICKET_MAIL_FROM": "no-reply@example.com"}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	s, err := loadSettings(env(with("WICKET_MAIL_TEMPLATES", tmpl, "WICKET_MAIL_LANGUAGE", " de ")))
+	if err != nil || s.mailTemplates != tmpl || s.mailLanguage != "de" {
+		t.Fatalf("set: %+v %v", s, err)
+	}
+	for _, c := range []struct {
+		kv   []string
+		want string
+	}{
+		{[]string{"WICKET_MAIL_LANGUAGE", "tlh"}, `WICKET_MAIL_LANGUAGE: "tlh" is not one of the built-in languages ar, cs,`},
+		{[]string{"WICKET_MAIL_TEMPLATES", filepath.Join(dir, "missing")}, "is not a directory"},
+		{[]string{"WICKET_MAIL_TEMPLATES", tmpl, "WICKET_MAIL_DIR", "", "WICKET_MAIL_FROM", ""}, "WICKET_MAIL_TEMPLATES: needs mail_dir or smtp_addr"},
+		{[]string{"WICKET_MAIL_LANGUAGE", "de", "WICKET_MAIL_DIR", "", "WICKET_MAIL_FROM", ""}, "WICKET_MAIL_LANGUAGE: needs mail_dir or smtp_addr"},
+	} {
+		if _, err := loadSettings(env(with(c.kv...))); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: got %v, want %q", c.kv, err, c.want)
+		}
+	}
+	write("acme/fr.tmpl", `{{define "magic_link.text"}}{{.Password}}{{end}}`)
+	_, err = loadSettings(env(with("WICKET_MAIL_TEMPLATES", tmpl)))
+	if err == nil || !strings.Contains(err.Error(), "WICKET_MAIL_TEMPLATES: acme/fr.tmpl:") {
+		t.Fatalf("bad override: %v", err)
+	}
+	// The section says the same, at the member.
+	doc := `{"version": 1, "gateway": {"cookie_keys": "` + strings.Repeat("ab", 32) + `", "public_url": "https://auth.example.com",
+  "mail_dir": ` + jsonString(dir) + `, "mail_from": "no-reply@example.com",
+  "mail_templates": ` + jsonString(tmpl) + `}}`
+	r := gatewaySchema(t, check.Options{}).Check([]byte(doc), nil)
+	found := false
+	for _, p := range r.Problems {
+		if p.Path == "$.gateway.mail_templates" && p.Line == 3 && strings.Contains(p.Message, "acme/fr.tmpl") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("section problems: %v", r.Problems)
+	}
+	if err := os.Remove(filepath.Join(tmpl, "acme/fr.tmpl")); err != nil {
+		t.Fatal(err)
+	}
+	r = gatewaySchema(t, check.Options{}).Check([]byte(doc), nil)
+	for _, p := range r.Problems {
+		if strings.HasPrefix(p.Path, "$.gateway.mail") {
+			t.Errorf("good templates: %+v", p)
+		}
+	}
+	a, _ := loadSettings(env(with()))
+	b, _ := loadSettings(env(with("WICKET_MAIL_TEMPLATES", tmpl)))
+	if ch := restartOnly(a, b); !slices.Contains(ch, "mail") {
+		t.Errorf("changes %v", ch)
+	}
+}
+
+// TestUseTemplates writes the directory's emails from the configured
+// templates, once it sends any.
+func TestUseTemplates(t *testing.T) {
+	dir := t.TempDir()
+	keys, err := seal.New([][]byte{seal.RandomKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := openSessionStorage(settings{dataDir: filepath.Join(dir, "d")}, tenancyConfig(t, nil), nil, nil, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.close()
+	if err := ss.openDirectory(false, time.Now, config.Passwords{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.useTemplates("", "de"); err != nil || ss.directory.Templates != nil {
+		t.Fatalf("without mail: %v %v", ss.directory.Templates, err)
+	}
+	if err := ss.openEmails(keys, time.Now, dir, "no-reply@example.com", smtpSettings{}, quiet); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := filepath.Join(dir, "t")
+	if err := os.MkdirAll(filepath.Join(tmpl, tenant.Default), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpl, tenant.Default, "fr.tmpl"), []byte(`{{define "magic_link.subject"}}Lien{{end}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.useTemplates(tmpl, "de"); err != nil {
+		t.Fatal(err)
+	}
+	tp := ss.directory.Templates
+	if tp == nil || tp.Language() != "de" || tp.Pick(tenant.Default, nil) != "de" {
+		t.Fatalf("templates %+v", tp)
+	}
+	if s, _, _, err := tp.Render(tenant.Default, []string{"fr"}, mail.KindMagic, mail.Sample()); err != nil || s != "Lien" {
+		t.Fatalf("override: %q %v", s, err)
+	}
+	if err := ss.useTemplates(filepath.Join(dir, "missing"), ""); err == nil {
+		t.Fatal("a missing directory was taken")
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

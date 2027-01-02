@@ -1,0 +1,66 @@
+{{/* Portuguese. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Confirme seu endereço de e-mail{{end}}
+{{define "verify_email.text"}}Olá, {{.Name}},
+
+Para confirmar que {{.Email}} é o endereço de e-mail da sua conta {{.Username}}, abra este link:
+
+{{.Link}}
+
+O link funciona uma única vez, até {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se você não criou esta conta, pode ignorar esta mensagem.
+{{end}}
+
+{{define "change_email.subject"}}Confirme seu novo endereço de e-mail{{end}}
+{{define "change_email.text"}}Olá, {{.Name}},
+
+Você pediu para alterar o endereço de e-mail da sua conta {{.Username}} para {{.Email}}. Para confirmar, abra este link:
+
+{{.Link}}
+
+O link funciona uma única vez, até {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se você não fez esse pedido, ignore esta mensagem e o endereço não será alterado.
+{{end}}
+
+{{define "email_changed.subject"}}Seu endereço de e-mail foi alterado{{end}}
+{{define "email_changed.text"}}Olá,
+
+O endereço de e-mail da sua conta {{.Username}} foi alterado de {{.Previous}} para {{.Email}} em {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Se você não fez essa alteração, avise o seu administrador imediatamente.
+{{end}}
+
+{{define "password_reset.subject"}}Redefina sua senha{{end}}
+{{define "password_reset.text"}}Olá, {{.Name}},
+
+Alguém pediu para redefinir a senha da sua conta {{.Username}}. Para escolher uma nova senha, abra este link:
+
+{{.Link}}
+
+O link funciona uma única vez, até {{.Expires.Format "2006-01-02 15:04 UTC"}}. Escolher uma nova senha encerra todas as suas sessões.
+
+Se você não fez esse pedido, ignore esta mensagem; sua senha não foi alterada.
+{{end}}
+
+{{define "magic_link.subject"}}Seu link de acesso{{end}}
+{{define "magic_link.text"}}Olá, {{.Name}},
+
+Para entrar na sua conta {{.Username}}, abra este link:
+
+{{.Link}}
+
+O link funciona uma única vez, até {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se você não pediu para entrar, ignore esta mensagem. Só quem tem acesso a esta caixa de correio pode entrar com ele.
+{{end}}
+
+{{define "password_changed.subject"}}Sua senha foi alterada{{end}}
+{{define "password_changed.text"}}Olá,
+
+A senha da sua conta {{.Username}} foi alterada com um link de redefinição em {{.At.Format "2006-01-02 15:04 UTC"}}, e todas as sessões da conta foram encerradas.
+
+Se você não fez essa alteração, avise o seu administrador imediatamente.
+{{end}}

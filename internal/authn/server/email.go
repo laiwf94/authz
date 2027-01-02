@@ -49,34 +49,69 @@ func verifyURL(here *site, token string) string {
 	return here.public + "/verify-email?" + url.Values{"token": {token}}.Encode()
 }
 
-// linkMessage is the message that carries link l to user u.
-func linkMessage(here *site, from string, u directory.User, l emailtoken.Link) mail.Message {
-	name := u.DisplayName
-	if name == "" {
-		name = u.Username
+// greeting is the name a message to u greets: the display name, or the
+// username.
+func greeting(u directory.User) string {
+	if u.DisplayName != "" {
+		return u.DisplayName
 	}
-	until := l.Expires.UTC().Format(pageTime)
-	m := mail.Message{From: from, To: l.Email, Tenant: tenantOf(here)}
-	if l.Purpose == emailtoken.Verify {
-		m.Kind, m.Subject = mail.KindVerify, "Confirm your email address"
-		m.Text = "Hello " + name + ",\n\nTo confirm that " + l.Email + " is the email address of your account " + u.Username +
-			", open this link:\n\n" + verifyURL(here, l.Token) + "\n\nThe link works once, until " + until +
-			".\n\nIf you did not create this account, you can ignore this message.\n"
-		return m
-	}
-	m.Kind, m.Subject = mail.KindChange, "Confirm your new email address"
-	m.Text = "Hello " + name + ",\n\nYou asked to change the email address of your account " + u.Username +
-		" to " + l.Email + ". To confirm, open this link:\n\n" + verifyURL(here, l.Token) + "\n\nThe link works once, until " + until +
-		".\n\nIf you did not ask for this, ignore this message and the address will not change.\n"
-	return m
+	return u.Username
 }
 
-// changedNotice tells the address a user moved from that it moved.
-func changedNotice(here *site, from string, u directory.User, previous string, at time.Time) mail.Message {
-	return mail.Message{From: from, To: previous, Tenant: tenantOf(here), Kind: mail.KindChangedNotice,
-		Subject: "Your email address was changed",
-		Text: "Hello,\n\nThe email address of your account " + u.Username + " was changed from " + previous + " to " + u.Email +
-			" at " + at.UTC().Format(pageTime) + ".\n\nIf you did not make this change, tell your administrator right away.\n"}
+// linkLetter is the kind and the data of the message that carries link l
+// to user u.
+func linkLetter(here *site, u directory.User, l emailtoken.Link) (kind string, d mail.Data) {
+	d = mail.Data{Name: greeting(u), Username: u.Username, Email: l.Email, Link: verifyURL(here, l.Token), Expires: l.Expires.UTC()}
+	if l.Purpose == emailtoken.Verify {
+		return mail.KindVerify, d
+	}
+	return mail.KindChange, d
+}
+
+// mailLanguages are the languages a message to u is written in, most
+// wanted first: the one the account names in its "locale" attribute (as
+// OpenID Connect's claim of that name does), then those the request that
+// causes the message accepts (acceptLanguage, its Accept-Language).
+func mailLanguages(u *directory.User, acceptLanguage string) []string {
+	var out []string
+	if u != nil {
+		if l, ok := u.Attributes["locale"].(string); ok && l != "" {
+			out = append(out, l)
+		}
+	}
+	return append(out, mail.Negotiate(acceptLanguage)...)
+}
+
+// templates are the templates d writes its messages from.
+func (d *DirectoryLogin) templates() *mail.Templates {
+	if d.Templates != nil {
+		return d.Templates
+	}
+	return mail.Builtin()
+}
+
+// compose writes the message of kind to the address to from data, for the
+// site's tenant, in the first of langs the templates have.
+func (d *DirectoryLogin) compose(here *site, langs []string, kind, to string, data mail.Data) (mail.Message, error) {
+	tn := tenantOf(here)
+	subject, text, _, err := d.templates().Render(tn, langs, kind, data)
+	if err != nil {
+		return mail.Message{}, err
+	}
+	return mail.Message{From: d.MailFrom, To: to, Subject: subject, Text: text, Kind: kind, Tenant: tn}, nil
+}
+
+// mail writes the message of kind to the address to from data, in the
+// first of langs the templates have, and sends it.
+func (s *Server) mail(ctx context.Context, dl *DirectoryLogin, here *site, langs []string, kind, to string, data mail.Data) error {
+	m, err := dl.compose(here, langs, kind, to, data)
+	if err != nil {
+		s.log.ErrorContext(ctx, "writing email", "request_id", requestIDFrom(ctx), "tenant", tenantOf(here), "kind", kind,
+			"error", err.Error())
+		s.m.Counter("wicket_emails_total", `kind="`+kind+`",result="failure"`, "Emails handed to the sender, by kind.").Inc()
+		return err
+	}
+	return s.send(ctx, dl, m)
 }
 
 // send hands m to the directory's sender, logging and counting the
@@ -94,23 +129,25 @@ func (s *Server) send(ctx context.Context, dl *DirectoryLogin, m mail.Message) e
 }
 
 // sendLink issues user u a link of purpose (for email, with a change)
-// and mails it.
-func (s *Server) sendLink(ctx context.Context, dl *DirectoryLogin, here *site, u directory.User, purpose, email string) error {
+// and mails it, in the account's language or one the request accepts
+// (acceptLanguage).
+func (s *Server) sendLink(ctx context.Context, dl *DirectoryLogin, here *site, u directory.User, purpose, email, acceptLanguage string) error {
 	l, err := dl.Emails.Issue(tenantOf(here), u.ID, purpose, email)
 	if err != nil {
 		return err
 	}
-	return s.send(ctx, dl, linkMessage(here, dl.MailFrom, u, l))
+	kind, data := linkLetter(here, u, l)
+	return s.mail(ctx, dl, here, mailLanguages(&u, acceptLanguage), kind, l.Email, data)
 }
 
 // verifyAfterRegistration mails a newly registered user with an address
 // a verification link. The registration stands whatever happens: the
 // user can ask for another link from the account email page.
-func (s *Server) verifyAfterRegistration(ctx context.Context, dl *DirectoryLogin, here *site, u directory.User) {
+func (s *Server) verifyAfterRegistration(ctx context.Context, dl *DirectoryLogin, here *site, u directory.User, acceptLanguage string) {
 	if u.Email == "" || !dl.mailing() {
 		return
 	}
-	if err := s.sendLink(ctx, dl, here, u, emailtoken.Verify, ""); err != nil {
+	if err := s.sendLink(ctx, dl, here, u, emailtoken.Verify, "", acceptLanguage); err != nil {
 		s.log.WarnContext(ctx, "verification link not sent after registration", "request_id", requestIDFrom(ctx),
 			"tenant", tenantOf(here), "user", u.ID, "error", err.Error())
 	}
@@ -200,7 +237,8 @@ func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	s.m.Counter("wicket_email_links_total", `result="success",reason="`+res.Purpose+`"`, "Email links followed, by result.").Inc()
 	if res.Previous != "" {
 		// The change stands if the notice cannot be sent; send logs it.
-		_ = s.send(r.Context(), dl, changedNotice(here, dl.MailFrom, u, res.Previous, s.now()))
+		_ = s.mail(r.Context(), dl, here, mailLanguages(&u, r.Header.Get("Accept-Language")), mail.KindChangedNotice, res.Previous,
+			mail.Data{Name: greeting(u), Username: u.Username, Email: u.Email, Previous: res.Previous, At: s.now().UTC()})
 	}
 	heading := "Your email address is confirmed"
 	if res.Purpose == emailtoken.Change {
@@ -359,7 +397,7 @@ func (s *Server) handleAccountEmail(w http.ResponseWriter, r *http.Request) {
 	dl := s.opts.Directory
 	switch action {
 	case "resend":
-		err := s.sendLink(r.Context(), dl, here, u, emailtoken.Verify, "")
+		err := s.sendLink(r.Context(), dl, here, u, emailtoken.Verify, "", r.Header.Get("Accept-Language"))
 		var soon *emailtoken.TooSoonError
 		switch {
 		case err == nil:
@@ -469,7 +507,7 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request, rt *runtime
 		s.accountFailed(w, r, here, sess, u, err)
 		return
 	}
-	err = s.sendLink(r.Context(), dl, here, u, emailtoken.Change, email)
+	err = s.sendLink(r.Context(), dl, here, u, emailtoken.Change, email, r.Header.Get("Accept-Language"))
 	var soon *emailtoken.TooSoonError
 	switch {
 	case err == nil:

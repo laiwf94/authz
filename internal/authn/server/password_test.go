@@ -180,6 +180,8 @@ type pwBrowser struct {
 	h   *pwHarness
 	c   *http.Client
 	jar *cookiejar.Jar
+	// lang, when set, is the Accept-Language of every request.
+	lang string
 }
 
 func (h *pwHarness) browser() *pwBrowser {
@@ -192,6 +194,9 @@ func (h *pwHarness) browser() *pwBrowser {
 func (b *pwBrowser) send(req *http.Request) (*http.Response, string) {
 	b.h.t.Helper()
 	req.Header.Set("Accept", "text/html")
+	if b.lang != "" {
+		req.Header.Set("Accept-Language", b.lang)
+	}
 	resp, err := b.c.Do(req)
 	if err != nil {
 		b.h.t.Fatal(err)

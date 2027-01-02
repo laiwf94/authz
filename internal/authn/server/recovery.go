@@ -197,7 +197,7 @@ func (s *Server) handleRecover(purpose string) http.HandlerFunc {
 			s.recoverForm(w, r, here, p, s.retryState(st), purpose, http.StatusTooManyRequests, msgRecoverLimited, name)
 			return
 		}
-		s.recoverLater(r.Context(), here, p.id, st, purpose, name, ip)
+		s.recoverLater(r.Context(), here, p.id, st, purpose, name, ip, r.Header.Get("Accept-Language"))
 		msg := "If an account matches " + name + ", we sent a link to its email address. It works once, within " +
 			minutes(emailtoken.ResetTTL) + "."
 		if purpose == emailtoken.Magic {
@@ -214,8 +214,9 @@ func minutes(d time.Duration) string {
 }
 
 // recoverLater finds the user name names and mails it a link of purpose,
-// after the request is answered. Server.Close waits for it.
-func (s *Server) recoverLater(ctx context.Context, here *site, pid string, st *loginState, purpose, name, ip string) {
+// after the request is answered, in the account's language or one the
+// request accepts (acceptLanguage). Server.Close waits for it.
+func (s *Server) recoverLater(ctx context.Context, here *site, pid string, st *loginState, purpose, name, ip, acceptLanguage string) {
 	ctx = context.WithoutCancel(ctx)
 	to := emailtoken.Target{Provider: pid, App: st.App, Return: st.Return}
 	s.mailWG.Add(1)
@@ -223,13 +224,13 @@ func (s *Server) recoverLater(ctx context.Context, here *site, pid string, st *l
 		defer s.mailWG.Done()
 		ctx, cancel := context.WithTimeout(ctx, recoveryTimeout)
 		defer cancel()
-		s.recover(ctx, here, to, purpose, name, ip)
+		s.recover(ctx, here, to, purpose, name, ip, acceptLanguage)
 	}()
 }
 
 // recover mails the user name names a link of purpose leading to to,
 // auditing a request that sends nothing.
-func (s *Server) recover(ctx context.Context, here *site, to emailtoken.Target, purpose, name, ip string) {
+func (s *Server) recover(ctx context.Context, here *site, to emailtoken.Target, purpose, name, ip, acceptLanguage string) {
 	dl := s.opts.Directory
 	tn := tenantOf(here)
 	u, err := s.directoryUser(dl, tn, name)
@@ -262,39 +263,20 @@ func (s *Server) recover(ctx context.Context, here *site, to emailtoken.Target, 
 	}
 	s.log.InfoContext(ctx, "recovery link sent", "request_id", requestIDFrom(ctx), "tenant", tn, "user", u.ID,
 		"purpose", purpose, "client_ip", ip)
-	_ = s.send(ctx, dl, recoveryMessage(here, dl.MailFrom, *u, l))
+	kind, data := recoveryLetter(here, *u, l)
+	_ = s.mail(ctx, dl, here, mailLanguages(u, acceptLanguage), kind, l.Email, data)
 }
 
-// recoveryMessage is the message that carries recovery link l to user u.
-func recoveryMessage(here *site, from string, u directory.User, l emailtoken.Link) mail.Message {
-	name := u.DisplayName
-	if name == "" {
-		name = u.Username
-	}
-	until := l.Expires.UTC().Format(pageTime)
-	m := mail.Message{From: from, To: l.Email, Tenant: tenantOf(here)}
+// recoveryLetter is the kind and the data of the message that carries
+// recovery link l to user u.
+func recoveryLetter(here *site, u directory.User, l emailtoken.Link) (kind string, d mail.Data) {
+	d = mail.Data{Name: greeting(u), Username: u.Username, Email: l.Email, Expires: l.Expires.UTC()}
 	if l.Purpose == emailtoken.Magic {
-		m.Kind, m.Subject = mail.KindMagic, "Your sign-in link"
-		m.Text = "Hello " + name + ",\n\nTo sign in to your account " + u.Username + ", open this link:\n\n" +
-			here.public + "/magic-link?" + url.Values{"token": {l.Token}}.Encode() + "\n\nThe link works once, until " + until +
-			".\n\nIf you did not ask to sign in, ignore this message. Nobody can sign in with it but the holder of this mailbox.\n"
-		return m
+		d.Link = here.public + "/magic-link?" + url.Values{"token": {l.Token}}.Encode()
+		return mail.KindMagic, d
 	}
-	m.Kind, m.Subject = mail.KindReset, "Reset your password"
-	m.Text = "Hello " + name + ",\n\nSomeone asked to reset the password of your account " + u.Username +
-		". To choose a new password, open this link:\n\n" + here.public + "/reset-password?" + url.Values{"token": {l.Token}}.Encode() +
-		"\n\nThe link works once, until " + until + ". Choosing a new password signs you out everywhere.\n\n" +
-		"If you did not ask for this, ignore this message; your password has not changed.\n"
-	return m
-}
-
-// resetNotice tells user u's address that its password was reset.
-func resetNotice(here *site, from string, u directory.User, at time.Time) mail.Message {
-	return mail.Message{From: from, To: u.Email, Tenant: tenantOf(here), Kind: mail.KindResetNotice,
-		Subject: "Your password was changed",
-		Text: "Hello,\n\nThe password of your account " + u.Username + " was changed with a reset link at " +
-			at.UTC().Format(pageTime) + ", and every session of the account was signed out.\n\n" +
-			"If you did not make this change, tell your administrator right away.\n"}
+	d.Link = here.public + "/reset-password?" + url.Values{"token": {l.Token}}.Encode()
+	return mail.KindReset, d
 }
 
 // recoveryRefusal is what the page says about a recovery link that err
@@ -452,7 +434,8 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		slog.String("user", u.ID), slog.String("provider", p.id), slog.Int("sessions", ended), slog.String("client_ip", ip))
 	s.m.Counter("wicket_email_links_total", `result="success",reason="reset"`, "Email links followed, by result.").Inc()
 	// The password stands if the notice cannot be sent; send logs it.
-	_ = s.send(r.Context(), dl, resetNotice(here, dl.MailFrom, u, s.now()))
+	_ = s.mail(r.Context(), dl, here, mailLanguages(&u, r.Header.Get("Accept-Language")), mail.KindResetNotice, u.Email,
+		mail.Data{Name: greeting(u), Username: u.Username, Email: u.Email, At: s.now().UTC()})
 	data := map[string]any{"Title": "Your password is changed", "Ended": ended}
 	if a := rt.apps[to.App]; a != nil && contains(a.providers, p.id) {
 		data["SignIn"] = loginURL(here.public, a.id, to.Return, p.id)

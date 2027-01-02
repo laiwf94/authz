@@ -1,0 +1,66 @@
+{{/* English. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Confirm your email address{{end}}
+{{define "verify_email.text"}}Hello {{.Name}},
+
+To confirm that {{.Email}} is the email address of your account {{.Username}}, open this link:
+
+{{.Link}}
+
+The link works once, until {{.Expires.Format "2 Jan 2006 15:04 UTC"}}.
+
+If you did not create this account, you can ignore this message.
+{{end}}
+
+{{define "change_email.subject"}}Confirm your new email address{{end}}
+{{define "change_email.text"}}Hello {{.Name}},
+
+You asked to change the email address of your account {{.Username}} to {{.Email}}. To confirm, open this link:
+
+{{.Link}}
+
+The link works once, until {{.Expires.Format "2 Jan 2006 15:04 UTC"}}.
+
+If you did not ask for this, ignore this message and the address will not change.
+{{end}}
+
+{{define "email_changed.subject"}}Your email address was changed{{end}}
+{{define "email_changed.text"}}Hello,
+
+The email address of your account {{.Username}} was changed from {{.Previous}} to {{.Email}} at {{.At.Format "2 Jan 2006 15:04 UTC"}}.
+
+If you did not make this change, tell your administrator right away.
+{{end}}
+
+{{define "password_reset.subject"}}Reset your password{{end}}
+{{define "password_reset.text"}}Hello {{.Name}},
+
+Someone asked to reset the password of your account {{.Username}}. To choose a new password, open this link:
+
+{{.Link}}
+
+The link works once, until {{.Expires.Format "2 Jan 2006 15:04 UTC"}}. Choosing a new password signs you out everywhere.
+
+If you did not ask for this, ignore this message; your password has not changed.
+{{end}}
+
+{{define "magic_link.subject"}}Your sign-in link{{end}}
+{{define "magic_link.text"}}Hello {{.Name}},
+
+To sign in to your account {{.Username}}, open this link:
+
+{{.Link}}
+
+The link works once, until {{.Expires.Format "2 Jan 2006 15:04 UTC"}}.
+
+If you did not ask to sign in, ignore this message. Nobody can sign in with it but the holder of this mailbox.
+{{end}}
+
+{{define "password_changed.subject"}}Your password was changed{{end}}
+{{define "password_changed.text"}}Hello,
+
+The password of your account {{.Username}} was changed with a reset link at {{.At.Format "2 Jan 2006 15:04 UTC"}}, and every session of the account was signed out.
+
+If you did not make this change, tell your administrator right away.
+{{end}}

@@ -1,0 +1,66 @@
+{{/* Italian. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Conferma il tuo indirizzo email{{end}}
+{{define "verify_email.text"}}Ciao {{.Name}},
+
+per confermare che {{.Email}} è l'indirizzo email del tuo account {{.Username}}, apri questo link:
+
+{{.Link}}
+
+Il link funziona una sola volta, fino al {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se non hai creato questo account, puoi ignorare questo messaggio.
+{{end}}
+
+{{define "change_email.subject"}}Conferma il tuo nuovo indirizzo email{{end}}
+{{define "change_email.text"}}Ciao {{.Name}},
+
+hai chiesto di cambiare l'indirizzo email del tuo account {{.Username}} in {{.Email}}. Per confermare, apri questo link:
+
+{{.Link}}
+
+Il link funziona una sola volta, fino al {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se non l'hai chiesto tu, ignora questo messaggio e l'indirizzo non cambierà.
+{{end}}
+
+{{define "email_changed.subject"}}Il tuo indirizzo email è stato cambiato{{end}}
+{{define "email_changed.text"}}Ciao,
+
+l'indirizzo email del tuo account {{.Username}} è stato cambiato da {{.Previous}} a {{.Email}} il {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Se non hai fatto tu questa modifica, avvisa subito il tuo amministratore.
+{{end}}
+
+{{define "password_reset.subject"}}Reimposta la tua password{{end}}
+{{define "password_reset.text"}}Ciao {{.Name}},
+
+qualcuno ha chiesto di reimpostare la password del tuo account {{.Username}}. Per scegliere una nuova password, apri questo link:
+
+{{.Link}}
+
+Il link funziona una sola volta, fino al {{.Expires.Format "2006-01-02 15:04 UTC"}}. Scegliere una nuova password ti disconnette ovunque.
+
+Se non l'hai chiesto tu, ignora questo messaggio; la tua password non è cambiata.
+{{end}}
+
+{{define "magic_link.subject"}}Il tuo link di accesso{{end}}
+{{define "magic_link.text"}}Ciao {{.Name}},
+
+per accedere al tuo account {{.Username}}, apri questo link:
+
+{{.Link}}
+
+Il link funziona una sola volta, fino al {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Se non hai chiesto di accedere, ignora questo messaggio. Solo chi ha accesso a questa casella di posta può usarlo per accedere.
+{{end}}
+
+{{define "password_changed.subject"}}La tua password è stata cambiata{{end}}
+{{define "password_changed.text"}}Ciao,
+
+la password del tuo account {{.Username}} è stata cambiata con un link di reimpostazione il {{.At.Format "2006-01-02 15:04 UTC"}}, e tutte le sessioni dell'account sono state chiuse.
+
+Se non hai fatto tu questa modifica, avvisa subito il tuo amministratore.
+{{end}}

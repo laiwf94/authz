@@ -1,0 +1,66 @@
+{{/* Danish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Bekræft din e-mailadresse{{end}}
+{{define "verify_email.text"}}Hej {{.Name}}
+
+Åbn dette link for at bekræfte, at {{.Email}} er e-mailadressen til din konto {{.Username}}:
+
+{{.Link}}
+
+Linket virker én gang, indtil {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har oprettet denne konto, kan du se bort fra beskeden.
+{{end}}
+
+{{define "change_email.subject"}}Bekræft din nye e-mailadresse{{end}}
+{{define "change_email.text"}}Hej {{.Name}}
+
+Du har bedt om at ændre e-mailadressen til din konto {{.Username}} til {{.Email}}. Åbn dette link for at bekræfte:
+
+{{.Link}}
+
+Linket virker én gang, indtil {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har bedt om det, kan du se bort fra beskeden, og adressen ændres ikke.
+{{end}}
+
+{{define "email_changed.subject"}}Din e-mailadresse er blevet ændret{{end}}
+{{define "email_changed.text"}}Hej
+
+E-mailadressen til din konto {{.Username}} blev ændret fra {{.Previous}} til {{.Email}} den {{.At.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis det ikke var dig, der lavede ændringen, skal du straks kontakte din administrator.
+{{end}}
+
+{{define "password_reset.subject"}}Nulstil din adgangskode{{end}}
+{{define "password_reset.text"}}Hej {{.Name}}
+
+Nogen har bedt om at nulstille adgangskoden til din konto {{.Username}}. Åbn dette link for at vælge en ny adgangskode:
+
+{{.Link}}
+
+Linket virker én gang, indtil {{.Expires.Format "2006-01-02 15:04 UTC"}}. Når du vælger en ny adgangskode, bliver du logget ud alle steder.
+
+Hvis du ikke har bedt om det, kan du se bort fra beskeden; din adgangskode er ikke ændret.
+{{end}}
+
+{{define "magic_link.subject"}}Dit login-link{{end}}
+{{define "magic_link.text"}}Hej {{.Name}}
+
+Åbn dette link for at logge ind på din konto {{.Username}}:
+
+{{.Link}}
+
+Linket virker én gang, indtil {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Hvis du ikke har bedt om at logge ind, kan du se bort fra beskeden. Kun den, der har adgang til denne postkasse, kan logge ind med linket.
+{{end}}
+
+{{define "password_changed.subject"}}Din adgangskode er blevet ændret{{end}}
+{{define "password_changed.text"}}Hej
+
+Adgangskoden til din konto {{.Username}} blev ændret med et nulstillingslink den {{.At.Format "2006-01-02 15:04 UTC"}}, og alle kontoens sessioner blev logget ud.
+
+Hvis det ikke var dig, der lavede ændringen, skal du straks kontakte din administrator.
+{{end}}

@@ -1,0 +1,66 @@
+{{/* Polish. Each kind of message has a subject and a text block;
+     the text is plain text, and dates are written in UTC. */}}
+
+{{define "verify_email.subject"}}Potwierdź swój adres e-mail{{end}}
+{{define "verify_email.text"}}Dzień dobry, {{.Name}},
+
+aby potwierdzić, że {{.Email}} jest adresem e-mail Twojego konta {{.Username}}, otwórz ten link:
+
+{{.Link}}
+
+Link działa jeden raz, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jeśli to konto nie zostało założone przez Ciebie, możesz zignorować tę wiadomość.
+{{end}}
+
+{{define "change_email.subject"}}Potwierdź nowy adres e-mail{{end}}
+{{define "change_email.text"}}Dzień dobry, {{.Name}},
+
+otrzymaliśmy prośbę o zmianę adresu e-mail Twojego konta {{.Username}} na {{.Email}}. Aby ją potwierdzić, otwórz ten link:
+
+{{.Link}}
+
+Link działa jeden raz, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jeśli to nie Twoja prośba, zignoruj tę wiadomość, a adres się nie zmieni.
+{{end}}
+
+{{define "email_changed.subject"}}Twój adres e-mail został zmieniony{{end}}
+{{define "email_changed.text"}}Dzień dobry,
+
+adres e-mail Twojego konta {{.Username}} został zmieniony z {{.Previous}} na {{.Email}} ({{.At.Format "2006-01-02 15:04 UTC"}}).
+
+Jeśli ta zmiana nie została wprowadzona przez Ciebie, natychmiast powiadom administratora.
+{{end}}
+
+{{define "password_reset.subject"}}Zresetuj hasło{{end}}
+{{define "password_reset.text"}}Dzień dobry, {{.Name}},
+
+ktoś poprosił o zresetowanie hasła do Twojego konta {{.Username}}. Aby ustawić nowe hasło, otwórz ten link:
+
+{{.Link}}
+
+Link działa jeden raz, do {{.Expires.Format "2006-01-02 15:04 UTC"}}. Ustawienie nowego hasła wyloguje Cię ze wszystkich urządzeń.
+
+Jeśli to nie Twoja prośba, zignoruj tę wiadomość; Twoje hasło się nie zmieniło.
+{{end}}
+
+{{define "magic_link.subject"}}Twój link do logowania{{end}}
+{{define "magic_link.text"}}Dzień dobry, {{.Name}},
+
+aby zalogować się na swoje konto {{.Username}}, otwórz ten link:
+
+{{.Link}}
+
+Link działa jeden raz, do {{.Expires.Format "2006-01-02 15:04 UTC"}}.
+
+Jeśli to nie Twoja prośba o zalogowanie, zignoruj tę wiadomość. Zalogować się nim może tylko osoba z dostępem do tej skrzynki pocztowej.
+{{end}}
+
+{{define "password_changed.subject"}}Twoje hasło zostało zmienione{{end}}
+{{define "password_changed.text"}}Dzień dobry,
+
+hasło do Twojego konta {{.Username}} zostało zmienione za pomocą linku resetującego ({{.At.Format "2006-01-02 15:04 UTC"}}), a wszystkie sesje konta zostały wylogowane.
+
+Jeśli ta zmiana nie została wprowadzona przez Ciebie, natychmiast powiadom administratora.
+{{end}}

@@ -73,8 +73,8 @@ func TestSectionHasEveryVariable(t *testing.T) {
 	if files != 4 {
 		t.Errorf("%d _FILE spellings of secrets documented, want 4 (admin_token, cookie_keys, replication_keys, smtp_password)", files)
 	}
-	if len(seen)-files != 37+len(shipMembers) {
-		t.Errorf("%d WICKET_ settings documented, want 37 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
+	if len(seen)-files != 39+len(shipMembers) {
+		t.Errorf("%d WICKET_ settings documented, want 39 and the %d of audit_ship: %v", len(seen), len(shipMembers), seen)
 	}
 }
 
