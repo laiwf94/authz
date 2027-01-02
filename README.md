@@ -833,8 +833,10 @@ gateway runs, the file ends in zeros after the last record, which tools
 such as `tail` show; a clean stop cuts them off, and after a crash the next
 start takes them up again. Every reader of the log, `authz audit verify`
 included, ends the records at the first NUL byte. A change needs a
-restart. docs/DESIGN.md ("Preallocating the active segment") says how it
-works.
+restart. It pays when records arrive under a millisecond apart; at 200
+tool calls per second it measured no gain (BENCHMARKS.md, "MCP path, steps
+3 and 4"), which is why it is off by default. docs/DESIGN.md
+("Preallocating the active segment") says how it works.
 
 ### Checking it
 

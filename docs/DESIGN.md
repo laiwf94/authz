@@ -3119,6 +3119,18 @@ file ending in zeros, the round's torn write lands on them where the next
 record would have gone, every restart takes them up again and cuts the
 tear, and after the clean stop the file ends with its last record.
 
+It stays off by default, and so does `after_answer`. Measured end to end
+at 200 calls per second (BENCHMARKS.md, "MCP path, steps 3 and 4") it saved
+nothing: the log is idle about 5 ms between records there, and on the test
+machine's virtual disk a flush after such a gap costs about 140 µs whatever
+the file's layout (a probe: 143 µs without preallocation and 135 µs with
+it after a 5 ms pause, against 82 and 38 µs back to back), so the metadata
+it saves is lost in the device's own latency. It pays where records arrive
+under a millisecond apart, and costs a live file that ends in zeros.
+`before_answer` keeps the log's promise that every answer has its records
+on disk, which a deployment can trade for step 2's 0.2 ms at p99 but which
+is not traded for it.
+
 ### Segments
 
 A log that only grows is hard to ship, keep or prune, so `Options.Rotation`

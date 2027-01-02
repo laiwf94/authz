@@ -346,6 +346,72 @@ The builds were measured with:
 go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -before=5f10ba0 -o=bench/mcp-steps/2-result-after-answer.json -title=MCP path, step 2: answering before the result record's fsync
 ```
 
+## MCP path, steps 3 and 4: preallocating the audit log's active segment
+
+authz mcp before (commit `7d0bd864fa84`) against after (commit `8aaf1b98861a`), each built with `go build ./cmd/authz` from its own tree and measured on local, 4 vCPUs (Intel(R) Xeon(R) Processor), built with go1.27.5, on 2027-01-02. The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers. Both serve the same configuration in front of the same MCP fake, except that before runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer`, and after runs with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer` and `AUTHZ_MCP_AUDIT_PREALLOCATE=on`. The gateway is pinned to 2 vCPUs, the fake and the load generator to the others.
+
+Latency, CPU per call and peak memory come from 200 calls per second for 30s after a 5s warmup; the added latency is the gateway's minus the upstream alone's at the same rate in the same round. Sustained throughput is the highest rate a search found with nothing left unsent, errors within authzbench's limit and p99 within 10 ms, divided by the gateway's vCPUs. Each figure is the median of 5 rounds, the two builds alternating in each. The fake alone, beside the load generator, sustained 13500/s in the same search: no build can be measured above that.
+
+| Build | commit | binary | p50 | p99 | added p50 | added p99 | CPU per call | sustained per vCPU | peak memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| upstream alone | | | 0.812 ms | 1.35 ms | | | | | |
+| before | `7d0bd864fa84` | 29.0 MB | 1.27 ms | 1.93 ms | 0.465 ms | 0.582 ms | 540 µs | 4375/s | 26.3 MB |
+| after | `8aaf1b98861a` | 29.0 MB | 1.32 ms | 1.95 ms | 0.498 ms | 0.595 ms | 542 µs | 4375/s | 26.6 MB |
+| change | | -0.0% | +3.9% | +0.8% | +7.2% | +2.3% | +0.3% | +0.0% | +1.0% |
+
+The roadmap's target, MCP added p99 under 1 ms: 0.582 ms before (met), 0.595 ms after (**met**).
+
+### Where the added time goes
+
+The gateway's own stage timings (`authz_stage_duration_seconds`) over the same fixed-rate run, read from its metrics before and after it. `mcp.call_tool` is the whole tool call inside the gateway, and the stages below it are parts of it; `mcp.authenticate` runs before it, and the HTTP exchange and JSON-RPC framing around both are not timed. Means are exact; p50 and p99 are estimated from the histogram's buckets (0.25, 0.5, 1 and 2.5 ms around these figures), so they show which bucket a stage's tail falls in, not its exact value. Each figure is the median over the rounds; a build that did not time a stage shows —.
+
+| Stage | runs per round | before mean | before p50 | before p99 | after mean | after p50 | after p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mcp.authenticate` | 6001 | 0.003 ms | 0.005 ms | 0.010 ms | 0.003 ms | 0.005 ms | 0.010 ms |
+| `mcp.call_tool` | 6000 | 0.484 ms | 0.436 ms | 0.991 ms | 0.499 ms | 0.463 ms | 0.995 ms |
+| `mcp.list_tools` | 1 | 0.274 ms | 0.375 ms | 0.497 ms | 0.307 ms | 0.375 ms | 0.497 ms |
+| `mcp.policy` | 6000 | 0.001 ms | 0.005 ms | 0.010 ms | 0.001 ms | 0.005 ms | 0.010 ms |
+| `mcp.audit_started` | 6000 | 0.189 ms | 0.186 ms | 0.485 ms | 0.195 ms | 0.184 ms | 0.480 ms |
+| `mcp.upstream` | 6000 | 0.226 ms | 0.190 ms | 0.492 ms | 0.238 ms | 0.205 ms | 0.496 ms |
+| `mcp.audit_result` | 6000 | 0.041 ms | 0.040 ms | 0.099 ms | 0.044 ms | 0.041 ms | 0.099 ms |
+| call less upstream | | 0.257 ms | | | 0.261 ms | | |
+
+**What this step changes.** Before is 7d0bd86, main with the audit log's preallocation (`audit.Options.Preallocate`) and its `statx` size and inode checks, which `authz mcp` does not yet turn on. After is 8aaf1b9, which adds `audit_preallocate` to authz mcp, and it runs with `AUTHZ_MCP_AUDIT_PREALLOCATE=on` (a 1 MiB step). Both run with `AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer`, so the step is measured on top of step 2's setting and the started record's fsync is the only one a call waits for. While after ran, the gateway's audit file grew by fallocate twice in 5 seconds of load, and its per-append size and inode checks asked for neither time (checked with strace): the preallocation was in effect. After was measured as 8aaf1b9 and is on main as a975b67, the same change rebased onto abd70a5, which adds the authz track's explanations to `authz ctl test` and the authn track's email templates, neither on a tool call's path.
+
+**What it saves: nothing measurable at this rate.** The median added p99 was 0.582 ms before and 0.595 ms after, within the spread between rounds (0.56 to 0.63 ms before, 0.53 to 0.71 ms after); `mcp.audit_started` took 0.189 ms on average before and 0.195 ms after, and CPU per call (540 against 542 µs), peak memory (26.3 against 26.6 MB) and sustained throughput (4,375/s per vCPU for both, in every round but one of before's) did not change either. Both builds added well under the 1 ms target.
+
+**Why.** Step 3's microbenchmark appends back to back: a durable append there went from about 105 to 63 µs. At 200 calls per second the log is idle for about 5 ms between records, and on this machine's virtual disk the idle gap itself makes the next flush slow. A probe on the same disk wrote a 600-byte record and fsynced it, with a pause between appends (medians of 1,000): with no pause 82 µs without preallocation and 38 µs with it; with 1 ms, 102 and 81 µs; with 5 ms, 143 and 135 µs, the same when the probe spun on the CPU instead of sleeping, so it is not the CPU waking up, and the same with `fdatasync`, so it is not the file's times either. The saving preallocation makes, the file system's metadata, is still there, but at this rate it is 10 to 25 µs of a flush that the device's own latency after an idle gap sets at about 140 µs.
+
+**The defaults.** `audit_preallocate` stays `off` by default: at the benchmark's rate it saves nothing measurable, and while the gateway runs it leaves the file ending in zeros, which tools that read the live file see. It is there for deployments whose log is written at sustained high rates, where appends arrive under a millisecond apart and the probe's figures show 20 to 40 µs saved per flush. `audit_result_sync` stays `before_answer` by default: it is the log's promise that every answer an agent was given has both its records on disk, and trading that for step 2's 0.2 ms at p99 is a deployment's choice, not one to make for it. With both defaults the added p99 was 1.02 ms in step 2 on a busier host; the quarter's re-run against agentgateway and Kong measures the defaults and `after_answer` again on one host.
+
+<details><summary>Every round</summary>
+
+| Round | Build | p50 ms | p99 ms | added p99 ms | CPU per call µs | sustained /s | peak memory |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | upstream alone | 0.822 | 1.35 | | | | |
+| 1 | before | 1.30 | 1.97 | 0.620 | 555 | 8750 | 26.5 MB |
+| 1 | after | 1.32 | 1.98 | 0.629 | 542 | 8750 | 26.6 MB |
+| 2 | upstream alone | 0.799 | 1.35 | | | | |
+| 2 | before | 1.27 | 1.93 | 0.586 | 538 | 8750 | 26.4 MB |
+| 2 | after | 1.25 | 1.87 | 0.526 | 507 | 8750 | 26.6 MB |
+| 3 | upstream alone | 0.806 | 1.35 | | | | |
+| 3 | before | 1.27 | 1.92 | 0.566 | 540 | 8750 | 26.3 MB |
+| 3 | after | 1.30 | 1.95 | 0.595 | 528 | 8750 | 26.9 MB |
+| 4 | upstream alone | 0.828 | 1.36 | | | | |
+| 4 | before | 1.27 | 1.94 | 0.582 | 545 | 8500 | 26.2 MB |
+| 4 | after | 1.33 | 1.95 | 0.587 | 547 | 8750 | 26.6 MB |
+| 5 | upstream alone | 0.812 | 1.35 | | | | |
+| 5 | before | 1.26 | 1.92 | 0.578 | 525 | 8750 | 26.3 MB |
+| 5 | after | 1.34 | 2.05 | 0.705 | 570 | 8750 | 26.9 MB |
+
+</details>
+
+The builds were measured with:
+
+```
+go run ./bench/cmd/authzpgo compare -after-env=AUTHZ_MCP_AUDIT_PREALLOCATE=on -after-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -before-env=AUTHZ_MCP_AUDIT_RESULT_SYNC=after_answer -before=7d0bd86 -o=bench/mcp-steps/3-preallocated-segment.json -title=MCP path, steps 3 and 4: preallocating the audit log's active segment
+```
+
 ## Profile-guided build
 
 authz is built with profile-guided optimisation: `go build ./cmd/authz` picks up `cmd/authz/default.pgo`, a CPU profile of `authz mcp` recorded at 500 calls per second for 1m0s (1,916 samples, at commit `51b0bd644e17`), and the compiler inlines and lays out the hot paths it shows. Here the same tree, at commit `51b0bd644e17`, is built with and without it and measured on local, 4 vCPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), built with go1.27.5, on 2026-12-29. The scenario is the published MCP one: tools/call of echo and translate in the 2026-07-28 revision with the agent's key, through authz mcp with bench/products/mcp's configuration (its tool rule and signed audit log on every call) to authz mcpfake, 64 workers. The gateway is pinned to 2 vCPUs, the MCP fake and the load generator to the others.
