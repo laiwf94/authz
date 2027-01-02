@@ -31,10 +31,55 @@ type Result struct {
 	// list ("assertTrue doc:readme#view@user:alice"), the validation's
 	// resource#permission, or the tool policy's name and the case's.
 	Name string
-	Line int // in the test file; 0 for a tool case, whose file has no lines
+	// Line is in the test file: the assertion's, the validation's, or for
+	// a tool case the line of its toolPolicies entry (a case file has no
+	// lines of its own). 0 only when there is no line to name.
+	Line int
 	// Problems is empty when the result passed; each names one difference
 	// between what the file expects and what the engine or policy gave.
 	Problems []string
+	// Explains says how each wrong answer was reached, for a failed
+	// result: the engine's trace of the check, or the policy's walk of
+	// its rules. At most MaxExplains; Unexplained counts the rest.
+	Explains    []Explain
+	Unexplained int
+}
+
+// Explain limits. A report explains a few wrong answers of each result in
+// full rather than every one of thousands, and bounds each trace, so a
+// badly wrong file still gives a report a reader can scroll through.
+const (
+	MaxExplains = 3
+	TraceNodes  = 200
+)
+
+// Explain is how one wrong answer was reached.
+type Explain struct {
+	// Line is the entry it explains: the assertion's, or the expected
+	// subject's in a validation; 0 for a subject found but not listed,
+	// and for a tool case.
+	Line int
+	// Check is what was asked: "type:id#permission@subject", or for a
+	// tool case the case's name.
+	Check string
+	// Answer is the engine's: allowed, denied or conditional on its
+	// missing parameters. Empty for a tool case.
+	Answer string
+	// Problem is the index in Problems of the difference it explains; the
+	// report writes it under that line.
+	Problem int
+	Trace   *check.Trace        // a relationship check's evaluation
+	Policy  *policy.Explanation // a tool case's decision
+}
+
+// explain adds e as the explanation of the last problem.
+func (r *Result) explain(e Explain) {
+	e.Problem = len(r.Problems) - 1
+	if len(r.Explains) == MaxExplains {
+		r.Unexplained++
+		return
+	}
+	r.Explains = append(r.Explains, e)
 }
 
 // Passed reports whether the result passed.
@@ -69,13 +114,18 @@ func Run(ctx context.Context, f *File) Report {
 	}
 	for _, tp := range f.ToolPolicies {
 		cr := policy.RunCases(tp.Policy, tp.Cases)
-		for _, c := range cr.Results {
-			r := Result{Kind: KindToolCase, Name: tp.Name + ": " + c.Name, Line: 0}
+		for i, c := range cr.Results {
+			r := Result{Kind: KindToolCase, Name: tp.Name + ": " + c.Name, Line: tp.Line}
 			for _, m := range c.Mismatches {
 				r.Problems = append(r.Problems, fmt.Sprintf("%s: want %s, got %s", m.Field, m.Want, m.Got))
 			}
 			if !r.Passed() {
 				r.Problems = append(r.Problems, "decided: "+c.Got)
+				if tc := tp.Cases.Cases[i]; tc.Call != nil {
+					_, ex := tp.Policy.ExplainCall(&policy.Call{Subject: tc.Subject, Tool: *tc.Call,
+						Arguments: tc.Arguments, Now: tc.Now, Checks: tc.Checks, TraceNodes: TraceNodes})
+					r.explain(Explain{Check: c.Name, Policy: ex})
+				}
 			}
 			rep.add(r)
 		}
@@ -155,8 +205,35 @@ func assert(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev store
 	}
 	if want := a.Expect.permissionship(); got.Permissionship != want {
 		r.Problems = []string{fmt.Sprintf("want %s, got %s", want, showResult(got))}
+		r.explain(explainCheck(ctx, eng, sc, rev, a.Line, q, a.Context))
 	}
 	return r
+}
+
+// explainCheck traces q as CheckResult answered it. An error is not
+// expected, since the same check was just answered; it is reported in
+// Answer if it comes.
+func explainCheck(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev store.Revision, line int, q check.Request, caveatCtx map[string]any) Explain {
+	e := Explain{Line: line, Check: q.ResourceType + ":" + q.ResourceID + "#" + q.Permission + "@" + q.Subject.String()}
+	got, tr, _, err := eng.ExplainResult(ctx, sc, rev, q, caveatCtx, TraceNodes)
+	if err != nil {
+		e.Answer = "the check failed: " + err.Error()
+		return e
+	}
+	e.Answer, e.Trace = showResult(got), tr
+	return e
+}
+
+// explainSubject traces whether the object typ:id holds perm on the
+// resource, for a validation. A wildcard is a lookup's answer, not a
+// subject a check can ask about, so it has no trace.
+func explainSubject(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev store.Revision, r *Result, line int, resType, resID, perm, typ, id string) {
+	if id == check.Wildcard {
+		return
+	}
+	q := check.Request{ResourceType: resType, ResourceID: resID, Permission: perm,
+		Subject: store.Subject{Type: typ, ID: id}}
+	r.explain(explainCheck(ctx, eng, sc, rev, line, q, nil))
 }
 
 // found is one subject a lookup found, in the validation's terms.
@@ -229,15 +306,20 @@ func validate(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev sto
 				r.Problems = append(r.Problems, fmt.Sprintf("line %d: %s holds %s only as one of %s; list the wildcard alone", want.Line, want.Text, v.Permission, w))
 			} else {
 				r.Problems = append(r.Problems, fmt.Sprintf("line %d: %s is listed but does not hold %s", want.Line, want.Text, v.Permission))
+				explainSubject(ctx, eng, sc, rev, &r, want.Line, v.ResourceType, v.ResourceID, v.Permission, want.Type, want.ID)
 			}
 			continue
 		}
 		if f.Conditional != want.Conditional || !slices.Equal(f.Excluded, want.Excluded) {
 			r.Problems = append(r.Problems, fmt.Sprintf("line %d: want %s, found %s", want.Line, want.Text, f))
+			explainSubject(ctx, eng, sc, rev, &r, want.Line, v.ResourceType, v.ResourceID, v.Permission, want.Type, want.ID)
 		}
 		for _, via := range want.Via {
-			if p := checkVia(ctx, eng, sc, rev, want, via); p != "" {
+			if p, ok := checkVia(ctx, eng, sc, rev, want, via); p != "" {
 				r.Problems = append(r.Problems, fmt.Sprintf("line %d: %s", want.Line, p))
+				if ok {
+					explainSubject(ctx, eng, sc, rev, &r, want.Line, via.ResourceType, via.ResourceID, via.Relation, want.Type, want.ID)
+				}
 			}
 		}
 	}
@@ -248,7 +330,9 @@ func validate(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev sto
 	slices.Sort(keys)
 	for _, k := range keys {
 		if !listed[k] {
-			r.Problems = append(r.Problems, fmt.Sprintf("%s holds %s but is not listed", got[k], v.Permission))
+			f := got[k]
+			r.Problems = append(r.Problems, fmt.Sprintf("%s holds %s but is not listed", f, v.Permission))
+			explainSubject(ctx, eng, sc, rev, &r, 0, v.ResourceType, v.ResourceID, v.Permission, f.typ, f.ID)
 		}
 	}
 	return r
@@ -256,30 +340,31 @@ func validate(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev sto
 
 // checkVia reports, when it does not hold, that the relation via names
 // does not find the expected subject: the subject itself, or for a
-// wildcard the wildcard.
-func checkVia(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev store.Revision, want ExpectedSubject, via Via) string {
+// wildcard the wildcard. ok is false when the lookup itself failed, so
+// there is no answer to explain.
+func checkVia(ctx context.Context, eng *check.Engine, sc *schema.Schema, rev store.Revision, want ExpectedSubject, via Via) (problem string, ok bool) {
 	q := check.LookupSubjectsRequest{ResourceType: via.ResourceType, ResourceID: via.ResourceID, Permission: via.Relation,
 		SubjectType: want.Type, Limit: check.MaxLookupLimit}
 	for {
 		page, _, err := eng.LookupSubjects(ctx, sc, rev, q)
 		if err != nil {
-			return fmt.Sprintf("<%s>: %v", via, err)
+			return fmt.Sprintf("<%s>: %v", via, err), false
 		}
 		for _, s := range page.Subjects {
 			if s.ID == want.ID {
-				return ""
+				return "", true
 			}
 		}
 		if page.Next == "" {
-			return fmt.Sprintf("<%s> does not give %s:%s", via, want.Type, want.ID)
+			return fmt.Sprintf("<%s> does not give %s:%s", via, want.Type, want.ID), true
 		}
 		q.After = page.Next
 	}
 }
 
-// WriteText writes a readable report: each failing result with its line
-// and what differed, the passing ones too when verbose, and a last line
-// with the counts.
+// WriteText writes a readable report: each failing result with its line,
+// what differed and how each wrong answer was reached, the passing ones
+// too when verbose, and a last line with the counts.
 func (rep Report) WriteText(w io.Writer, verbose bool) {
 	for _, r := range rep.Results {
 		where := rep.File
@@ -293,8 +378,19 @@ func (rep Report) WriteText(w io.Writer, verbose bool) {
 			continue
 		}
 		fmt.Fprintf(w, "FAIL %s: %s %s\n", where, r.Kind, r.Name)
-		for _, p := range r.Problems {
-			fmt.Fprintf(w, "       %s\n", p)
+		next := 0
+		for i, p := range r.Problems {
+			fmt.Fprintf(w, "%s%s\n", problemIndent, p)
+			for ; next < len(r.Explains) && r.Explains[next].Problem == i; next++ {
+				r.Explains[next].writeText(w)
+			}
+		}
+		switch r.Unexplained {
+		case 0:
+		case 1:
+			fmt.Fprintf(w, "%s(1 more wrong answer not explained)\n", problemIndent)
+		default:
+			fmt.Fprintf(w, "%s(%d more wrong answers not explained)\n", problemIndent, r.Unexplained)
 		}
 	}
 	fmt.Fprintf(w, "%s: %d passed, %d failed\n", rep.File, rep.Passed, rep.Failed)

@@ -1096,9 +1096,43 @@ or writes either in place as YAML or JSON; both are read by
 `policy.Parse` and `policy.ParseCases`, the functions behind
 `authz mcp policy test`, so toolgate's case files run unchanged and a case
 fails here exactly when it fails there. Every result has the file and
-line (tool cases, whose JSON files have no lines, have the policy's name
-and the case's), and the exit code is 0 when all pass, 1 when any fails
-and 2 when a file cannot be read or parsed.
+line (a tool case, whose JSON file has no lines, has the line of its
+`toolPolicies` entry and the policy's name and the case's), and the exit
+code is 0 when all pass, 1 when any fails and 2 when a file cannot be
+read or parsed.
+
+**Failure output.** A failed result names its kind, the assertion or
+validation as written and its line, then each difference on a line of
+its own, and under each wrong answer how it was reached: the engine's
+explain trace of the check (`ExplainResult`, the evaluation `authz serve`
+explains, with the same caveat context), or for a tool case the policy's
+walk of its rules (`Policy.ExplainCall`, as `authz mcp policy explain`
+writes it). A wrong assertion is traced as asked; in a validation the
+subject listed but not found, the subject found but not listed, the one
+found with other conditions or exceptions, and the subject an `is`
+relation does not give are traced as checks of that object. A wildcard
+is a lookup's answer, not a subject a check asks about, so it has no
+trace. Each trace line is one node (a relation, a permission, an
+operator with the object it ran on, or a stored relationship) and what it
+found; `*` marks the nodes that decided the answer, and a node cut by a
+cycle in the data or answered earlier in the same trace says so:
+
+```text
+FAIL t.yaml:31: assertion assertTrue doc:a#view@user:carol
+       want allowed, got denied
+       why doc:a#view@user:carol: denied (* decided it)
+         * doc:a#view: denied
+           * arrow parent->viewer on doc:a: denied
+             * folder:f#viewer: denied
+               * group:eng#member: denied
+                 * group:ops#member: denied
+                   * group:eng#member: denied (a cycle: not reached this way)
+                 * relationship to user:carol [on_vpn]: found, caveat false
+```
+
+A result explains its first three wrong answers and counts the rest, and
+a trace stops at 200 nodes and says so (the answer is still exact), so a
+badly wrong file still gives a report a reader can scroll through.
 
 **Validation is exact.** `validation` lists every subject that holds a
 permission, of every type the schema defines, as LookupSubjects finds

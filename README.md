@@ -354,7 +354,8 @@ YAML file holds a schema (or `schemaFile`), relationships, `assertTrue`,
 hold a permission (`validation`), and tool policies with their cases in
 toolgate's case format, read by the same code as `authz mcp policy test`,
 so a schema change and a tool policy change are tested in the same pull
-request. It exits 1 when any result fails, naming the line:
+request. It exits 1 when any result fails, naming the line and, under
+each wrong answer, the explain trace of how the engine reached it:
 
 ```console
 $ authz ctl test internal/authz/schematest/testdata/docs.yaml

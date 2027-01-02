@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -205,10 +206,34 @@ validation:
 	}
 	want := `FAIL t.yaml:23: validation doc:a#view
        line 24: want [user:alice[...]], found [user:alice]
+       why doc:a#view@user:alice: allowed (* decided it)
+         * doc:a#view: allowed
+           * exclusion owner + viewer - banned on doc:a: allowed
+             * union owner + viewer on doc:a: allowed
+               * doc:a#owner: allowed
+                 * relationship to user:alice: found
+             * doc:a#banned: denied
        line 25: want [user:carol], found [user:carol[...]]
+       why doc:a#view@user:carol: conditional on vpn (* decided it)
+         * doc:a#view: conditional on vpn
+           * exclusion owner + viewer - banned on doc:a: conditional on vpn
+             * union owner + viewer on doc:a: conditional on vpn
+               * doc:a#owner: denied
+               * doc:a#viewer: conditional on vpn
+                 * group:eng#member: denied
+                 * relationship to user:carol [on_vpn]: conditional on vpn
+             * doc:a#banned: denied
        line 26: [user:dan] is listed but does not hold view
+       why doc:a#view@user:dan: denied (* decided it)
+         * doc:a#view: denied
+           * exclusion owner + viewer - banned on doc:a: denied
+             * union owner + viewer on doc:a: denied
+               * doc:a#owner: denied
+               * doc:a#viewer: denied
+                 * group:eng#member: denied
        line 27: <doc:a#owner> does not give user:bob
        line 27: <doc:a#nope>: unknown relation or permission: "doc" has no relation or permission "nope"
+       (1 more wrong answer not explained)
 FAIL t.yaml:28: validation doc:pub#view
        line 29: want [user:*], found [user:* - {user:mallory}]
        line 30: [user:alice] holds view only as one of [user:* - {user:mallory}]; list the wildcard alone
@@ -235,6 +260,15 @@ validation:
 	rep = run(t, extra, noFiles)
 	want = `FAIL t.yaml:19: validation doc:a#view
        [user:carol[...]] holds view but is not listed
+       why doc:a#view@user:carol: conditional on vpn (* decided it)
+         * doc:a#view: conditional on vpn
+           * exclusion owner + viewer - banned on doc:a: conditional on vpn
+             * union owner + viewer on doc:a: conditional on vpn
+               * doc:a#owner: denied
+               * doc:a#viewer: conditional on vpn
+                 * group:eng#member: denied
+                 * relationship to user:carol [on_vpn]: conditional on vpn
+             * doc:a#banned: denied
 t.yaml: 0 passed, 1 failed
 `
 	if got := text(rep, false); got != want {
@@ -301,6 +335,8 @@ assertions:
 	}
 }
 
+var policyHash = regexp.MustCompile(`policy: [0-9a-f]{64}`)
+
 func TestToolPolicies(t *testing.T) {
 	read := files(map[string]string{
 		"p.json": `{"version": 1, "rules": [
@@ -327,17 +363,34 @@ func TestToolPolicies(t *testing.T) {
     cases: {"version": 1, "cases": [{"name": "anyone", "subject": {"agent": "x"}, "call": {"tool": "a.b"}, "expect": {"decision": "allow", "rule": "gone"}}]}
 `
 	rep := run(t, src, read)
-	want := `ok   t.yaml: tool case echo: alice echoes
-FAIL t.yaml: tool case echo: bob echoes
+	// Each case names its toolPolicies entry's line, and a wrong decision
+	// comes with the policy's walk of its rules.
+	want := `ok   t.yaml:2: tool case echo: alice echoes
+FAIL t.yaml:2: tool case echo: bob echoes
        decision: want allow, got deny
        decided: deny by default-deny, tool hidden from the agent: no rule allows this call
-FAIL t.yaml: tool case tool policy 2: anyone
+       why bob echoes:
+         fake.echo: deny by default-deny
+           reason: no rule allows this call
+           hidden: the agent cannot see the tool and is told it is unknown
+           at: unknown time
+           policy: HASH
+         rules (1 for this upstream, 0 for others):
+             allow echo                     subject_not_matched
+FAIL t.yaml:15: tool case tool policy 2: anyone
        rule: want gone (defined in the policy), got no rule with that id
        rule: want gone, got all
        decided: allow by all: allowed by rule all
+       why anyone:
+         a.b: allow by all
+           reason: allowed by rule all
+           at: unknown time
+           policy: HASH
+         rules (1 for this upstream, 0 for others):
+           * allow all                      matched
 t.yaml: 1 passed, 2 failed
 `
-	if got := text(rep, true); got != want {
+	if got := policyHash.ReplaceAllString(text(rep, true), "policy: HASH"); got != want {
 		t.Errorf("report:\n%s\nwant:\n%s", got, want)
 	}
 }
@@ -355,13 +408,17 @@ validation:
 	want := `ok   t.yaml:16: assertion assertTrue doc:a#edit@user:alice
 FAIL t.yaml:17: assertion assertFalse doc:a#edit@user:alice
        want denied, got allowed
+       why doc:a#edit@user:alice: allowed (* decided it)
+         * doc:a#edit: allowed
+           * doc:a#owner: allowed
+             * relationship to user:alice: found
 ok   t.yaml:19: validation doc:a#edit
 t.yaml: 2 passed, 1 failed
 `
 	if got := text(rep, true); got != want {
 		t.Errorf("verbose:\n%s\nwant:\n%s", got, want)
 	}
-	if got := text(rep, false); got != strings.Join(strings.Split(want, "\n")[1:3], "\n")+"\nt.yaml: 2 passed, 1 failed\n" {
+	if got := text(rep, false); got != strings.Join(strings.Split(want, "\n")[1:7], "\n")+"\nt.yaml: 2 passed, 1 failed\n" {
 		t.Errorf("quiet:\n%s", got)
 	}
 }

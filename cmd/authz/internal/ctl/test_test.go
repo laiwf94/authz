@@ -60,9 +60,12 @@ assertions:
 			pass + ": 3 passed, 0 failed\n" +
 				"FAIL " + fail + ":7: assertion assertTrue doc:a#viewer@user:alice\n" +
 				"       want allowed, got denied\n" +
+				"       why doc:a#viewer@user:alice: denied (* decided it)\n" +
+				"         * doc:a#viewer: denied\n" +
 				fail + ": 0 passed, 1 failed\n", ""},
 		{"broken file, later files still run", []string{"test", broken, fail}, Usage,
-			"FAIL " + fail + ":7: assertion assertTrue doc:a#viewer@user:alice\n       want allowed, got denied\n" + fail + ": 0 passed, 1 failed\n",
+			"FAIL " + fail + ":7: assertion assertTrue doc:a#viewer@user:alice\n       want allowed, got denied\n" +
+				"       why doc:a#viewer@user:alice: denied (* decided it)\n         * doc:a#viewer: denied\n" + fail + ": 0 passed, 1 failed\n",
 			"authz ctl test: " + broken + ":1: the flow collection is not closed\n"},
 		{"missing file", []string{"test", filepath.Join(dir, "nope.yaml")}, Usage, "", "no such file"},
 		{"no files", []string{"test"}, Usage, "", "usage: authz ctl test [-v] <file.yaml...>\n"},
